@@ -5,8 +5,12 @@ use std::sync::Arc;
 use dicom_lance::api::{parse_cors_origins, ServerConfig};
 use dicom_lance::deid::DeidConfig;
 use dicom_lance::dimse::{serve_dimse_scp_with_metrics, validate_ae_title, DimseConfig};
+#[cfg(feature = "onnx")]
+use dicom_lance::embedding::Embedder;
 use dicom_lance::embedding::HttpEmbedder;
 use dicom_lance::metrics::AppMetrics;
+#[cfg(feature = "onnx")]
+use dicom_lance::onnx_embed::{parse_image_norm_preset, OnnxEmbedder, OnnxEmbedderConfig};
 use dicom_lance::store::DicomLanceStore;
 use tracing_subscriber::EnvFilter;
 
@@ -89,6 +93,39 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "DICOMLANCE".to_string());
     let mut dimse_strict_ae = parse_bool_env("DIMSE_STRICT_AE").unwrap_or(false);
+
+    let mut onnx_vision_model = std::env::var("ONNX_VISION_MODEL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    let mut onnx_text_model = std::env::var("ONNX_TEXT_MODEL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    let mut onnx_tokenizer = std::env::var("ONNX_TOKENIZER")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    let mut onnx_dylib = std::env::var("ORT_DYLIB_PATH")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    let mut onnx_image_size: usize = std::env::var("ONNX_IMAGE_SIZE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(224);
+    let mut onnx_norm = std::env::var("ONNX_NORM")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "clip".to_string());
+    let mut onnx_max_tokens: usize = std::env::var("ONNX_MAX_TOKENS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(77);
+    let mut onnx_threads: usize = std::env::var("ONNX_THREADS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(4);
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -182,6 +219,56 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--dimse-strict-ae" => {
                 dimse_strict_ae = true;
             }
+            "--onnx-vision-model" => {
+                if let Some(v) = args.next() {
+                    if !v.trim().is_empty() {
+                        onnx_vision_model = Some(PathBuf::from(v));
+                    }
+                }
+            }
+            "--onnx-text-model" => {
+                if let Some(v) = args.next() {
+                    if !v.trim().is_empty() {
+                        onnx_text_model = Some(PathBuf::from(v));
+                    }
+                }
+            }
+            "--onnx-tokenizer" => {
+                if let Some(v) = args.next() {
+                    if !v.trim().is_empty() {
+                        onnx_tokenizer = Some(PathBuf::from(v));
+                    }
+                }
+            }
+            "--onnx-dylib" => {
+                if let Some(v) = args.next() {
+                    if !v.trim().is_empty() {
+                        onnx_dylib = Some(PathBuf::from(v));
+                    }
+                }
+            }
+            "--onnx-image-size" => {
+                if let Some(v) = args.next() {
+                    onnx_image_size = v.parse()?;
+                }
+            }
+            "--onnx-norm" => {
+                if let Some(v) = args.next() {
+                    if !v.trim().is_empty() {
+                        onnx_norm = v;
+                    }
+                }
+            }
+            "--onnx-max-tokens" => {
+                if let Some(v) = args.next() {
+                    onnx_max_tokens = v.parse()?;
+                }
+            }
+            "--onnx-threads" => {
+                if let Some(v) = args.next() {
+                    onnx_threads = v.parse()?;
+                }
+            }
             _ => {}
         }
     }
@@ -204,13 +291,64 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut store = DicomLanceStore::from_uri(&dataset_uri)?;
-    if let Some(url) = embedder_url.filter(|u| !u.trim().is_empty()) {
+    if let Some(vision_path) = onnx_vision_model {
+        #[cfg(feature = "onnx")]
+        {
+            let norm = parse_image_norm_preset(&onnx_norm)?;
+            let cfg = OnnxEmbedderConfig {
+                vision_model_path: vision_path.clone(),
+                text_model_path: onnx_text_model.clone(),
+                tokenizer_path: onnx_tokenizer.clone(),
+                dylib_path: onnx_dylib.clone(),
+                image_size: onnx_image_size,
+                norm,
+                max_tokens: onnx_max_tokens,
+                intra_threads: onnx_threads,
+            };
+            let onnx_embedder = OnnxEmbedder::from_config(cfg)?;
+            tracing::info!(
+                embedder = onnx_embedder.name(),
+                vision_model = %vision_path.display(),
+                multimodal = onnx_embedder.is_multimodal(),
+                image_size = onnx_image_size,
+                norm = norm.as_str(),
+                "configured CPU ONNX Runtime embedder"
+            );
+            store = store.with_embedder(Arc::new(onnx_embedder));
+        }
+        #[cfg(not(feature = "onnx"))]
+        {
+            let _ = (
+                vision_path,
+                onnx_text_model,
+                onnx_tokenizer,
+                onnx_dylib,
+                onnx_image_size,
+                onnx_norm,
+                onnx_max_tokens,
+                onnx_threads,
+            );
+            return Err("ONNX embedder requested (--onnx-vision-model / ONNX_VISION_MODEL), \
+                        but this binary was compiled without --features onnx"
+                .into());
+        }
+    } else if let Some(url) = embedder_url.filter(|u| !u.trim().is_empty()) {
         tracing::info!(embedder_url = %url, model = %embedder_model, "configured external OpenAI-compatible embedder");
         store = store.with_embedder(Arc::new(HttpEmbedder::new(
             url,
             embedder_api_key,
             embedder_model,
         )));
+    } else {
+        let _ = (
+            onnx_text_model,
+            onnx_tokenizer,
+            onnx_dylib,
+            onnx_image_size,
+            onnx_norm,
+            onnx_max_tokens,
+            onnx_threads,
+        );
     }
 
     let validated_ae = if dimse_port.is_some() {

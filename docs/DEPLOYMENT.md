@@ -70,6 +70,7 @@ Default GHCR images use local/POSIX/`file://` storage with zero `cmake` dependen
 ## 4. CPU-Only Multimodal Embeddings & Python Interop
 
 - **Default**: Pure-Rust `local-multimodal-768` runs inline on CPU at ingest time with zero external dependencies.
+- **In-Process CPU ONNX Runtime (`--features onnx`)**: Compile with `cargo build --release --features onnx`, provide `libonnxruntime.so` / `.dylib` via `ORT_DYLIB_PATH` (or `--onnx-dylib`), and configure `ONNX_VISION_MODEL` (plus optional `ONNX_TEXT_MODEL` + `ONNX_TOKENIZER`, `ONNX_IMAGE_SIZE=224`, `ONNX_NORM=clip|imagenet|zero-one`, `ONNX_THREADS=4`).
 - **External CPU Embedder**: Point `EMBEDDER_URL` at any OpenAI-compatible `/v1/embeddings` server (such as CPU Ollama or `llama.cpp`, e.g., `http://host.docker.internal:11434/v1/embeddings` with `EMBEDDER_MODEL=nomic-embed-text`).
 - **Offline Python Jobs (`pylance` + `dicom-lance-embed`)**: After mutating Lance columns externally on CPU (`RadiomicsEmbedder`, `BioMedCLIP --device cpu`, or batch scripts), trigger the running server to reload its cached `Arc<Dataset>` handles without restarting:
 

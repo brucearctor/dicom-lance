@@ -4,6 +4,14 @@ All notable changes to `dicom-lance` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Optional CPU ONNX Runtime Vision & Multimodal Embedder (`--features onnx`, `src/onnx_embed.rs`, `src/main.rs`)**:
+  - Added optional `--features onnx` powered by `ort 2.0.0-rc.15` (`load-dynamic`, `ORT_DYLIB_PATH` / `--onnx-dylib`) and `tokenizers 0.22` (`fancy-regex`, zero C++ regex dependencies) with zero compile-time/runtime footprint on default builds.
+  - Supports CPU-only vision models (`--onnx-vision-model` / `ONNX_VISION_MODEL`, e.g., BioMedCLIP, SigLIP, DINOv2) via DICOM VOI windowing + `MONOCHROME1` inversion + bilinear NCHW RGB preprocessing (`clip` / `imagenet` / `zero-one` presets), exact cosine-preserving padding (`<= 768-d`) and deterministic Rademacher projection (`> 768-d`), and optional multimodal text encoding (`--onnx-text-model` + `--onnx-tokenizer`).
+  - Added pure-Rust preprocessing/adaptation/pooling Hegel PBT coverage (`tests/pbt_hegel.rs`), synthetic opset-17 ONNX Runtime integration tests (`tests/onnx_integration.rs`), and a dedicated `onnx` GitHub Actions CI job.
+
 ## [0.6.0] - 2026-11-28
 
 ### Added

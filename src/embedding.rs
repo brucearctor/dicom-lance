@@ -21,6 +21,8 @@ pub enum EmbedError {
     Http(#[from] reqwest::Error),
     #[error("invalid embedding response: {0}")]
     InvalidResponse(String),
+    #[error("ONNX embedding error: {0}")]
+    Onnx(String),
 }
 
 pub trait Embedder: Send + Sync {
@@ -68,7 +70,7 @@ pub fn l2_normalize(vec: &mut [f32]) {
     }
 }
 
-fn normalize_slice_in_place(slice: &mut [f32]) {
+pub(crate) fn normalize_slice_in_place(slice: &mut [f32]) {
     let mut norm_sq = 0.0_f64;
     for v in slice.iter_mut() {
         if v.is_finite() {
@@ -435,7 +437,7 @@ pub fn extract_pixel_radiomics(frame: &FrameRecord) -> [f32; PIXEL_DIMS] {
     out
 }
 
-fn compose_multimodal_vector(
+pub(crate) fn compose_multimodal_vector(
     text_slice: &[f32; TEXT_DIMS],
     pixel_slice: &[f32; PIXEL_DIMS],
     text_weight: f32,

@@ -6,6 +6,7 @@ pub mod dimse;
 pub mod embedding;
 pub mod export;
 pub mod metrics;
+pub mod onnx_embed;
 pub mod part10;
 pub mod phantom;
 pub mod qido;

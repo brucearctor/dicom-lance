@@ -15,6 +15,7 @@ cloud-gcs = ["lance/gcp"]
 cloud-azure = ["lance/azure"]
 cloud = ["cloud-s3", "cloud-gcs"]
 codec-jpegls = ["dicom-pixeldata/charls"]
+onnx = ["dep:ort", "dep:tokenizers"]
 
 [dependencies]
 lance = { version = "14.0.3", default-features = false }
@@ -47,6 +48,8 @@ thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "fs", "sync", "signal"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-17", "tracing"], optional = true }
+tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"], optional = true }
 
 [dev-dependencies]
 tempfile = "3"

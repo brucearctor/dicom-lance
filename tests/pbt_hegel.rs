@@ -34,6 +34,10 @@ use dicom_lance::export::{
 use dicom_lance::metrics::{
     classify_http_route, escape_prom_label_value, AppMetrics, LATENCY_BUCKETS_SECS,
 };
+use dicom_lance::onnx_embed::{
+    adapt_embedding_to_768, parse_image_norm_preset, pool_sequence_output,
+    preprocess_frame_to_nchw_rgb, ImageNormPreset,
+};
 use dicom_lance::part10::{
     encode_reconstructed_dimse_dataset, encode_reconstructed_part10,
     negotiate_wado_instance_accept, InstanceReconstructionInput, Part10TransferSyntax,
@@ -2048,4 +2052,122 @@ fn pbt_csv_rfc4180_escaping_and_cohort_export_invariants(tc: TestCase) {
         CohortFormat::Json
     );
     assert!(negotiate_cohort_format(Some("xml"), None).is_err());
+}
+
+#[hegel::test(test_cases = 25)]
+fn pbt_onnx_preprocessing_dimension_adaptation_and_pooling_invariants(tc: TestCase) {
+    let rows = tc.draw(gs::integers::<i32>().min_value(1).max_value(16));
+    let cols = tc.draw(gs::integers::<i32>().min_value(1).max_value(16));
+    let bits = tc.draw(gs::sampled_from(&[8i32, 16, 32]));
+    let spp = tc.draw(gs::sampled_from(&[1i32, 3]));
+    let bytes_per_sample = (bits / 8) as usize;
+    let total_bytes = (rows as usize) * (cols as usize) * (spp as usize) * bytes_per_sample;
+    let seed = tc.draw(gs::binary().min_size(1).max_size(32));
+    let mut pixel_bytes = Vec::with_capacity(total_bytes);
+    for i in 0..total_bytes {
+        pixel_bytes.push(seed[i % seed.len()]);
+    }
+
+    let mut frame = FrameRecord {
+        study_instance_uid: CT_STUDY_UID.to_string(),
+        series_instance_uid: CT_SERIES_UID.to_string(),
+        sop_instance_uid: format!("{CT_SERIES_UID}.1"),
+        sop_class_uid: uids::CT_IMAGE_STORAGE.to_string(),
+        instance_number: 1,
+        frame_number: 1,
+        slice_sort_index: 0,
+        rows,
+        columns: cols,
+        samples_per_pixel: spp,
+        bits_allocated: bits,
+        bits_stored: bits,
+        high_bit: bits - 1,
+        pixel_representation: tc.draw(gs::integers::<i32>().min_value(0).max_value(1)),
+        photometric_interpretation: if spp == 1 {
+            "MONOCHROME2".to_string()
+        } else {
+            "RGB".to_string()
+        },
+        transfer_syntax_uid: uids::EXPLICIT_VR_LITTLE_ENDIAN.to_string(),
+        rescale_slope: 1.0,
+        rescale_intercept: 0.0,
+        window_center: 50.0,
+        window_width: 200.0,
+        slice_location: 0.0,
+        slice_thickness: 1.0,
+        pixel_spacing_row_mm: 1.0,
+        pixel_spacing_col_mm: 1.0,
+        ipp_x: 0.0,
+        ipp_y: 0.0,
+        ipp_z: 0.0,
+        iop: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+        dicom_json_header: "{}".to_string(),
+        frame_embedding: None,
+        pixel_bytes,
+    };
+
+    let image_size = tc.draw(gs::integers::<usize>().min_value(8).max_value(32));
+    let preset = tc.draw(gs::sampled_from(&[
+        ImageNormPreset::Clip,
+        ImageNormPreset::ImageNet,
+        ImageNormPreset::ZeroOne,
+    ]));
+    let nchw = preprocess_frame_to_nchw_rgb(&frame, image_size, preset);
+    assert_eq!(nchw.len(), 3 * image_size * image_size);
+    assert!(nchw.iter().all(|v| v.is_finite()));
+
+    // Under ZeroOne preset on grayscale MONOCHROME1 vs MONOCHROME2, pixels invert to 1.0 - v
+    if spp == 1 {
+        let mono2 = preprocess_frame_to_nchw_rgb(&frame, image_size, ImageNormPreset::ZeroOne);
+        frame.photometric_interpretation = "MONOCHROME1".to_string();
+        let mono1 = preprocess_frame_to_nchw_rgb(&frame, image_size, ImageNormPreset::ZeroOne);
+        for (&a, &b) in mono2.iter().zip(mono1.iter()) {
+            assert!((a + b - 1.0).abs() < 1e-4, "a={a}, b={b}");
+        }
+    }
+
+    assert!(parse_image_norm_preset("clip").is_ok());
+    assert!(parse_image_norm_preset("imagenet").is_ok());
+    assert!(parse_image_norm_preset("zero-one").is_ok());
+    assert!(parse_image_norm_preset("invalid").is_err());
+
+    // Dimension adaptation <= 768 preserves exact cosine similarity & unit norm
+    let dim_le = tc.draw(gs::integers::<usize>().min_value(16).max_value(768));
+    let mut raw_a = Vec::with_capacity(dim_le);
+    let mut raw_b = Vec::with_capacity(dim_le);
+    for i in 0..dim_le {
+        raw_a.push(((i as f32) + 1.0) * 0.13);
+        raw_b.push((((dim_le - i) as f32) + 0.5) * 0.09);
+    }
+    let ad_a = adapt_embedding_to_768(&raw_a).unwrap();
+    let ad_b = adapt_embedding_to_768(&raw_b).unwrap();
+    assert_eq!(ad_a.len(), EMBEDDING_DIM as usize);
+    assert!((l2_norm(&ad_a) - 1.0).abs() < 1e-4);
+
+    let mut norm_a = 0.0_f64;
+    let mut norm_b = 0.0_f64;
+    let mut dot_raw = 0.0_f64;
+    for (&x, &y) in raw_a.iter().zip(raw_b.iter()) {
+        norm_a += f64::from(x) * f64::from(x);
+        norm_b += f64::from(y) * f64::from(y);
+        dot_raw += f64::from(x) * f64::from(y);
+    }
+    let expected_cos = dot_raw / (norm_a.sqrt() * norm_b.sqrt());
+    let actual_cos: f64 = ad_a
+        .iter()
+        .zip(ad_b.iter())
+        .map(|(&x, &y)| f64::from(x) * f64::from(y))
+        .sum();
+    assert!((expected_cos - actual_cos).abs() < 1e-4);
+
+    // High-dimensional (> 768) Rademacher projection produces finite unit-norm 768-d vectors
+    let big = adapt_embedding_to_768(&vec![0.5_f32; 1024]).unwrap();
+    assert_eq!(big.len(), EMBEDDING_DIM as usize);
+    assert!((l2_norm(&big) - 1.0).abs() < 1e-4);
+    assert!(adapt_embedding_to_768(&[0.0_f32; 64]).is_err());
+
+    // Masked 3D sequence pooling ignores zero-masked trailing tokens
+    let seq = [1.0_f32, 3.0, 5.0, 7.0, 999.0, 999.0];
+    let pooled = pool_sequence_output(&[1, 3, 2], &seq, Some(&[1, 1, 0])).unwrap();
+    assert_eq!(pooled, vec![3.0, 5.0]);
 }

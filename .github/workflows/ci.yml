@@ -81,6 +81,38 @@ jobs:
           command: check
           command-arguments: licenses
 
+  onnx:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install system dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: onnx
+
+      - uses: astral-sh/setup-uv@v6
+
+      - name: Extract CPU ONNX Runtime shared library from official PyPI wheel
+        run: |
+          uv run --no-project --with "onnxruntime==1.32.0" python -c "import onnxruntime, pathlib, shutil, glob; src = sorted(glob.glob(str(pathlib.Path(onnxruntime.__file__).parent / 'capi' / 'libonnxruntime.so*')))[0]; pathlib.Path('/tmp/ort').mkdir(parents=True, exist_ok=True); shutil.copy2(src, '/tmp/ort/libonnxruntime.so')"
+          ls -lh /tmp/ort/libonnxruntime.so
+
+      - name: Run Clippy with --features onnx
+        run: cargo clippy --all-targets --features onnx --locked -- -D warnings
+
+      - name: Run ONNX Runtime CPU integration tests
+        env:
+          ORT_DYLIB_PATH: /tmp/ort/libonnxruntime.so
+          ORT_REQUIRE_RUNTIME: "1"
+        run: cargo test --features onnx --locked --test onnx_integration -- --nocapture
+
   docker:
     runs-on: ubuntu-latest
     steps:
