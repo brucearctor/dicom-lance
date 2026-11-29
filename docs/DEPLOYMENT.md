@@ -1,0 +1,100 @@
+# Deployment & Operations Guide
+
+`dicom-lance` runs cleanly as a single **CPU-only** container (`no GPU required`) serving HTTP/DICOMweb (`8090`), the Cornerstone3D static viewer, and an optional asynchronous DICOM DIMSE `C-ECHO` / `C-STORE` SCP listener (`11112`) backed by persistent Lance v2.2 storage.
+
+> **Research / Non-Diagnostic Use Only**: `dicom-lance` is an experimental reference implementation. Do not deploy without TLS termination, strong authentication tokens, encrypted storage volumes, and your institution's compliance review.
+
+---
+
+## 1. Docker Compose (Single-Host)
+
+Start the server with the published image (`ghcr.io/brucearctor/dicom-lance:0.5.0`) and a persistent named Docker volume mounted at `/data`:
+
+```bash
+docker compose up -d
+```
+
+- **Viewer & DICOMweb**: `http://127.0.0.1:8090`
+- **DIMSE SCP**: `127.0.0.1:11112` (`AE Title: DICOMLANCE`)
+- **Health Check**: `/healthz` checked via built-in bash `/dev/tcp` inside the minimal Debian runtime image.
+
+Verify DIMSE connectivity using DCMTK (`echoscu` / `storescu`) and inspect live Lance v2.2 telemetry:
+
+```bash
+echoscu -aec DICOMLANCE 127.0.0.1 11112
+curl -sf http://127.0.0.1:8090/api/stats | jq
+```
+
+### Hardened Production Overrides
+
+Before exposing HTTP beyond `localhost` or ingesting external studies:
+
+1. Set `SEED_ON_START=false` once initial phantoms are no longer needed.
+2. Set a strong `API_TOKEN` to enforce fixed-time Bearer auth on `/api/*` and `/dicomweb/*`.
+3. Set `CORS_ORIGINS` to your explicit `https://` origin(s) and terminate TLS in front of port `8090` (Caddy, Nginx, Envoy, or Ingress).
+4. Set `DEIDENTIFY=true` with a persistent site-specific `DEIDENTIFY_SALT` for PS3.15 pseudonymization + UID remapping.
+5. Set `DIMSE_STRICT_AE=true` when accepting associations on `:11112`.
+6. Bind `PORT=8090` strictly behind your TLS reverse proxy (`ALLOW_DIRECTORY_INGEST` defaults to `false` whenever `HOST` is non-loopback).
+
+---
+
+## 2. Kubernetes Deployment
+
+Apply the CPU-only manifests in [deploy/k8s/dicom-lance.yaml](../deploy/k8s/dicom-lance.yaml) after replacing the placeholder values in `Secret/dicom-lance-secrets` and `CORS_ORIGINS`:
+
+```bash
+kubectl apply -f deploy/k8s/dicom-lance.yaml
+kubectl rollout status deployment/dicom-lance
+```
+
+### Key Manifest Design Decisions
+
+- **Single-Writer Storage (`replicas: 1` + `strategy: Recreate`)**: The default manifest mounts a `ReadWriteOnce` `PersistentVolumeClaim` (`dicom-lance-data`, `50Gi`) at `/data`. Keeping `replicas: 1` with `Recreate` ensures a replacement pod does not race with an active writer during rollouts.
+- **Non-Root Security Context**: Runs as `uid=10001` / `gid=10001` (`dicom`), drops all Linux capabilities, disables privilege escalation, and applies `seccompProfile: RuntimeDefault`.
+- **No GPU Required**: Requests `500m` CPU / `512Mi` RAM and caps at `2` CPU / `4Gi` RAM; all server-side rendering, 768-d multimodal embeddings, QIDO/WADO-RS, and Lance v2.2 I/O run on CPU.
+- **TLS & Network Segmentation**:
+  - Expose `Service/dicom-lance` HTTP (`port: 80 -> 8090`) through a TLS-terminating Ingress / Gateway controller.
+  - Because DICOM DIMSE (`11112/TCP`) uses unencrypted Upper Layer framing without Bearer auth, restrict ingress on port `11112` using a Kubernetes `NetworkPolicy` or trusted internal PACS VLAN/VPN, or omit `DIMSE_PORT` if ingesting exclusively via authenticated HTTPS `STOW-RS`.
+
+---
+
+## 3. Cloud Object Storage (`S3` / `GCS` / `Azure`)
+
+Default GHCR images use local/POSIX/`file://` storage with zero `cmake` dependencies. To target `s3://`, `gs://`, or `az://` URIs via `DATASET_URI`:
+
+1. Build the binary/image with `--features cloud` (or `cloud-s3`, `cloud-gcs`, `cloud-azure`; requires `cmake` in the build stage for `aws-lc-rs`).
+2. Configure `DATASET_URI=s3://your-bucket/dicom-lance` (or `gs://...`) and provide cloud workload identity / IAM credentials (`AWS_*`, `GOOGLE_APPLICATION_CREDENTIALS`, etc.).
+
+---
+
+## 4. CPU-Only Multimodal Embeddings & Python Interop
+
+- **Default**: Pure-Rust `local-multimodal-768` runs inline on CPU at ingest time with zero external dependencies.
+- **External CPU Embedder**: Point `EMBEDDER_URL` at any OpenAI-compatible `/v1/embeddings` server (such as CPU Ollama or `llama.cpp`, e.g., `http://host.docker.internal:11434/v1/embeddings` with `EMBEDDER_MODEL=nomic-embed-text`).
+- **Offline Python Jobs (`pylance` + `dicom-lance-embed`)**: After mutating Lance columns externally on CPU (`RadiomicsEmbedder`, `BioMedCLIP --device cpu`, or batch scripts), trigger the running server to reload its cached `Arc<Dataset>` handles without restarting:
+
+```bash
+curl -sf -X POST -H "Authorization: Bearer $API_TOKEN" \
+  http://127.0.0.1:8090/api/cache/invalidate
+```
+
+---
+
+## 5. Compaction, Telemetry, Backups & ARM64 Builds
+
+- **Telemetry**: Poll `GET /api/stats` to verify `frames_dataset.storage_version == "2.2"`, `blob_v2_kind_sample == "Packed"`, row counts, cache hits, and active `dimse_port` / `dimse_ae_title`.
+- **Compaction & Physical Deletion**: Soft deletes via `DELETE /api/studies/{study}` mark rows tombstone-deleted until compacted. Schedule periodic maintenance to collapse append deltas and prune old manifests/blobs:
+
+```bash
+curl -sf -X POST -H "Authorization: Bearer $API_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"retain_versions": 1, "delete_unverified": true}' \
+  http://127.0.0.1:8090/api/maintenance/compact | jq
+```
+
+- **Backups**: Snapshot the `/data` volume (or `dicom_series.lance/` + `dicom_frames.lance/` object prefix) during quiet windows or right after compaction.
+- **Native ARM64 Containers**: Published GHCR images target `linux/amd64`. On Apple Silicon or AWS Graviton hosts, build natively with zero emulation overhead:
+
+```bash
+docker build -t dicom-lance:0.5.0 .
+```

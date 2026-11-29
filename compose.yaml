@@ -1,0 +1,51 @@
+services:
+  dicom-lance:
+    image: ghcr.io/brucearctor/dicom-lance:0.5.0
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    init: true
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      # Bound to loopback by default; place behind a TLS reverse proxy for remote access.
+      - "127.0.0.1:8090:8090"
+      # Plain TCP DIMSE C-ECHO / C-STORE SCP; isolate to trusted PACS hosts or VPNs.
+      - "127.0.0.1:11112:11112"
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "8090"
+      DATA_DIR: "/data"
+      SEED_ON_START: "${SEED_ON_START:-true}"
+      DIMSE_PORT: "${DIMSE_PORT:-11112}"
+      DIMSE_AE_TITLE: "${DIMSE_AE_TITLE:-DICOMLANCE}"
+      DIMSE_STRICT_AE: "${DIMSE_STRICT_AE:-false}"
+      # Production hardening (uncomment and set strong values before network exposure):
+      # API_TOKEN: "replace-with-strong-random-token"
+      # CORS_ORIGINS: "https://viewer.example.org"
+      # DEIDENTIFY: "true"
+      # DEIDENTIFY_SALT: "replace-with-site-secret-salt"
+      #
+      # Optional remote Lance URI (requires `--features cloud` image build):
+      # DATASET_URI: "s3://your-bucket/dicom-lance"
+      #
+      # Optional CPU-only OpenAI-compatible embeddings (e.g. local Ollama / llama.cpp):
+      # EMBEDDER_URL: "http://host.docker.internal:11434/v1/embeddings"
+      # EMBEDDER_MODEL: "nomic-embed-text"
+      # EMBEDDER_API_KEY: "optional-key"
+    volumes:
+      - dicom_lance_data:/data
+    healthcheck:
+      test:
+        - CMD
+        - bash
+        - -c
+        - 'exec 3<>/dev/tcp/127.0.0.1/8090 && printf "GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n" >&3 && head -n1 <&3 | grep -q "200"'
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+volumes:
+  dicom_lance_data: {}

@@ -98,7 +98,7 @@ jobs:
 
       - name: Smoke test container startup, seeding, and Lance v2.2 telemetry
         run: |
-          docker run -d --name dicom-lance-smoke -p 18095:8090 -e SEED_ON_START=true dicom-lance:ci
+          docker run -d --name dicom-lance-smoke -p 18095:8090 -p 18112:11112 -e SEED_ON_START=true -e DIMSE_PORT=11112 -e DIMSE_AE_TITLE=DICOMLANCE dicom-lance:ci
           trap 'docker logs dicom-lance-smoke || true; docker rm -f dicom-lance-smoke || true' EXIT
           for i in $(seq 1 60); do
             if curl -sf http://127.0.0.1:18095/healthz >/dev/null; then
@@ -107,9 +107,10 @@ jobs:
             sleep 1
           done
           curl -sf http://127.0.0.1:18095/healthz
+          docker exec dicom-lance-smoke bash -c 'exec 3<>/dev/tcp/127.0.0.1/8090 && printf "GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n" >&3 && head -n1 <&3 | grep -q "200"'
           stats=$(curl -sf http://127.0.0.1:18095/api/stats)
           echo "$stats"
-          echo "$stats" | jq -e '.frames_dataset.storage_version == "2.2" and .blob_v2_kind_sample == "Packed" and .series_dataset.row_count == 4 and .frames_dataset.row_count == 128'
+          echo "$stats" | jq -e '.frames_dataset.storage_version == "2.2" and .blob_v2_kind_sample == "Packed" and .series_dataset.row_count == 4 and .frames_dataset.row_count == 128 and .dimse_port == 11112 and .dimse_ae_title == "DICOMLANCE"'
           curl -sf "http://127.0.0.1:18095/dicomweb/studies/1.2.826.0.1.3680043.10.5432.1001/series/1.2.826.0.1.3680043.10.5432.1001.1/rendered?window=-600,1500" -o /tmp/rendered.png
           test "$(od -An -N4 -tx1 /tmp/rendered.png | tr -d ' \n')" = "89504e47"
           rm -f /tmp/rendered.png

@@ -4,9 +4,12 @@ All notable changes to `dicom-lance` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.5.0] - 2026-11-28
 
 ### Added
+- **Distribution & Operations Packaging (`compose.yaml`, `deploy/k8s/dicom-lance.yaml`, `docs/DEPLOYMENT.md`, `Dockerfile`)**:
+  - Added CPU-only Docker Compose stack (`compose.yaml`) exposing HTTP `:8090` + DIMSE `:11112` on loopback with persistent `dicom_lance_data:/data`, container-native `/healthz` probe, and hardening templates.
+  - Added Kubernetes Deployment/Service/PVC/Secret manifests (`deploy/k8s/dicom-lance.yaml`) with single-writer `Recreate` rollout, non-root `securityContext`, CPU-only resource bounds, and HTTP + DIMSE ports, plus `docs/DEPLOYMENT.md` and `Dockerfile` `EXPOSE 8090 11112`.
 - **Clinical Workstation UX Polish & CPU-Only AI Workflow (`web/src/`, `examples/pylance-embeddings/`)**:
   - Added inline **Clinical Reports** drawer (`Reports (N)`) in `DicomWorkspace.tsx` paired with imaging series (`parseSrReportSections`, `findNearestSliceIndexForZ`), including clipboard copy with live status feedback and one-click `Jump to z = ... mm` slice links.
   - Added modality-aware window presets (`getPresetsForModality`: CT vs `MR Brain`/`MR Contrast`/`MR Wide`), color-coded 3D MPR crosshairs (`#38bdf8`/`#facc15`/`#34d399`) with live `x, y, z mm` focal coordinates in the Axial HUD, and topbar `DIMSE :port` telemetry pill.

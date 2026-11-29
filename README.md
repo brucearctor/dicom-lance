@@ -11,11 +11,11 @@ End-to-end **DICOM Part-10 ingestion**, **Lance v2.2 (`Blob V2`) multimodal stor
 
 ```mermaid
 flowchart LR
-    DCM["Part-10 .dcm Files<br/>(Upload / Dir / STOW-RS / 3D Phantoms)"] --> ING["Rust DICOM Ingest<br/>• dicom-object / dicom-pixeldata 0.10<br/>• Sort slices along 3D normal<br/>• Extract DICOM SR text + 128x128 PNG<br/>• Embed 768-d text + pixel radiomics"]
-    ING --> SER[("dicom_series.lance (v2.2)<br/>• Study/Series metadata & SR text<br/>• Inverted BM25 FTS + BTree<br/>• 768-d series_embedding (Cosine KNN / IVF_FLAT)")]
+    DCM["Part-10 .dcm & DIMSE (:11112)<br/>(Upload / Dir / STOW-RS / C-STORE / Phantoms)"] --> ING["Rust DICOM Ingest<br/>• dicom-object / dicom-pixeldata 0.10<br/>• Sort slices along 3D normal<br/>• Extract DICOM SR text + 128x128 PNG<br/>• Embed 768-d text + pixel radiomics"]
+    ING --> SER[("dicom_series.lance (v2.2)<br/>• Study/Series metadata & SR text<br/>• Inverted BM25 FTS + BTree<br/>• 768-d series_embedding (Cosine KNN / IVF)")]
     ING --> FRM[("dicom_frames.lance (v2.2)<br/>• Geometry/VOI scalars + dicom_json_header<br/>• 768-d frame_embedding (Similar Slices)<br/>• Blob V2 pixel_frame_blob (Packed)")]
-    SER & FRM --> API["Axum Server (:8090)<br/>• Cached Arc&lt;Dataset&gt; handles<br/>• /api/search?mode=hybrid|bm25|vector (RRF)<br/>• /api/.../similar (Cosine KNN)<br/>• /dicomweb/.../frames/{n} (take_blobs + Range)"]
-    API <--> UI["React 19 + Cornerstone3D v4<br/>• 2D Stack + 3D MPR (Axial/Sag/Cor)<br/>• Similar Slices drawer &amp; Search Modes<br/>• In-memory cache only (no browser storage)"]
+    SER & FRM --> API["Axum Server (:8090)<br/>• Cached Arc&lt;Dataset&gt; handles<br/>• /api/search?mode=hybrid|bm25|vector (RRF)<br/>• /dicomweb/{studies,series,instances} (QIDO-RS)<br/>• /dicomweb/.../frames/{n} (Streaming + Range)"]
+    API <--> UI["React 19 + Cornerstone3D v4<br/>• 2D Stack + 3D MPR (Axial/Sag/Cor)<br/>• Clinical SR Reports &amp; Similar Slices<br/>• In-memory cache only (no browser storage)"]
 ```
 
 ## Lance v2.2 Two-Dataset Schema
@@ -26,7 +26,7 @@ flowchart LR
    - Holds `sr_text` (extracted from `DICOM SR` `ContentSequence`), `thumbnail_png`, spacing/VOI defaults, and `series_embedding` (`FixedSizeList<Float32, 768>`).
 2. **`dicom_frames.lance`** (`data/lance/dicom_frames.lance`):
    - Primary merge key: `(study_instance_uid, series_instance_uid, sop_instance_uid, frame_number)`.
-   - Indexed with `BTree` scalar indexes (`study_instance_uid`, `series_instance_uid`, `sop_instance_uid`) and `IVF_FLAT` vector index on `frame_embedding` (`>= 256` rows).
+   - Indexed with `BTree` scalar indexes (`study_instance_uid`, `series_instance_uid`, `sop_instance_uid`) and scale-aware vector indexing on `frame_embedding` (`IVF_FLAT` from `256` rows scaling `sqrt(rows)` partitions in `4..=256`, upgrading to `IVF_PQ` with `48` sub-vectors + `refine(2)` at `>= 25,000` frames; incremental `MergeInsert` uses `OptimizeOptions::append()`).
    - Physically sorted along slice normal `cross(row_cosines, col_cosines)`.
    - Projects `dicom_json_header` (`PixelData` stripped, `"00020010"` TransferSyntaxUID injected) for fast WADO-RS metadata reads without touching pixel payloads.
    - Stores decoded frames out-of-line in **`pixel_frame_blob`** (`lance::blob::blob_field_with_options` with `4 KiB` inline threshold -> `BlobKind::Packed` sidecar files), served via cached `Dataset` handles, `Dataset::take_blobs`, and `BlobFile::read` / `BlobFile::read_range`.
@@ -85,18 +85,24 @@ cd web && npm install && npm run build && cd ..
 cargo run --release -- --seed-on-start --port 8090 --data-dir ./data
 ```
 
-### Docker Quickstart
+### Docker, Compose & Kubernetes (CPU-Only / No GPU)
 
 ```bash
-# Run the published container image from GHCR (amd64)
+# Run the published container image from GHCR (amd64, CPU-only)
 docker run --rm -p 8090:8090 -e SEED_ON_START=true ghcr.io/brucearctor/dicom-lance:latest
+
+# Or start HTTP (:8090) + DIMSE SCP (:11112) with persistent storage via Docker Compose
+docker compose up -d
+
+# Or deploy to Kubernetes (CPU-only Deployment, PVC, Secret, and ClusterIP Service)
+kubectl apply -f deploy/k8s/dicom-lance.yaml
 
 # Or build locally (multi-stage Dockerfile with cargo-chef dependency layer caching)
 docker build -t dicom-lance .
 docker run --rm -p 8090:8090 -e SEED_ON_START=true dicom-lance
 ```
 
-Open **http://127.0.0.1:8090** in your browser.
+See [compose.yaml](compose.yaml), [deploy/k8s/dicom-lance.yaml](deploy/k8s/dicom-lance.yaml), and [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for production hardening, TLS reverse-proxy setup, DIMSE isolation, and Lance compaction runbooks. Open **http://127.0.0.1:8090** in your browser.
 
 ### Example `curl` Commands
 

@@ -26,7 +26,7 @@ COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 RUN cargo build --release --locked --bin dicom-lance
 
-# Stage 3: Minimal non-root runtime image
+# Stage 4: Minimal non-root runtime image
 FROM debian:bookworm-slim AS runtime
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
@@ -47,6 +47,6 @@ ENV HOST=0.0.0.0 \
     STATIC_DIR=/app/web/dist
 
 VOLUME ["/data"]
-EXPOSE 8090
+EXPOSE 8090 11112
 
 ENTRYPOINT ["/usr/local/bin/dicom-lance"]

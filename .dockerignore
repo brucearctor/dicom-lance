@@ -11,4 +11,6 @@
 /web/blob-report/
 /examples/pylance-embeddings/.venv/
 /examples/pylance-embeddings/.pytest_cache/
+/deploy/
+/compose.yaml
 .DS_Store
