@@ -4,6 +4,21 @@ All notable changes to `dicom-lance` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Streaming Multi-Frame WADO-RS Responses (`src/api.rs`, `src/store.rs`, `src/codecs.rs`)**:
+  - Added `resolve_frame_handles` and `read_resolved_frame_chunk` in `DicomLanceStore` plus `validate_wado_transcode_params` and zero-copy `transcode_frame_bytes_for_wado` in `src/codecs.rs`.
+  - Refactored `/dicomweb/.../frames/{frames}` (`wado_instance_frames`) to stream `multipart/related` chunks incrementally via `Body::from_stream` (`WADO_STREAM_CHUNK_FRAMES = 8`) while preserving upfront `404`/`406` validation and byte-identical multipart output.
+- **Scale-Aware Lance Vector Indexing & Fast Incremental Index Merges (`src/store.rs`)**:
+  - Added `compute_ivf_partitions` (`sqrt(rows)` scaling across `4..=256`), `should_use_ivf_pq` (`>= 25,000` frames -> `IVF_PQ` with `48` sub-vectors / `8`-bit PQ codes + `refine(2)`), and `compute_ivf_nprobes` (`20..=32` probes), plus `study_instance_uid IN (...)` predicate pushdown for `find_similar_frames` series metadata hydration.
+  - Updated `ensure_series_indexes` and `ensure_frames_indexes` to use `OptimizeOptions::append()` for incremental ingest deltas (`64.7 ms` 1-study `MergeInsert` vs `606.6 ms` in `v0.4.0`, `9.4x` speedup), keeping full index rebuilds on compaction (`force_rebuild = true`) and scale-tier transitions.
+- **Head-to-Head Rust & Python Benchmarks (`src/bin/dicom-lance-bench.rs`, `examples/pylance-embeddings/`, `BENCHMARKS.md`)**:
+  - Extended `dicom-lance-bench` with `--compare-flat-files`, `--chunk-studies`, and `--multiframe-batch` (`2.07 ms` p50 TTFB on `16 MiB` `512x512` 32-frame streaming vs `3.99 ms` buffered baseline; `525.1x` fewer files at `10,240` frames and `3.5x–3.9x` faster `/frames-manifest` metadata scans).
+  - Added `dicom_lance_embed.bench` (`--frames 2048 --dim 512`) comparing zero-copy `pylance` `take_blobs` (`17.18 ms` p50 batch / `1,855 fps`, `9` files) against SQLite WAL + flat `.raw` files (`13.43 ms` p50 warm-cache, `2,049` files).
+- **Tests**:
+  - Added Rust integration and unit tests for streaming multi-frame WADO-RS (`ExplicitVRLittleEndian`, `RLELossless`, `DeflatedImageFrame`, duplicate ordering, upfront `404`), `OptimizeOptions::append()` incremental ingest + KNN recall, IVF scaling helpers, flat-file comparison smoke check, and Python DataLoader benchmark smoke test.
+
 ## [0.4.0] - 2026-11-27
 
 ### Added

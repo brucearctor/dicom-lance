@@ -453,6 +453,43 @@ pub fn encode_deflated_image_frame(raw_pixels: &[u8]) -> Result<Vec<u8>, String>
     Ok(out)
 }
 
+pub fn validate_wado_transcode_params(
+    rows: usize,
+    columns: usize,
+    samples_per_pixel: usize,
+    bits_allocated: usize,
+    syntax: NegotiatedTransferSyntax,
+    is_byte_range: bool,
+) -> Result<(), String> {
+    if is_byte_range && syntax.is_compressed() {
+        return Err(
+            "HTTP Range requests require an uncompressed transfer syntax (1.2.840.10008.1.2.1)"
+                .to_string(),
+        );
+    }
+    if syntax == NegotiatedTransferSyntax::RleLossless {
+        if rows == 0 || columns == 0 || samples_per_pixel == 0 {
+            return Err(
+                "RLE Lossless requires non-zero dimensions and samples_per_pixel".to_string(),
+            );
+        }
+        if bits_allocated != 8 && bits_allocated != 16 {
+            return Err(format!(
+                "RLE Lossless only supports 8-bit or 16-bit samples, got {bits_allocated}"
+            ));
+        }
+        let num_segments = samples_per_pixel
+            .checked_mul(bits_allocated / 8)
+            .ok_or_else(|| "RLE segment count overflow".to_string())?;
+        if num_segments > 15 {
+            return Err(format!(
+                "RLE Lossless supports at most 15 segments, got {num_segments}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn transcode_frame_for_wado(
     raw_le_pixels: &[u8],
     rows: usize,
@@ -462,26 +499,48 @@ pub fn transcode_frame_for_wado(
     syntax: NegotiatedTransferSyntax,
     is_byte_range: bool,
 ) -> Result<Vec<u8>, String> {
+    validate_wado_transcode_params(
+        rows,
+        columns,
+        samples_per_pixel,
+        bits_allocated,
+        syntax,
+        is_byte_range,
+    )?;
     match syntax {
         NegotiatedTransferSyntax::ExplicitVrLittleEndian
         | NegotiatedTransferSyntax::ImplicitVrLittleEndian => Ok(raw_le_pixels.to_vec()),
         NegotiatedTransferSyntax::RleLossless => {
-            if is_byte_range {
-                return Err(
-                    "HTTP Range requests require an uncompressed transfer syntax (1.2.840.10008.1.2.1)"
-                        .to_string(),
-                );
-            }
             encode_rle_lossless_frame(raw_le_pixels, rows, columns, samples_per_pixel, bits_allocated)
         }
-        NegotiatedTransferSyntax::DeflatedImageFrame => {
-            if is_byte_range {
-                return Err(
-                    "HTTP Range requests require an uncompressed transfer syntax (1.2.840.10008.1.2.1)"
-                        .to_string(),
-                );
-            }
-            encode_deflated_image_frame(raw_le_pixels)
+        NegotiatedTransferSyntax::DeflatedImageFrame => encode_deflated_image_frame(raw_le_pixels),
+    }
+}
+
+/// Owned variant of [`transcode_frame_for_wado`] that avoids copying uncompressed frames.
+pub fn transcode_frame_bytes_for_wado(
+    raw_le_pixels: Vec<u8>,
+    rows: usize,
+    columns: usize,
+    samples_per_pixel: usize,
+    bits_allocated: usize,
+    syntax: NegotiatedTransferSyntax,
+    is_byte_range: bool,
+) -> Result<Vec<u8>, String> {
+    validate_wado_transcode_params(
+        rows,
+        columns,
+        samples_per_pixel,
+        bits_allocated,
+        syntax,
+        is_byte_range,
+    )?;
+    match syntax {
+        NegotiatedTransferSyntax::ExplicitVrLittleEndian
+        | NegotiatedTransferSyntax::ImplicitVrLittleEndian => Ok(raw_le_pixels),
+        NegotiatedTransferSyntax::RleLossless => {
+            encode_rle_lossless_frame(&raw_le_pixels, rows, columns, samples_per_pixel, bits_allocated)
         }
+        NegotiatedTransferSyntax::DeflatedImageFrame => encode_deflated_image_frame(&raw_le_pixels),
     }
 }

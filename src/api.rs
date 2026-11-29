@@ -1,4 +1,5 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::io;
 use std::net::SocketAddr;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -15,6 +16,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use bytes::Bytes;
+use futures::stream;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
@@ -22,7 +24,8 @@ use tower_http::services::{ServeDir, ServeFile};
 use tower_http::set_header::SetResponseHeaderLayer;
 
 use crate::codecs::{
-    negotiate_wado_accept, transcode_frame_for_wado, SUPPORTED_WADO_TRANSFER_SYNTAXES,
+    negotiate_wado_accept, transcode_frame_bytes_for_wado, validate_wado_transcode_params,
+    NegotiatedTransferSyntax, SUPPORTED_WADO_TRANSFER_SYNTAXES,
 };
 use crate::deid::DeidConfig;
 use crate::dicom_ingest::{parse_dicom_instances, parse_dicom_instances_with_deid, IngestError};
@@ -33,11 +36,12 @@ use crate::render::{
 };
 use crate::sr::{build_tid1500_measurement_sr, MeasurementSrRequest};
 use crate::store::{
-    DicomLanceStore, IngestReport, MaintenanceOptions, RenderedFrameBlob, SearchMode, StoreError,
-    StoreStats, StudySummary,
+    DicomLanceStore, IngestReport, MaintenanceOptions, RenderedFrameBlob, ResolvedFrameHandle,
+    SearchMode, StoreError, StoreStats, StudySummary,
 };
 
 const WADO_BOUNDARY: &str = "dicom-lance-boundary";
+const WADO_STREAM_CHUNK_FRAMES: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerConfig {
@@ -1017,6 +1021,18 @@ pub fn parse_frame_numbers(frames_str: &str) -> Result<Vec<i32>, ApiError> {
     Ok(out)
 }
 
+struct WadoFrameStreamState {
+    dataset: Arc<lance::Dataset>,
+    sop_label: String,
+    handles: Vec<ResolvedFrameHandle>,
+    next_idx: usize,
+    byte_range: Option<Range<u64>>,
+    syntax: NegotiatedTransferSyntax,
+    part_content_type: String,
+    pending: VecDeque<Bytes>,
+    finished: bool,
+}
+
 async fn wado_instance_frames(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1027,47 +1043,103 @@ async fn wado_instance_frames(
     let byte_range = parse_range_header(&headers);
     let negotiated = negotiate_wado_accept(headers.get(ACCEPT).and_then(|v| v.to_str().ok()))
         .map_err(ApiError::NotAcceptable)?;
-    if byte_range.is_some() && negotiated.syntax.is_compressed() {
+    let is_byte_range = byte_range.is_some();
+    if is_byte_range && negotiated.syntax.is_compressed() {
         return Err(ApiError::NotAcceptable(
             "HTTP Range requests require an uncompressed transfer syntax (1.2.840.10008.1.2.1)"
                 .to_string(),
         ));
     }
 
-    let payloads = state
+    let (dataset, handles) = state
         .store
-        .read_frame_blobs(&study, &series, &sop, &frame_numbers, byte_range.clone())
+        .resolve_frame_handles(&study, &series, &sop, &frame_numbers)
         .await?;
 
-    let mut encoded_parts = Vec::with_capacity(payloads.len());
-    for p in &payloads {
-        let encoded = transcode_frame_for_wado(
-            &p.bytes,
-            p.rows.max(0) as usize,
-            p.columns.max(0) as usize,
-            p.samples_per_pixel.max(0) as usize,
-            p.bits_allocated.max(0) as usize,
+    for h in &handles {
+        validate_wado_transcode_params(
+            h.rows.max(0) as usize,
+            h.columns.max(0) as usize,
+            h.samples_per_pixel.max(0) as usize,
+            h.bits_allocated.max(0) as usize,
             negotiated.syntax,
-            byte_range.is_some(),
+            is_byte_range,
         )
         .map_err(ApiError::NotAcceptable)?;
-        encoded_parts.push(encoded);
     }
-
-    let part_refs: Vec<(&str, &[u8])> = encoded_parts
-        .iter()
-        .map(|bytes| (negotiated.part_content_type.as_str(), bytes.as_slice()))
-        .collect();
-    let body = encode_multipart_related(WADO_BOUNDARY, &part_refs);
 
     let ct_header = format!(
         "multipart/related; type=\"{}\"; boundary=\"{WADO_BOUNDARY}\"",
         negotiated.multipart_type
     );
+    let stream_state = WadoFrameStreamState {
+        dataset,
+        sop_label: sop,
+        handles,
+        next_idx: 0,
+        byte_range,
+        syntax: negotiated.syntax,
+        part_content_type: negotiated.part_content_type,
+        pending: VecDeque::new(),
+        finished: false,
+    };
+
+    let body_stream = stream::try_unfold(stream_state, |mut st| async move {
+        loop {
+            if let Some(chunk) = st.pending.pop_front() {
+                return Ok::<_, io::Error>(Some((chunk, st)));
+            }
+            if st.finished {
+                return Ok(None);
+            }
+            if st.next_idx >= st.handles.len() {
+                st.finished = true;
+                return Ok(Some((
+                    Bytes::from(format!("--{WADO_BOUNDARY}--\r\n").into_bytes()),
+                    st,
+                )));
+            }
+
+            let end = (st.next_idx + WADO_STREAM_CHUNK_FRAMES).min(st.handles.len());
+            let chunk_handles = &st.handles[st.next_idx..end];
+            st.next_idx = end;
+            let raw_frames = DicomLanceStore::read_resolved_frame_chunk(
+                &st.dataset,
+                &st.sop_label,
+                chunk_handles,
+                st.byte_range.as_ref(),
+            )
+            .await
+            .map_err(|e| io::Error::other(e.to_string()))?;
+
+            let range_active = st.byte_range.is_some();
+            for (handle, raw_bytes) in chunk_handles.iter().zip(raw_frames) {
+                let encoded = transcode_frame_bytes_for_wado(
+                    raw_bytes,
+                    handle.rows.max(0) as usize,
+                    handle.columns.max(0) as usize,
+                    handle.samples_per_pixel.max(0) as usize,
+                    handle.bits_allocated.max(0) as usize,
+                    st.syntax,
+                    range_active,
+                )
+                .map_err(io::Error::other)?;
+                let part_header = format!(
+                    "--{WADO_BOUNDARY}\r\nContent-Type: {}\r\nContent-Length: {}\r\n\r\n",
+                    st.part_content_type,
+                    encoded.len()
+                );
+                st.pending.push_back(Bytes::from(part_header.into_bytes()));
+                st.pending.push_back(Bytes::from(encoded));
+                st.pending.push_back(Bytes::from_static(b"\r\n"));
+            }
+        }
+    });
+
     Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, ct_header)
-        .body(Body::from(body))
+        .body(Body::from_stream(body_stream))
         .map_err(|e| ApiError::BadRequest(e.to_string()))
 }
 

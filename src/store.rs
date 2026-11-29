@@ -18,6 +18,7 @@ use lance::Dataset;
 use lance_core::datatypes::BlobKind;
 use lance_core::ROW_ID;
 use lance_file::version::LanceFileVersion;
+use lance_index::optimize::OptimizeOptions;
 use lance_index::scalar::{FullTextSearchQuery, InvertedIndexParams, ScalarIndexParams};
 use lance_index::IndexType;
 use lance_linalg::distance::MetricType;
@@ -35,6 +36,38 @@ const FTS_INDEX_NAME: &str = "searchable_text_fts";
 const SERIES_VEC_INDEX_NAME: &str = "series_embedding_ivf_flat";
 const FRAMES_VEC_INDEX_NAME: &str = "frame_embedding_ivf_flat";
 const IVF_MIN_ROWS: usize = 256;
+const IVF_PQ_MIN_ROWS: usize = 25_000;
+const IVF_PQ_SUB_VECTORS: usize = 48;
+const IVF_PQ_BITS: u8 = 8;
+const IVF_PQ_MAX_ITERS: usize = 50;
+
+/// Computes an IVF partition count scaled to `sqrt(row_count)` within `[min_partitions, max_partitions]`.
+pub fn compute_ivf_partitions(
+    row_count: usize,
+    min_partitions: usize,
+    max_partitions: usize,
+) -> usize {
+    let min_p = min_partitions.max(1);
+    let max_p = max_partitions.max(min_p);
+    let sqrt_n = (row_count as f64).sqrt().round() as usize;
+    sqrt_n.clamp(min_p, max_p)
+}
+
+/// Returns true once the frame table crosses `25,000` rows, where IVF_PQ beats IVF_FLAT.
+pub fn should_use_ivf_pq(row_count: usize) -> bool {
+    row_count >= IVF_PQ_MIN_ROWS
+}
+
+/// Computes `nprobes` for vector KNN queries based on indexed frame count.
+pub fn compute_ivf_nprobes(row_count: usize) -> usize {
+    if row_count > 50_000 {
+        32
+    } else if row_count > 10_000 {
+        24
+    } else {
+        20
+    }
+}
 
 const SERIES_PROJECTION: &[&str] = &[
     "study_instance_uid",
@@ -272,6 +305,18 @@ pub struct FrameBlobPayload {
     pub blob_kind: String,
     pub total_blob_size: u64,
     pub bytes: Vec<u8>,
+}
+
+/// Resolved Lance row ID and pixel descriptor for streaming WADO-RS frame retrieval.
+#[derive(Debug, Clone)]
+pub struct ResolvedFrameHandle {
+    pub frame_number: i32,
+    pub row_id: u64,
+    pub transfer_syntax_uid: String,
+    pub rows: i32,
+    pub columns: i32,
+    pub samples_per_pixel: i32,
+    pub bits_allocated: i32,
 }
 
 #[derive(Debug, Clone)]
@@ -628,7 +673,7 @@ impl DicomLanceStore {
                 &["study_instance_uid", "series_instance_uid"],
             )
             .await?;
-        Self::ensure_series_indexes(&mut series_ds).await?;
+        Self::ensure_series_indexes(&mut series_ds, false).await?;
         *self.series_cache.write().await = Some(Arc::new(series_ds));
 
         if let Some(batch) = frames_batch {
@@ -644,7 +689,7 @@ impl DicomLanceStore {
                     ],
                 )
                 .await?;
-            Self::ensure_frames_indexes(&mut frames_ds).await?;
+            Self::ensure_frames_indexes(&mut frames_ds, false).await?;
             *self.frames_cache.write().await = Some(Arc::new(frames_ds));
         }
 
@@ -1173,14 +1218,14 @@ impl DicomLanceStore {
         Ok(cached_payloads)
     }
 
-    pub async fn read_frame_blobs(
+    /// Resolves frame row IDs and pixel metadata without reading any pixel blob payloads.
+    pub async fn resolve_frame_handles(
         &self,
         study_uid: &str,
         series_uid: &str,
         sop_uid: &str,
         frame_numbers: &[i32],
-        byte_range: Option<Range<u64>>,
-    ) -> Result<Vec<FrameBlobPayload>, StoreError> {
+    ) -> Result<(Arc<Dataset>, Vec<ResolvedFrameHandle>), StoreError> {
         let Some(dataset) = self.get_frames_dataset().await? else {
             return Err(StoreError::NotFound("frames dataset does not exist".to_string()));
         };
@@ -1243,47 +1288,128 @@ impl DicomLanceStore {
             }
         }
 
-        let mut requested = Vec::with_capacity(frame_numbers.len());
-        let mut unique_row_ids = Vec::new();
-        let mut seen_rids = HashSet::new();
+        let mut handles = Vec::with_capacity(frame_numbers.len());
         for &fnum in frame_numbers {
             let (rid, ts_uid, rows_i, cols_i, spp_i, bits_i) =
                 by_frame.get(&fnum).ok_or_else(|| {
                     StoreError::NotFound(format!("frame {fnum} not found for {sop_uid}"))
                 })?;
-            requested.push((
-                fnum,
-                *rid,
-                ts_uid.clone(),
-                *rows_i,
-                *cols_i,
-                *spp_i,
-                *bits_i,
-            ));
-            if seen_rids.insert(*rid) {
-                unique_row_ids.push(*rid);
-            }
+            handles.push(ResolvedFrameHandle {
+                frame_number: fnum,
+                row_id: *rid,
+                transfer_syntax_uid: ts_uid.clone(),
+                rows: *rows_i,
+                columns: *cols_i,
+                samples_per_pixel: *spp_i,
+                bits_allocated: *bits_i,
+            });
         }
 
-        let cached_payloads =
-            Self::read_unique_frame_blobs(&dataset, sop_uid, &unique_row_ids, byte_range.as_ref())
-                .await?;
+        Ok((dataset, handles))
+    }
 
-        let mut results = Vec::with_capacity(requested.len());
-        for (frame_number, rid, ts_uid, rows_i, cols_i, spp_i, bits_i) in requested {
-            let (blob_kind, total_blob_size, bytes) = cached_payloads
-                .get(&rid)
-                .ok_or_else(|| StoreError::NotFound(format!("missing blob cache for row {rid}")))?;
+    /// Reads raw pixel byte buffers for a chunk of resolved frame handles in order.
+    pub async fn read_resolved_frame_chunk(
+        dataset: &Arc<Dataset>,
+        sop_label: &str,
+        handles: &[ResolvedFrameHandle],
+        byte_range: Option<&Range<u64>>,
+    ) -> Result<Vec<Vec<u8>>, StoreError> {
+        let mut unique_row_ids = Vec::with_capacity(handles.len());
+        let mut counts: HashMap<u64, usize> = HashMap::with_capacity(handles.len());
+        for h in handles {
+            let cnt = counts.entry(h.row_id).or_insert(0);
+            if *cnt == 0 {
+                unique_row_ids.push(h.row_id);
+            }
+            *cnt += 1;
+        }
+
+        let mut cached_payloads =
+            Self::read_unique_frame_blobs(dataset, sop_label, &unique_row_ids, byte_range).await?;
+
+        let mut out = Vec::with_capacity(handles.len());
+        for h in handles {
+            let rem = counts.get_mut(&h.row_id).expect("row id count exists");
+            *rem -= 1;
+            let bytes = if *rem == 0 {
+                cached_payloads
+                    .remove(&h.row_id)
+                    .ok_or_else(|| {
+                        StoreError::NotFound(format!("missing blob cache for row {}", h.row_id))
+                    })?
+                    .2
+            } else {
+                cached_payloads
+                    .get(&h.row_id)
+                    .ok_or_else(|| {
+                        StoreError::NotFound(format!("missing blob cache for row {}", h.row_id))
+                    })?
+                    .2
+                    .clone()
+            };
+            out.push(bytes);
+        }
+
+        Ok(out)
+    }
+
+    pub async fn read_frame_blobs(
+        &self,
+        study_uid: &str,
+        series_uid: &str,
+        sop_uid: &str,
+        frame_numbers: &[i32],
+        byte_range: Option<Range<u64>>,
+    ) -> Result<Vec<FrameBlobPayload>, StoreError> {
+        let (dataset, handles) = self
+            .resolve_frame_handles(study_uid, series_uid, sop_uid, frame_numbers)
+            .await?;
+
+        let mut unique_row_ids = Vec::with_capacity(handles.len());
+        let mut counts: HashMap<u64, usize> = HashMap::with_capacity(handles.len());
+        for h in &handles {
+            let cnt = counts.entry(h.row_id).or_insert(0);
+            if *cnt == 0 {
+                unique_row_ids.push(h.row_id);
+            }
+            *cnt += 1;
+        }
+
+        let mut cached_payloads = Self::read_unique_frame_blobs(
+            &dataset,
+            sop_uid,
+            &unique_row_ids,
+            byte_range.as_ref(),
+        )
+        .await?;
+
+        let mut results = Vec::with_capacity(handles.len());
+        for h in handles {
+            let rem = counts.get_mut(&h.row_id).expect("row id count exists");
+            *rem -= 1;
+            let (blob_kind, total_blob_size, bytes) = if *rem == 0 {
+                cached_payloads.remove(&h.row_id).ok_or_else(|| {
+                    StoreError::NotFound(format!("missing blob cache for row {}", h.row_id))
+                })?
+            } else {
+                cached_payloads
+                    .get(&h.row_id)
+                    .cloned()
+                    .ok_or_else(|| {
+                        StoreError::NotFound(format!("missing blob cache for row {}", h.row_id))
+                    })?
+            };
             results.push(FrameBlobPayload {
-                frame_number,
-                transfer_syntax_uid: ts_uid,
-                rows: rows_i,
-                columns: cols_i,
-                samples_per_pixel: spp_i,
-                bits_allocated: bits_i,
-                blob_kind: blob_kind.clone(),
-                total_blob_size: *total_blob_size,
-                bytes: bytes.clone(),
+                frame_number: h.frame_number,
+                transfer_syntax_uid: h.transfer_syntax_uid,
+                rows: h.rows,
+                columns: h.columns,
+                samples_per_pixel: h.samples_per_pixel,
+                bits_allocated: h.bits_allocated,
+                blob_kind,
+                total_blob_size,
+                bytes,
             });
         }
 
@@ -1583,6 +1709,8 @@ impl DicomLanceStore {
         let limit_clamped = limit.clamp(1, 50);
         let k_fetch = limit_clamped + usize::from(exclude_self);
 
+        let total_frame_rows = frames_ds.count_rows(None).await?;
+
         let mut knn_scan = frames_ds.scan();
         knn_scan.project(&[
             "study_instance_uid",
@@ -1603,36 +1731,63 @@ impl DicomLanceStore {
         let q_arr = Float32Array::from(query_vec);
         knn_scan.nearest("frame_embedding", &q_arr, k_fetch)?;
         knn_scan.distance_metric(MetricType::Cosine);
+        knn_scan.nprobes(compute_ivf_nprobes(total_frame_rows));
+        if should_use_ivf_pq(total_frame_rows) {
+            knn_scan.refine(2);
+        }
 
         let batches: Vec<RecordBatch> = knn_scan.try_into_stream().await?.try_collect().await?;
 
+        let mut needed_studies: Vec<String> = Vec::new();
+        let mut seen_studies: HashSet<String> = HashSet::new();
+        for batch in &batches {
+            let studies = batch["study_instance_uid"].as_string::<i32>();
+            for i in 0..batch.num_rows() {
+                let st = studies.value(i);
+                if seen_studies.insert(st.to_string()) {
+                    needed_studies.push(st.to_string());
+                }
+            }
+        }
+
         let mut series_meta: HashMap<(String, String), (String, String, String)> = HashMap::new();
-        if let Some(series_ds) = self.get_series_dataset().await? {
-            let mut meta_scan = series_ds.scan();
-            meta_scan.project(&[
-                "study_instance_uid",
-                "series_instance_uid",
-                "modality",
-                "series_description",
-                "patient_name",
-            ])?;
-            let meta_batches: Vec<RecordBatch> =
-                meta_scan.try_into_stream().await?.try_collect().await?;
-            for mb in meta_batches {
-                let m_studies = mb["study_instance_uid"].as_string::<i32>();
-                let m_series = mb["series_instance_uid"].as_string::<i32>();
-                let m_mods = mb["modality"].as_string::<i32>();
-                let m_descs = mb["series_description"].as_string::<i32>();
-                let m_pats = mb["patient_name"].as_string::<i32>();
-                for i in 0..mb.num_rows() {
-                    series_meta.insert(
-                        (m_studies.value(i).to_string(), m_series.value(i).to_string()),
-                        (
-                            m_mods.value(i).to_string(),
-                            m_descs.value(i).to_string(),
-                            m_pats.value(i).to_string(),
-                        ),
-                    );
+        if !needed_studies.is_empty() {
+            if let Some(series_ds) = self.get_series_dataset().await? {
+                let in_list = needed_studies
+                    .iter()
+                    .filter_map(|uid| validate_sql_literal(uid, "study_instance_uid").ok())
+                    .map(|safe| format!("'{safe}'"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let mut meta_scan = series_ds.scan();
+                meta_scan.project(&[
+                    "study_instance_uid",
+                    "series_instance_uid",
+                    "modality",
+                    "series_description",
+                    "patient_name",
+                ])?;
+                if !in_list.is_empty() {
+                    meta_scan.filter(&format!("study_instance_uid IN ({in_list})"))?;
+                }
+                let meta_batches: Vec<RecordBatch> =
+                    meta_scan.try_into_stream().await?.try_collect().await?;
+                for mb in meta_batches {
+                    let m_studies = mb["study_instance_uid"].as_string::<i32>();
+                    let m_series = mb["series_instance_uid"].as_string::<i32>();
+                    let m_mods = mb["modality"].as_string::<i32>();
+                    let m_descs = mb["series_description"].as_string::<i32>();
+                    let m_pats = mb["patient_name"].as_string::<i32>();
+                    for i in 0..mb.num_rows() {
+                        series_meta.insert(
+                            (m_studies.value(i).to_string(), m_series.value(i).to_string()),
+                            (
+                                m_mods.value(i).to_string(),
+                                m_descs.value(i).to_string(),
+                                m_pats.value(i).to_string(),
+                            ),
+                        );
+                    }
                 }
             }
         }
@@ -1767,10 +1922,37 @@ impl DicomLanceStore {
         })
     }
 
-    async fn ensure_series_indexes(series_ds: &mut Dataset) -> Result<(), StoreError> {
+    async fn ensure_series_indexes(
+        series_ds: &mut Dataset,
+        force_rebuild: bool,
+    ) -> Result<(), StoreError> {
         let series_rows = series_ds.count_rows(None).await?;
         if series_rows == 0 {
             return Ok(());
+        }
+
+        let existing: HashSet<String> = series_ds
+            .load_indices()
+            .await?
+            .iter()
+            .map(|idx| idx.name.clone())
+            .collect();
+        let has_base = existing.contains(FTS_INDEX_NAME)
+            && existing.contains("series_study_uid_btree")
+            && existing.contains("series_modality_btree");
+        let needs_vec = series_rows >= IVF_MIN_ROWS;
+        let has_vec = existing.contains(SERIES_VEC_INDEX_NAME);
+
+        if !force_rebuild && has_base && (!needs_vec || has_vec) {
+            match series_ds.optimize_indices(&OptimizeOptions::append()).await {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    tracing::warn!(
+                        %err,
+                        "incremental series optimize_indices failed; falling back to full rebuild"
+                    );
+                }
+            }
         }
 
         series_ds
@@ -1801,8 +1983,8 @@ impl DicomLanceStore {
             )
             .await?;
 
-        if series_rows >= IVF_MIN_ROWS {
-            let partitions = (series_rows / 64).clamp(1, 32);
+        if needs_vec {
+            let partitions = compute_ivf_partitions(series_rows, 1, 64);
             let vec_params = VectorIndexParams::ivf_flat(partitions, MetricType::Cosine);
             series_ds
                 .create_index(
@@ -1817,10 +1999,52 @@ impl DicomLanceStore {
         Ok(())
     }
 
-    async fn ensure_frames_indexes(frames_ds: &mut Dataset) -> Result<(), StoreError> {
+    async fn ensure_frames_indexes(
+        frames_ds: &mut Dataset,
+        force_rebuild: bool,
+    ) -> Result<(), StoreError> {
         let frame_rows = frames_ds.count_rows(None).await?;
         if frame_rows == 0 {
             return Ok(());
+        }
+
+        let existing: HashSet<String> = frames_ds
+            .load_indices()
+            .await?
+            .iter()
+            .map(|idx| idx.name.clone())
+            .collect();
+        let has_scalar = existing.contains("frames_study_uid_btree")
+            && existing.contains("frames_series_uid_btree")
+            && existing.contains("frames_sop_uid_btree");
+        let needs_vec = frame_rows >= IVF_MIN_ROWS;
+        let has_vec = existing.contains(FRAMES_VEC_INDEX_NAME);
+        let wants_pq = should_use_ivf_pq(frame_rows);
+
+        let vec_ready = if !needs_vec {
+            true
+        } else if !has_vec {
+            false
+        } else if wants_pq {
+            frames_ds
+                .index_statistics(FRAMES_VEC_INDEX_NAME)
+                .await
+                .map(|stats| stats.contains("IVF_PQ"))
+                .unwrap_or(false)
+        } else {
+            true
+        };
+
+        if !force_rebuild && has_scalar && vec_ready {
+            match frames_ds.optimize_indices(&OptimizeOptions::append()).await {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    tracing::warn!(
+                        %err,
+                        "incremental frames optimize_indices failed; falling back to full rebuild"
+                    );
+                }
+            }
         }
 
         frames_ds
@@ -1851,9 +2075,19 @@ impl DicomLanceStore {
             )
             .await?;
 
-        if frame_rows >= IVF_MIN_ROWS {
-            let partitions = (frame_rows / 64).clamp(4, 64);
-            let vec_params = VectorIndexParams::ivf_flat(partitions, MetricType::Cosine);
+        if needs_vec {
+            let partitions = compute_ivf_partitions(frame_rows, 4, 256);
+            let vec_params = if wants_pq {
+                VectorIndexParams::ivf_pq(
+                    partitions,
+                    IVF_PQ_BITS,
+                    IVF_PQ_SUB_VECTORS,
+                    MetricType::Cosine,
+                    IVF_PQ_MAX_ITERS,
+                )
+            } else {
+                VectorIndexParams::ivf_flat(partitions, MetricType::Cosine)
+            };
             frames_ds
                 .create_index(
                     &["frame_embedding"],
@@ -1935,9 +2169,9 @@ impl DicomLanceStore {
         let compaction = compact_files(&mut ds, compact_opts, None).await?;
         if compaction.fragments_removed > 0 {
             if is_series {
-                Self::ensure_series_indexes(&mut ds).await?;
+                Self::ensure_series_indexes(&mut ds, true).await?;
             } else {
-                Self::ensure_frames_indexes(&mut ds).await?;
+                Self::ensure_frames_indexes(&mut ds, true).await?;
             }
         }
 

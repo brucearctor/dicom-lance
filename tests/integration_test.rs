@@ -9,22 +9,25 @@ use dicom_core::value::{DataSetSequence, PixelFragmentSequence};
 use dicom_core::{DataElement, Length, PrimitiveValue, Tag, VR};
 use dicom_dictionary_std::{tags, uids};
 use dicom_lance::api::{
-    build_router, build_router_with_config, seed_phantoms_into_store,
-    seed_phantoms_into_store_with_deid, ServerConfig,
+    build_router, build_router_with_config, encode_multipart_related, seed_phantoms_into_store,
+    seed_phantoms_into_store_with_deid, split_multipart_related, ServerConfig,
 };
 use dicom_lance::codecs::{
-    encode_rle_lossless_frame, TS_DEFLATED_IMAGE_FRAME, TS_EXPLICIT_VR_LE, TS_RLE_LOSSLESS,
+    encode_deflated_image_frame, encode_rle_lossless_frame, TS_DEFLATED_IMAGE_FRAME,
+    TS_EXPLICIT_VR_LE, TS_RLE_LOSSLESS,
 };
 use dicom_lance::deid::DeidConfig;
+use dicom_lance::dicom_ingest::IngestedSeries;
 use dicom_lance::embedding::{Embedder, HttpEmbedder};
 use dicom_lance::phantom::{
     generate_phantom_dicom_files, CT_DIM, CT_SEG_FRAMES, CT_SEG_SERIES_UID, CT_SERIES_UID,
     CT_SLICES, CT_STUDY_UID, MR_SLICES, MR_STUDY_UID,
 };
-use dicom_lance::schema::EMBEDDING_DIM;
+use dicom_lance::schema::{FrameRecord, SeriesRecord, EMBEDDING_DIM};
 use dicom_lance::seg::{rgb_to_dicom_cielab, SEGMENTATION_STORAGE_UID};
 use dicom_lance::store::{
-    parse_storage_root, DicomLanceStore, SearchMode, StoreStats,
+    compute_ivf_nprobes, compute_ivf_partitions, parse_storage_root, should_use_ivf_pq,
+    DicomLanceStore, SearchMode, StoreStats,
 };
 use dicom_object::{from_reader, FileMetaTableBuilder, InMemDicomObject};
 use dicom_pixeldata::Transcode;
@@ -2368,4 +2371,354 @@ async fn wado_rs_rendered_png_jpeg_window_viewport_and_multipart() {
             .unwrap();
         assert_eq!(bad_res.status(), StatusCode::BAD_REQUEST, "expected 400 for {bad_qs}");
     }
+}
+
+#[test]
+fn ivf_scaling_helpers_are_monotonic_and_bounded() {
+    assert_eq!(compute_ivf_partitions(0, 4, 256), 4);
+    assert_eq!(compute_ivf_partitions(256, 4, 256), 16);
+    assert_eq!(compute_ivf_partitions(1024, 4, 256), 32);
+    assert_eq!(compute_ivf_partitions(10_240, 4, 256), 101);
+    assert_eq!(compute_ivf_partitions(200_000, 4, 256), 256);
+
+    assert!(!should_use_ivf_pq(24_999));
+    assert!(should_use_ivf_pq(25_000));
+
+    assert!(compute_ivf_nprobes(500) <= compute_ivf_nprobes(20_000));
+    assert!(compute_ivf_nprobes(20_000) <= compute_ivf_nprobes(80_000));
+}
+
+#[tokio::test]
+async fn streaming_multiframe_wado_rs_matches_individual_frames_byte_for_byte() {
+    let tmp = TempDir::new().unwrap();
+    let store = Arc::new(DicomLanceStore::new(tmp.path()));
+
+    let study_uid = "1.2.826.0.1.3680043.10.5432.8801";
+    let series_uid = format!("{study_uid}.1");
+    let sop_uid = format!("{series_uid}.1");
+    let dim = 32usize;
+    let total_frames = 20usize;
+
+    let mut raw_frames = Vec::with_capacity(total_frames);
+    let mut records = Vec::with_capacity(total_frames);
+    for idx in 0..total_frames {
+        let mut px = vec![0u8; dim * dim * 2];
+        for (px_i, chunk) in px.chunks_exact_mut(2).enumerate() {
+            let val = ((idx * 131 + px_i) & 0x0fff) as u16;
+            chunk.copy_from_slice(&val.to_le_bytes());
+        }
+        raw_frames.push(px.clone());
+        records.push(FrameRecord {
+            study_instance_uid: study_uid.to_string(),
+            series_instance_uid: series_uid.clone(),
+            sop_instance_uid: sop_uid.clone(),
+            sop_class_uid: "1.2.840.10008.5.1.4.1.1.2.1".to_string(),
+            instance_number: 1,
+            frame_number: (idx + 1) as i32,
+            slice_sort_index: idx as i32,
+            rows: dim as i32,
+            columns: dim as i32,
+            samples_per_pixel: 1,
+            bits_allocated: 16,
+            bits_stored: 12,
+            high_bit: 11,
+            pixel_representation: 0,
+            photometric_interpretation: "MONOCHROME2".to_string(),
+            transfer_syntax_uid: TS_EXPLICIT_VR_LE.to_string(),
+            rescale_slope: 1.0,
+            rescale_intercept: -1024.0,
+            window_center: 40.0,
+            window_width: 400.0,
+            slice_location: idx as f64 * 1.5,
+            slice_thickness: 1.5,
+            pixel_spacing_row_mm: 0.75,
+            pixel_spacing_col_mm: 0.75,
+            ipp_x: -50.0,
+            ipp_y: -50.0,
+            ipp_z: idx as f64 * 1.5,
+            iop: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            dicom_json_header: r#"{"00280008":{"vr":"IS","Value":["20"]}}"#.to_string(),
+            frame_embedding: None,
+            pixel_bytes: px,
+        });
+    }
+
+    store
+        .ingest(&[IngestedSeries {
+            series: SeriesRecord {
+                study_instance_uid: study_uid.to_string(),
+                series_instance_uid: series_uid.clone(),
+                patient_id: "STREAM-01".to_string(),
+                patient_name: "Stream^Patient".to_string(),
+                accession_number: "ACC-STREAM".to_string(),
+                study_date: "20261128".to_string(),
+                study_description: "Enhanced CT MultiFrame Stream".to_string(),
+                modality: "CT".to_string(),
+                body_part_examined: "CHEST".to_string(),
+                series_number: 1,
+                series_description: "Stream Volume".to_string(),
+                instance_count: 1,
+                frame_count: total_frames as i32,
+                rows: dim as i32,
+                columns: dim as i32,
+                spacing_x_mm: 0.75,
+                spacing_y_mm: 0.75,
+                spacing_z_mm: 1.5,
+                window_center_default: 40.0,
+                window_width_default: 400.0,
+                is_volumetric: true,
+                sr_text: String::new(),
+                searchable_text: "STREAM-01 CT Chest".to_string(),
+                series_embedding: None,
+                thumbnail_png: None,
+                updated_at_micros: 1_764_180_000_000_000,
+            },
+            frames: records,
+        }])
+        .await
+        .unwrap();
+
+    let app = build_router(store.clone(), None);
+    let all_list = (1..=total_frames)
+        .map(|n| n.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+
+    // 1. All 20 frames across chunk boundary (WADO_STREAM_CHUNK_FRAMES = 8) ExplicitVRLittleEndian
+    let res_raw = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/dicomweb/studies/{study_uid}/series/{series_uid}/instances/{sop_uid}/frames/{all_list}"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_raw.status(), StatusCode::OK);
+    let body_raw = res_raw.into_body().collect().await.unwrap().to_bytes();
+    let expected_raw_parts: Vec<(&str, &[u8])> = raw_frames
+        .iter()
+        .map(|b| (
+            "application/octet-stream; transfer-syntax=1.2.840.10008.1.2.1",
+            b.as_slice(),
+        ))
+        .collect();
+    assert_eq!(
+        body_raw.as_ref(),
+        encode_multipart_related("dicom-lance-boundary", &expected_raw_parts).as_slice()
+    );
+
+    // 2. Duplicate / out-of-order frames (`3,1,3`) preserve requested order & bytes
+    let res_dup = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/dicomweb/studies/{study_uid}/series/{series_uid}/instances/{sop_uid}/frames/3,1,3"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_dup.status(), StatusCode::OK);
+    let parts_dup = split_multipart_related(
+        &res_dup.into_body().collect().await.unwrap().to_bytes(),
+        "dicom-lance-boundary",
+    );
+    assert_eq!(parts_dup.len(), 3);
+    assert_eq!(parts_dup[0].as_ref(), raw_frames[2].as_slice());
+    assert_eq!(parts_dup[1].as_ref(), raw_frames[0].as_slice());
+    assert_eq!(parts_dup[2].as_ref(), raw_frames[2].as_slice());
+
+    // 3. Streaming RLELossless (1..20)
+    let res_rle = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/dicomweb/studies/{study_uid}/series/{series_uid}/instances/{sop_uid}/frames/{all_list}"
+                ))
+                .header(
+                    header::ACCEPT,
+                    format!("multipart/related; type=\"image/dicom-rle\"; transfer-syntax={TS_RLE_LOSSLESS}"),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_rle.status(), StatusCode::OK);
+    let parts_rle = split_multipart_related(
+        &res_rle.into_body().collect().await.unwrap().to_bytes(),
+        "dicom-lance-boundary",
+    );
+    assert_eq!(parts_rle.len(), total_frames);
+    for (idx, part) in parts_rle.iter().enumerate() {
+        let expected = encode_rle_lossless_frame(&raw_frames[idx], dim, dim, 1, 16).unwrap();
+        assert_eq!(part.as_ref(), expected.as_slice());
+    }
+
+    // 4. Streaming DeflatedImageFrame (1..5)
+    let res_deflate = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/dicomweb/studies/{study_uid}/series/{series_uid}/instances/{sop_uid}/frames/1,2,3,4,5"
+                ))
+                .header(
+                    header::ACCEPT,
+                    format!(
+                        "multipart/related; type=\"application/octet-stream\"; transfer-syntax={TS_DEFLATED_IMAGE_FRAME}"
+                    ),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_deflate.status(), StatusCode::OK);
+    let parts_deflate = split_multipart_related(
+        &res_deflate.into_body().collect().await.unwrap().to_bytes(),
+        "dicom-lance-boundary",
+    );
+    assert_eq!(parts_deflate.len(), 5);
+    for (idx, part) in parts_deflate.iter().enumerate() {
+        let expected = encode_deflated_image_frame(&raw_frames[idx]).unwrap();
+        assert_eq!(part.as_ref(), expected.as_slice());
+    }
+
+    // 5. Missing frame rejects upfront with 404 before streaming 200 OK
+    let res_missing = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/dicomweb/studies/{study_uid}/series/{series_uid}/instances/{sop_uid}/frames/1,999"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_missing.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn incremental_multi_batch_ingest_optimizes_indexes_and_preserves_knn() {
+    let tmp = TempDir::new().unwrap();
+    let store = Arc::new(DicomLanceStore::new(tmp.path()));
+
+    let make_batch = |study_idx: usize, count: usize| -> IngestedSeries {
+        let study_uid = format!("1.2.826.0.1.3680043.10.5432.99{study_idx:02}");
+        let series_uid = format!("{study_uid}.1");
+        let mut frames = Vec::with_capacity(count);
+        for z in 0..count {
+            let mut emb = vec![0.0_f32; EMBEDDING_DIM as usize];
+            emb[(study_idx * 17 + z) % 256] = 1.0;
+            emb[512 + (z % 128)] = 0.5;
+            let norm = emb.iter().map(|v| v * v).sum::<f32>().sqrt();
+            for v in &mut emb {
+                *v /= norm;
+            }
+            frames.push(FrameRecord {
+                study_instance_uid: study_uid.clone(),
+                series_instance_uid: series_uid.clone(),
+                sop_instance_uid: format!("{series_uid}.{}", z + 1),
+                sop_class_uid: "1.2.840.10008.5.1.4.1.1.2".to_string(),
+                instance_number: (z + 1) as i32,
+                frame_number: 1,
+                slice_sort_index: z as i32,
+                rows: 16,
+                columns: 16,
+                samples_per_pixel: 1,
+                bits_allocated: 16,
+                bits_stored: 12,
+                high_bit: 11,
+                pixel_representation: 0,
+                photometric_interpretation: "MONOCHROME2".to_string(),
+                transfer_syntax_uid: TS_EXPLICIT_VR_LE.to_string(),
+                rescale_slope: 1.0,
+                rescale_intercept: -1024.0,
+                window_center: -600.0,
+                window_width: 1500.0,
+                slice_location: z as f64,
+                slice_thickness: 1.0,
+                pixel_spacing_row_mm: 1.0,
+                pixel_spacing_col_mm: 1.0,
+                ipp_x: 0.0,
+                ipp_y: 0.0,
+                ipp_z: z as f64,
+                iop: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                dicom_json_header: r#"{"00280010":{"vr":"US","Value":[16]}}"#.to_string(),
+                frame_embedding: Some(emb),
+                pixel_bytes: vec![0u8; 16 * 16 * 2],
+            });
+        }
+        IngestedSeries {
+            series: SeriesRecord {
+                study_instance_uid: study_uid,
+                series_instance_uid: series_uid,
+                patient_id: format!("INC-{study_idx}"),
+                patient_name: format!("Inc^Subject{study_idx}"),
+                accession_number: format!("ACC-INC-{study_idx}"),
+                study_date: "20261128".to_string(),
+                study_description: "Incremental Scale Test".to_string(),
+                modality: "CT".to_string(),
+                body_part_examined: "CHEST".to_string(),
+                series_number: 1,
+                series_description: "Thin".to_string(),
+                instance_count: count as i32,
+                frame_count: count as i32,
+                rows: 16,
+                columns: 16,
+                spacing_x_mm: 1.0,
+                spacing_y_mm: 1.0,
+                spacing_z_mm: 1.0,
+                window_center_default: -600.0,
+                window_width_default: 1500.0,
+                is_volumetric: true,
+                sr_text: String::new(),
+                searchable_text: format!("INC-{study_idx} Thin CT"),
+                series_embedding: None,
+                thumbnail_png: None,
+                updated_at_micros: 1_764_180_000_000_000,
+            },
+            frames,
+        }
+    };
+
+    // First batch >= 256 triggers IVF_FLAT creation on frame_embedding
+    store.ingest(&[make_batch(1, 280)]).await.unwrap();
+    // Second incremental batch exercises OptimizeOptions::append() path
+    store.ingest(&[make_batch(2, 64)]).await.unwrap();
+
+    let stats = store.get_stats().await.unwrap();
+    assert_eq!(stats.frames_dataset.row_count, 344);
+    assert!(
+        stats
+            .frames_dataset
+            .indexes
+            .iter()
+            .any(|name| name == "frame_embedding_ivf_flat"),
+        "expected IVF index after incremental append, got {:?}",
+        stats.frames_dataset.indexes
+    );
+
+    let hits = store
+        .find_similar_frames(
+            "1.2.826.0.1.3680043.10.5432.9902",
+            "1.2.826.0.1.3680043.10.5432.9902.1",
+            "1.2.826.0.1.3680043.10.5432.9902.1.1",
+            1,
+            5,
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 5);
 }
