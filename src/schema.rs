@@ -46,6 +46,8 @@ pub struct SeriesRecord {
     pub series_embedding: Option<Vec<f32>>,
     pub thumbnail_png: Option<Vec<u8>>,
     pub updated_at_micros: i64,
+    #[serde(default)]
+    pub embedding_model: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -81,6 +83,7 @@ pub struct FrameRecord {
     pub dicom_json_header: String,
     pub frame_embedding: Option<Vec<f32>>,
     pub pixel_bytes: Vec<u8>,
+    pub embedding_model: Option<String>,
 }
 
 pub fn dicom_series_schema() -> Arc<Schema> {
@@ -118,6 +121,7 @@ pub fn dicom_series_schema() -> Arc<Schema> {
         ),
         Field::new("thumbnail_png", DataType::Binary, true),
         Field::new("updated_at_micros", DataType::Int64, false),
+        Field::new("embedding_model", DataType::Utf8, true),
     ]))
 }
 
@@ -169,6 +173,7 @@ pub fn dicom_frames_schema() -> Arc<Schema> {
             true,
             BlobFieldOptions::default().with_inline_size_threshold(4096),
         ),
+        Field::new("embedding_model", DataType::Utf8, true),
     ]))
 }
 
@@ -231,6 +236,8 @@ pub fn build_series_batch(series: &[SeriesRecord]) -> Result<RecordBatch, Schema
     }
     let thumbnails = thumb_builder.finish();
     let updated_at = Int64Array::from_iter_values(series.iter().map(|s| s.updated_at_micros));
+    let embedding_models =
+        StringArray::from_iter(series.iter().map(|s| s.embedding_model.as_deref()));
 
     Ok(RecordBatch::try_new(
         schema,
@@ -261,6 +268,7 @@ pub fn build_series_batch(series: &[SeriesRecord]) -> Result<RecordBatch, Schema
             Arc::new(series_embeddings),
             Arc::new(thumbnails),
             Arc::new(updated_at),
+            Arc::new(embedding_models),
         ],
     )?)
 }
@@ -339,6 +347,8 @@ pub fn build_frames_batch(frames: &[FrameRecord]) -> Result<RecordBatch, SchemaE
         }
     }
     let pixel_blobs = blob_builder.finish()?;
+    let embedding_models =
+        StringArray::from_iter(frames.iter().map(|f| f.embedding_model.as_deref()));
 
     Ok(RecordBatch::try_new(
         schema,
@@ -374,6 +384,7 @@ pub fn build_frames_batch(frames: &[FrameRecord]) -> Result<RecordBatch, SchemaE
             Arc::new(json_headers),
             Arc::new(frame_embeddings),
             pixel_blobs,
+            Arc::new(embedding_models),
         ],
     )?)
 }

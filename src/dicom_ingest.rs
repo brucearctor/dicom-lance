@@ -742,6 +742,7 @@ fn parse_single_dicom(bytes: &[u8], deid: Option<&DeidConfig>) -> Result<ParsedI
                 dicom_json_header: dicom_json_header.clone(),
                 frame_embedding: None,
                 pixel_bytes,
+                embedding_model: None,
             });
         }
     }
@@ -925,10 +926,124 @@ pub fn parse_dicom_instances_with_deid(
                 series_embedding: None,
                 thumbnail_png: thumb,
                 updated_at_micros: updated_at,
+                embedding_model: None,
             },
             frames,
         });
     }
 
     Ok(output)
+}
+
+#[derive(Debug, Clone)]
+pub struct DecodedQueryImage {
+    pub frame: FrameRecord,
+    pub source_kind: &'static str,
+    pub width: u32,
+    pub height: u32,
+}
+
+pub const MAX_QUERY_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_QUERY_IMAGE_DIM: u32 = 8192;
+
+fn decode_dicom_query_frame(bytes: &[u8]) -> Result<DecodedQueryImage, String> {
+    let series_list = parse_dicom_instances(&[Bytes::copy_from_slice(bytes)])
+        .map_err(|e| format!("failed to decode DICOM query object: {e}"))?;
+    for s in series_list {
+        let frames: Vec<FrameRecord> = s
+            .frames
+            .into_iter()
+            .filter(|f| !f.pixel_bytes.is_empty() && f.rows > 0 && f.columns > 0)
+            .collect();
+        if !frames.is_empty() {
+            let mid = frames.len() / 2;
+            let frame = frames.into_iter().nth(mid).expect("middle frame present");
+            let width = frame.columns as u32;
+            let height = frame.rows as u32;
+            return Ok(DecodedQueryImage {
+                frame,
+                source_kind: "dicom",
+                width,
+                height,
+            });
+        }
+    }
+    Err("DICOM upload contained no decodable pixel frames".to_string())
+}
+
+/// Decodes an uploaded PNG/JPEG/WebP raster image or DICOM Part-10 file into a normalized `FrameRecord`
+/// suitable for visual similarity embedding extraction.
+pub fn decode_query_image_to_frame(bytes: &[u8]) -> Result<DecodedQueryImage, String> {
+    if bytes.is_empty() {
+        return Err("uploaded query image is empty".to_string());
+    }
+    if bytes.len() > MAX_QUERY_IMAGE_BYTES {
+        return Err(format!(
+            "query image exceeds maximum size of {} MiB",
+            MAX_QUERY_IMAGE_BYTES / (1024 * 1024)
+        ));
+    }
+
+    if bytes.len() >= 132 && &bytes[128..132] == b"DICM" {
+        return decode_dicom_query_frame(bytes);
+    }
+
+    match dicom_pixeldata::image::load_from_memory(bytes) {
+        Ok(img) => {
+            let width = img.width();
+            let height = img.height();
+            if width == 0
+                || height == 0
+                || width > MAX_QUERY_IMAGE_DIM
+                || height > MAX_QUERY_IMAGE_DIM
+            {
+                return Err(format!(
+                    "query image dimensions {width}x{height} out of supported bounds (1..={MAX_QUERY_IMAGE_DIM})"
+                ));
+            }
+            let luma = img.to_luma8();
+            let frame = FrameRecord {
+                study_instance_uid: "query".to_string(),
+                series_instance_uid: "query.1".to_string(),
+                sop_instance_uid: "query.1.1".to_string(),
+                sop_class_uid: "1.2.840.10008.5.1.4.1.1.7".to_string(),
+                instance_number: 1,
+                frame_number: 1,
+                slice_sort_index: 0,
+                rows: height as i32,
+                columns: width as i32,
+                samples_per_pixel: 1,
+                bits_allocated: 8,
+                bits_stored: 8,
+                high_bit: 7,
+                pixel_representation: 0,
+                photometric_interpretation: "MONOCHROME2".to_string(),
+                transfer_syntax_uid: EXPLICIT_VR_LITTLE_ENDIAN_UID.to_string(),
+                rescale_slope: 1.0,
+                rescale_intercept: 0.0,
+                window_center: 127.5,
+                window_width: 255.0,
+                slice_location: 0.0,
+                slice_thickness: 1.0,
+                pixel_spacing_row_mm: 1.0,
+                pixel_spacing_col_mm: 1.0,
+                ipp_x: 0.0,
+                ipp_y: 0.0,
+                ipp_z: 0.0,
+                iop: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                dicom_json_header: "{}".to_string(),
+                frame_embedding: None,
+                pixel_bytes: luma.into_raw(),
+                embedding_model: None,
+            };
+            Ok(DecodedQueryImage {
+                frame,
+                source_kind: "image",
+                width,
+                height,
+            })
+        }
+        Err(_) => decode_dicom_query_frame(bytes)
+            .map_err(|_| "unsupported or corrupt image/DICOM upload".to_string()),
+    }
 }

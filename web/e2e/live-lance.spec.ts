@@ -1,5 +1,10 @@
 import { expect, test, type Page } from '@playwright/test';
 
+const TINY_PNG = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=',
+  'base64',
+);
+
 function collectErrors(page: Page): string[] {
   const errors: string[] = [];
   page.on('pageerror', (err) => errors.push(`pageerror: ${err.message}`));
@@ -210,9 +215,36 @@ test.describe('Live Rust + Lance v2.2 + Cornerstone3D WebGL2 E2E', () => {
       timeout: 15_000,
     });
 
-    // 5. Clear search and verify SR viewer card
+    // 5. Clear search, test live Date & Body Part facet filter, and verify SR viewer card
     await page.getByRole('button', { name: 'Clear Search' }).click();
     await expect(page.getByText('Rivera^Elena')).toBeVisible();
+
+    await page.getByText('Date & Body Part Filters').click();
+    await page.getByLabel('Body part examined').fill('CHEST');
+    await page.getByRole('button', { name: 'Apply Filters' }).click();
+    await expect(page.getByText('Rivera^Elena')).toBeVisible();
+    await expect(page.getByText('Chen^Marcus')).toBeHidden();
+    await page.getByRole('button', { name: 'Clear Search' }).click();
+    await expect(page.getByText('Chen^Marcus')).toBeVisible();
+
+    // 5b. Live Visual Search (Image-to-Archive) modal against POST /api/search/by-image
+    await page.getByRole('button', { name: 'Visual Search' }).click();
+    const visualDialog = page.getByRole('dialog', {
+      name: /Visual Search \(Image-to-Archive\)/i,
+    });
+    await expect(visualDialog).toBeVisible();
+    await visualDialog.locator('#visual-search-file').setInputFiles({
+      name: 'query.png',
+      mimeType: 'image/png',
+      buffer: TINY_PNG,
+    });
+    await visualDialog.getByRole('button', { name: 'Find Matching Slices' }).click();
+    const firstVisualHit = visualDialog.locator('.visual-hit-btn').first();
+    await expect(firstVisualHit).toBeVisible({ timeout: 15_000 });
+    await expect(firstVisualHit).toContainText('%');
+    await visualDialog.getByRole('button', { name: 'Close' }).click();
+    await expect(visualDialog).toBeHidden();
+
     await page
       .getByRole('button', { name: /\[SR\] CAD Chest CT Lung-RADS Structured Report/i })
       .click();
@@ -239,6 +271,7 @@ test.describe('Live Rust + Lance v2.2 + Cornerstone3D WebGL2 E2E', () => {
       name: /Lance Maintenance & Embeddings/i,
     });
     await expect(maintDialog).toBeVisible();
+    await expect(maintDialog.getByText(/All fresh/)).toBeVisible();
     await maintDialog.getByRole('button', { name: 'Re-embed Vectors' }).click();
     await expect(maintDialog).toBeHidden({ timeout: 25_000 });
     await expect(

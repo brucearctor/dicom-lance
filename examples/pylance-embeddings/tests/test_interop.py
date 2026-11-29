@@ -245,6 +245,9 @@ def test_rust_seed_python_blob_read_embed_write_and_live_reload(tmp_path: Path) 
         v_frames_before = stats_before["frames_dataset"]["version"]
         assert stats_before["frames_dataset"]["storage_version"] == "2.2"
         assert stats_before["blob_v2_kind_sample"] == "Packed"
+        assert stats_before["embedding_provenance"]["active_embedder"] == "local-multimodal-768"
+        assert stats_before["embedding_provenance"]["stale_series_count"] == 0
+        assert stats_before["embedding_provenance"]["stale_frames_count"] == 0
 
         # 1. Read Rust-written Lance v2.2 Blob V2 frame directly from Python via pylance
         frames_ds = lance.dataset(tmp_path / "lance" / "dicom_frames.lance")
@@ -304,6 +307,20 @@ def test_rust_seed_python_blob_read_embed_write_and_live_reload(tmp_path: Path) 
         assert report.reloaded_stats["frames_dataset"]["version"] > v_frames_before
         assert report.reloaded_stats["frames_dataset"]["storage_version"] == "2.2"
         assert report.reloaded_stats["blob_v2_kind_sample"] == "Packed"
+
+        prov = report.reloaded_stats["embedding_provenance"]
+        assert prov["series_by_model"] == {"python-radiomics-768": 4}
+        assert prov["frames_by_model"] == {"python-radiomics-768": 128}
+        assert prov["stale_series_count"] == 4
+        assert prov["stale_frames_count"] == 128
+
+        reloaded_frames_ds = lance.dataset(tmp_path / "lance" / "dicom_frames.lance")
+        model_sample = (
+            reloaded_frames_ds.scanner(columns=["embedding_model"], limit=5)
+            .to_table()["embedding_model"]
+            .to_pylist()
+        )
+        assert model_sample == ["python-radiomics-768"] * len(model_sample)
 
         # 3. Verify live Rust WADO-RS, Cosine KNN Similar Slices, and Vector search use updated data
         nodule_sop = f"{CT_SERIES_UID}.23"

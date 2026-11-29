@@ -1,13 +1,13 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use arrow_array::builder::{FixedSizeListBuilder, Float32Builder};
+use arrow_array::builder::{FixedSizeListBuilder, Float32Builder, StringBuilder};
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float32Type, Float64Type, Int32Type, Int64Type, UInt64Type};
-use arrow_array::{Array, Float32Array, RecordBatch, RecordBatchIterator};
+use arrow_array::{Array, Float32Array, RecordBatch, RecordBatchIterator, StringArray};
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use futures::TryStreamExt;
 use lance::dataset::builder::DatasetBuilder;
@@ -461,6 +461,24 @@ pub struct FrameCohortRow {
     pub ipp_z: f64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct EmbeddingProvenance {
+    pub active_embedder: String,
+    pub series_by_model: BTreeMap<String, usize>,
+    pub frames_by_model: BTreeMap<String, usize>,
+    pub stale_series_count: usize,
+    pub stale_frames_count: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SearchFilters<'a> {
+    pub modality: Option<&'a str>,
+    pub patient_id: Option<&'a str>,
+    pub body_part: Option<&'a str>,
+    pub study_date_from: Option<&'a str>,
+    pub study_date_to: Option<&'a str>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoreStats {
     pub data_dir: String,
@@ -472,6 +490,8 @@ pub struct StoreStats {
     pub blob_v2_inline_threshold_bytes: usize,
     pub series_dataset: DatasetStats,
     pub frames_dataset: DatasetStats,
+    pub embedding_provenance: EmbeddingProvenance,
+    pub available_body_parts: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -528,11 +548,16 @@ pub struct MaintenanceReport {
     pub frames: DatasetMaintenanceStats,
 }
 
+type RowVecModelMap = HashMap<u64, (Vec<f32>, Option<String>)>;
+type SeriesReembedEntry = (u64, SeriesRecord, Option<Vec<f32>>, Option<String>);
+
 /// Options for live in-place Lance embedding recomputation without rewriting `Blob V2` sidecars.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReembedOptions {
     pub study_uid: Option<String>,
     pub batch_size: usize,
+    #[serde(default)]
+    pub only_stale: bool,
 }
 
 impl Default for ReembedOptions {
@@ -540,6 +565,7 @@ impl Default for ReembedOptions {
         Self {
             study_uid: None,
             batch_size: 32,
+            only_stale: false,
         }
     }
 }
@@ -551,9 +577,46 @@ pub struct ReembedReport {
     pub study_uid: Option<String>,
     pub series_reembedded: usize,
     pub frames_reembedded: usize,
+    pub series_skipped: usize,
+    pub frames_skipped: usize,
     pub series_version: u64,
     pub frames_version: u64,
     pub duration_ms: u64,
+}
+
+/// Validates and normalizes `YYYYMMDD` or `YYYY-MM-DD` date strings to canonical `YYYYMMDD`.
+pub fn validate_study_date_yyyymmdd(raw: &str, field: &str) -> Result<String, StoreError> {
+    let trimmed = raw.trim();
+    let canonical = if trimmed.len() == 10
+        && trimmed.as_bytes()[4] == b'-'
+        && trimmed.as_bytes()[7] == b'-'
+    {
+        format!("{}{}{}", &trimmed[..4], &trimmed[5..7], &trimmed[8..10])
+    } else {
+        trimmed.to_string()
+    };
+
+    if canonical.len() != 8 || !canonical.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(StoreError::InvalidInput(format!(
+            "invalid {field}: expected YYYYMMDD or YYYY-MM-DD"
+        )));
+    }
+
+    let year: u16 = canonical[..4]
+        .parse()
+        .map_err(|_| StoreError::InvalidInput(format!("invalid {field} year")))?;
+    let month: u8 = canonical[4..6]
+        .parse()
+        .map_err(|_| StoreError::InvalidInput(format!("invalid {field} month")))?;
+    let day: u8 = canonical[6..8]
+        .parse()
+        .map_err(|_| StoreError::InvalidInput(format!("invalid {field} day")))?;
+    if !(1900..=2999).contains(&year) || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return Err(StoreError::InvalidInput(format!(
+            "out-of-range {field}: {canonical}"
+        )));
+    }
+    Ok(canonical)
 }
 
 pub fn validate_sql_literal(value: &str, field: &str) -> Result<String, StoreError> {
@@ -722,38 +785,77 @@ impl DicomLanceStore {
         }
     }
 
+    async fn ensure_embedding_model_column(
+        ds: &mut Dataset,
+        anchor_column: &str,
+    ) -> Result<(), StoreError> {
+        if ds.schema().field("embedding_model").is_some() {
+            return Ok(());
+        }
+        let field = ArrowField::new("embedding_model", DataType::Utf8, true);
+        let output_schema = Arc::new(ArrowSchema::new(vec![field]));
+        let mapper_schema = Arc::clone(&output_schema);
+        let udf = BatchUDF {
+            mapper: Box::new(move |batch: &RecordBatch| {
+                let nulls = StringArray::new_null(batch.num_rows());
+                RecordBatch::try_new(Arc::clone(&mapper_schema), vec![Arc::new(nulls)])
+                    .map_err(lance::Error::from)
+            }),
+            output_schema,
+            result_checkpoint: None,
+        };
+        ds.add_columns(
+            NewColumnTransform::BatchUDF(udf),
+            Some(vec![anchor_column.to_string()]),
+            None,
+        )
+        .await?;
+        Ok(())
+    }
+
     async fn upsert_dataset(
         &self,
         uri: &str,
         batch: RecordBatch,
         merge_keys: &[&str],
     ) -> Result<Dataset, StoreError> {
-        match self.open_opt(uri).await? {
-            Some(dataset) => {
-                let keys: Vec<String> = merge_keys.iter().map(|s| (*s).to_string()).collect();
-                let mut builder = MergeInsertBuilder::try_new(Arc::new(dataset), keys)?;
-                builder
-                    .when_matched(WhenMatched::UpdateAll)
-                    .when_not_matched(WhenNotMatched::InsertAll);
-                let job = builder.try_build()?;
-                let (updated, _) = job.execute_batches(vec![batch]).await?;
-                Ok((*updated).clone())
+        let uri = uri.to_string();
+        let keys: Vec<String> = merge_keys.iter().map(|s| (*s).to_string()).collect();
+        Box::pin(async move {
+            match self.open_opt(&uri).await? {
+                Some(mut dataset) => {
+                    let anchor = keys.first().map(String::as_str).unwrap_or("study_instance_uid");
+                    Self::ensure_embedding_model_column(&mut dataset, anchor).await?;
+
+                    let mut builder = MergeInsertBuilder::try_new(Arc::new(dataset), keys)?;
+                    builder
+                        .when_matched(WhenMatched::UpdateAll)
+                        .when_not_matched(WhenNotMatched::InsertAll);
+                    let job = builder.try_build()?;
+                    let (updated, _) = job.execute_batches(vec![batch]).await?;
+                    Ok((*updated).clone())
+                }
+                None => {
+                    let schema = batch.schema();
+                    let reader = RecordBatchIterator::new(vec![Ok(batch)].into_iter(), schema);
+                    let ds = Dataset::write(
+                        reader,
+                        &uri,
+                        Some(Self::v2_2_write_params(WriteMode::Create)),
+                    )
+                    .await?;
+                    Ok(ds)
+                }
             }
-            None => {
-                let schema = batch.schema();
-                let reader = RecordBatchIterator::new(vec![Ok(batch)].into_iter(), schema);
-                let ds = Dataset::write(
-                    reader,
-                    uri,
-                    Some(Self::v2_2_write_params(WriteMode::Create)),
-                )
-                .await?;
-                Ok(ds)
-            }
-        }
+        })
+        .await
     }
 
     pub async fn ingest(&self, items: &[IngestedSeries]) -> Result<IngestReport, StoreError> {
+        Box::pin(self.ingest_inner(items)).await
+    }
+
+    async fn ingest_inner(&self, items: &[IngestedSeries]) -> Result<IngestReport, StoreError> {
         if items.is_empty() {
             return Err(StoreError::InvalidInput("empty ingest batch".to_string()));
         }
@@ -762,6 +864,7 @@ impl DicomLanceStore {
             tokio::fs::create_dir_all(local_root.join("lance")).await?;
         }
 
+        let active_model = self.embedder.name().to_string();
         let mut series_records = Vec::with_capacity(items.len());
         let mut frame_records = Vec::new();
         for item in items {
@@ -773,12 +876,14 @@ impl DicomLanceStore {
                         .embed_frame(frame, &item.series.searchable_text)
                         .await?;
                     frame.frame_embedding = Some(emb);
+                    frame.embedding_model = Some(active_model.clone());
                 }
             }
             let mut series = item.series.clone();
             if series.series_embedding.is_none() {
                 let emb = self.embedder.embed_series(&series, &frames).await?;
                 series.series_embedding = Some(emb);
+                series.embedding_model = Some(active_model.clone());
             }
             series_records.push(series);
             frame_records.extend(frames);
@@ -835,18 +940,45 @@ impl DicomLanceStore {
     }
 
     fn build_series_filter(
-        modality: Option<&str>,
-        patient_id: Option<&str>,
+        filters: &SearchFilters<'_>,
     ) -> Result<Option<String>, StoreError> {
         let mut clauses = Vec::new();
-        if let Some(m) = modality.map(str::trim).filter(|s| !s.is_empty() && *s != "ALL") {
+        if let Some(m) = filters.modality.map(str::trim).filter(|s| !s.is_empty() && *s != "ALL") {
             let safe = validate_sql_literal(m, "modality")?;
             clauses.push(format!("modality = '{safe}'"));
         }
-        if let Some(pid) = patient_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(pid) = filters.patient_id.map(str::trim).filter(|s| !s.is_empty()) {
             let safe = validate_sql_literal(pid, "patient_id")?;
             clauses.push(format!("patient_id = '{safe}'"));
         }
+        if let Some(bp) = filters.body_part.map(str::trim).filter(|s| !s.is_empty() && *s != "ALL") {
+            let safe = validate_sql_literal(bp, "body_part")?.to_uppercase();
+            clauses.push(format!("upper(body_part_examined) = '{safe}'"));
+        }
+        
+        let from = filters.study_date_from.map(str::trim).filter(|s| !s.is_empty());
+        let to = filters.study_date_to.map(str::trim).filter(|s| !s.is_empty());
+        
+        if from.is_some() || to.is_some() {
+            clauses.push("study_date != ''".to_string());
+        }
+        
+        if let (Some(f), Some(t)) = (from, to) {
+            let safe_f = validate_study_date_yyyymmdd(f, "study_date_from")?;
+            let safe_t = validate_study_date_yyyymmdd(t, "study_date_to")?;
+            if safe_f > safe_t {
+                return Err(StoreError::InvalidInput("study_date_from must be <= study_date_to".to_string()));
+            }
+            clauses.push(format!("study_date >= '{safe_f}'"));
+            clauses.push(format!("study_date <= '{safe_t}'"));
+        } else if let Some(f) = from {
+            let safe_f = validate_study_date_yyyymmdd(f, "study_date_from")?;
+            clauses.push(format!("study_date >= '{safe_f}'"));
+        } else if let Some(t) = to {
+            let safe_t = validate_study_date_yyyymmdd(t, "study_date_to")?;
+            clauses.push(format!("study_date <= '{safe_t}'"));
+        }
+
         if clauses.is_empty() {
             Ok(None)
         } else {
@@ -1554,6 +1686,30 @@ impl DicomLanceStore {
         limit: usize,
         mode: SearchMode,
     ) -> Result<Vec<StudySummary>, StoreError> {
+        self.search_series_with_filters(query, &SearchFilters {
+            modality,
+            patient_id,
+            ..Default::default()
+        }, limit, mode).await
+    }
+    
+    pub async fn search_series_with_filters(
+        &self,
+        query: Option<&str>,
+        filters: &SearchFilters<'_>,
+        limit: usize,
+        mode: SearchMode,
+    ) -> Result<Vec<StudySummary>, StoreError> {
+        Box::pin(self.search_series_with_filters_inner(query, filters, limit, mode)).await
+    }
+
+    async fn search_series_with_filters_inner(
+        &self,
+        query: Option<&str>,
+        filters: &SearchFilters<'_>,
+        limit: usize,
+        mode: SearchMode,
+    ) -> Result<Vec<StudySummary>, StoreError> {
         let Some(dataset) = self.get_series_dataset().await? else {
             return Ok(Vec::new());
         };
@@ -1561,7 +1717,7 @@ impl DicomLanceStore {
             return Ok(Vec::new());
         }
 
-        let filter = Self::build_series_filter(modality, patient_id)?;
+        let filter = Self::build_series_filter(filters)?;
         let limit_clamped = limit.max(1);
         let clean_query = query.map(str::trim).filter(|s| !s.is_empty());
 
@@ -2415,60 +2571,25 @@ impl DicomLanceStore {
         Ok(out)
     }
 
-    pub async fn find_similar_frames(
+    pub async fn search_frames_by_vector(
         &self,
-        study_uid: &str,
-        series_uid: &str,
-        sop_uid: &str,
-        frame_number: i32,
+        query_vec: Vec<f32>,
+        modality: Option<&str>,
         limit: usize,
-        exclude_self: bool,
+        exclude_seg: bool,
+        exclude_frame: Option<(&str, &str, &str, i32)>,
     ) -> Result<Vec<SimilarFrameHit>, StoreError> {
         let Some(frames_ds) = self.get_frames_dataset().await? else {
             return Err(StoreError::NotFound("frames dataset does not exist".to_string()));
         };
-        let safe_study = validate_sql_literal(study_uid, "study_instance_uid")?;
-        let safe_series = validate_sql_literal(series_uid, "series_instance_uid")?;
-        let safe_sop = validate_sql_literal(sop_uid, "sop_instance_uid")?;
-        if frame_number < 1 {
-            return Err(StoreError::InvalidInput(format!(
-                "invalid frame_number {frame_number}"
-            )));
-        }
-
-        let mut q_scan = frames_ds.scan();
-        q_scan.project(&["frame_embedding", "sop_class_uid"])?;
-        q_scan.filter(&format!(
-            "study_instance_uid = '{safe_study}' AND series_instance_uid = '{safe_series}' AND sop_instance_uid = '{safe_sop}' AND frame_number = {frame_number}"
-        ))?;
-        q_scan.limit(Some(1), None)?;
-
-        let q_batches: Vec<RecordBatch> = q_scan.try_into_stream().await?.try_collect().await?;
-        let mut query_vec: Option<Vec<f32>> = None;
-        let mut query_sop_class = String::new();
-        for batch in q_batches {
-            if batch.num_rows() > 0 {
-                let fsl = batch["frame_embedding"].as_fixed_size_list();
-                if fsl.is_null(0) {
-                    return Err(StoreError::NotFound(format!(
-                        "frame embedding missing for {sop_uid} frame {frame_number}"
-                    )));
-                }
-                let arr = fsl.value(0);
-                let floats = arr.as_primitive::<Float32Type>();
-                query_vec = Some(floats.values().to_vec());
-                query_sop_class = batch["sop_class_uid"].as_string::<i32>().value(0).to_string();
-                break;
-            }
-        }
-        let query_vec = query_vec.ok_or_else(|| {
-            StoreError::NotFound(format!("frame {frame_number} not found for {sop_uid}"))
-        })?;
 
         let limit_clamped = limit.clamp(1, 50);
-        let k_fetch = limit_clamped + usize::from(exclude_self);
+        let k_fetch = limit_clamped + if exclude_frame.is_some() { 1 } else { 0 };
 
         let total_frame_rows = frames_ds.count_rows(None).await?;
+        if total_frame_rows == 0 {
+            return Ok(Vec::new());
+        }
 
         let mut knn_scan = frames_ds.scan();
         knn_scan.project(&[
@@ -2483,10 +2604,47 @@ impl DicomLanceStore {
             "_distance",
         ])?;
         knn_scan.disable_scoring_autoprojection();
-        if query_sop_class != SEGMENTATION_STORAGE_UID {
-            knn_scan.filter(&format!("sop_class_uid != '{SEGMENTATION_STORAGE_UID}'"))?;
+
+        let mut filters = Vec::new();
+        if exclude_seg {
+            filters.push(format!("sop_class_uid != '{SEGMENTATION_STORAGE_UID}'"));
+        }
+
+        if let Some(m) = modality.map(str::trim).filter(|s| !s.is_empty() && *s != "ALL") {
+            let safe_modality = validate_sql_literal(m, "modality")?;
+            let Some(series_ds) = self.get_series_dataset().await? else {
+                return Ok(Vec::new());
+            };
+            let mut mod_scan = series_ds.scan();
+            mod_scan.project(&["series_instance_uid"])?;
+            mod_scan.filter(&format!("modality = '{safe_modality}'"))?;
+            let mod_batches: Vec<RecordBatch> =
+                mod_scan.try_into_stream().await?.try_collect().await?;
+            let mut valid_series = HashSet::new();
+            for b in mod_batches {
+                let col = b["series_instance_uid"].as_string::<i32>();
+                for i in 0..b.num_rows() {
+                    if let Ok(safe) = validate_sql_literal(col.value(i), "series_instance_uid") {
+                        valid_series.insert(safe);
+                    }
+                }
+            }
+            if valid_series.is_empty() {
+                return Ok(Vec::new());
+            }
+            let in_list = valid_series
+                .into_iter()
+                .map(|s| format!("'{s}'"))
+                .collect::<Vec<_>>()
+                .join(",");
+            filters.push(format!("series_instance_uid IN ({in_list})"));
+        }
+        
+        if !filters.is_empty() {
+            knn_scan.filter(&filters.join(" AND "))?;
             knn_scan.prefilter(true);
         }
+        
         let q_arr = Float32Array::from(query_vec);
         knn_scan.nearest("frame_embedding", &q_arr, k_fetch)?;
         knn_scan.distance_metric(MetricType::Cosine);
@@ -2569,13 +2727,10 @@ impl DicomLanceStore {
                 let sp = sops.value(i);
                 let fn_i = fnums.value(i);
 
-                if exclude_self
-                    && st == study_uid
-                    && sr == series_uid
-                    && sp == sop_uid
-                    && fn_i == frame_number
-                {
-                    continue;
+                if let Some((est, esr, esp, efn)) = exclude_frame {
+                    if st == est && sr == esr && sp == esp && fn_i == efn {
+                        continue;
+                    }
                 }
 
                 let distance = dists.value(i);
@@ -2606,6 +2761,84 @@ impl DicomLanceStore {
         hits.sort_by(|a, b| a.distance.total_cmp(&b.distance));
         hits.truncate(limit_clamped);
         Ok(hits)
+    }
+
+    pub async fn search_similar_by_image(
+        &self,
+        frame: &FrameRecord,
+        text_hint: &str,
+        modality: Option<&str>,
+        limit: usize,
+        include_seg: bool,
+    ) -> Result<Vec<SimilarFrameHit>, StoreError> {
+        let Some(frames_ds) = self.get_frames_dataset().await? else {
+            return Ok(Vec::new());
+        };
+        if frames_ds.count_rows(None).await? == 0 {
+            return Ok(Vec::new());
+        }
+        let query_vec = self.embedder.embed_frame(frame, text_hint).await?;
+        self.search_frames_by_vector(query_vec, modality, limit, !include_seg, None)
+            .await
+    }
+
+    pub async fn find_similar_frames(
+        &self,
+        study_uid: &str,
+        series_uid: &str,
+        sop_uid: &str,
+        frame_number: i32,
+        limit: usize,
+        exclude_self: bool,
+    ) -> Result<Vec<SimilarFrameHit>, StoreError> {
+        let Some(frames_ds) = self.get_frames_dataset().await? else {
+            return Err(StoreError::NotFound("frames dataset does not exist".to_string()));
+        };
+        let safe_study = validate_sql_literal(study_uid, "study_instance_uid")?;
+        let safe_series = validate_sql_literal(series_uid, "series_instance_uid")?;
+        let safe_sop = validate_sql_literal(sop_uid, "sop_instance_uid")?;
+        if frame_number < 1 {
+            return Err(StoreError::InvalidInput(format!(
+                "invalid frame_number {frame_number}"
+            )));
+        }
+
+        let mut q_scan = frames_ds.scan();
+        q_scan.project(&["frame_embedding", "sop_class_uid"])?;
+        q_scan.filter(&format!(
+            "study_instance_uid = '{safe_study}' AND series_instance_uid = '{safe_series}' AND sop_instance_uid = '{safe_sop}' AND frame_number = {frame_number}"
+        ))?;
+        q_scan.limit(Some(1), None)?;
+
+        let q_batches: Vec<RecordBatch> = q_scan.try_into_stream().await?.try_collect().await?;
+        let mut query_vec: Option<Vec<f32>> = None;
+        let mut query_sop_class = String::new();
+        for batch in q_batches {
+            if batch.num_rows() > 0 {
+                let fsl = batch["frame_embedding"].as_fixed_size_list();
+                if fsl.is_null(0) {
+                    return Err(StoreError::NotFound(format!(
+                        "frame embedding missing for {sop_uid} frame {frame_number}"
+                    )));
+                }
+                let arr = fsl.value(0);
+                let floats = arr.as_primitive::<Float32Type>();
+                query_vec = Some(floats.values().to_vec());
+                query_sop_class = batch["sop_class_uid"].as_string::<i32>().value(0).to_string();
+                break;
+            }
+        }
+        let query_vec = query_vec.ok_or_else(|| {
+            StoreError::NotFound(format!("frame {frame_number} not found for {sop_uid}"))
+        })?;
+
+        let exclude = if exclude_self {
+            Some((study_uid, series_uid, sop_uid, frame_number))
+        } else {
+            None
+        };
+        let exclude_seg = query_sop_class != SEGMENTATION_STORAGE_UID;
+        self.search_frames_by_vector(query_vec, None, limit, exclude_seg, exclude).await
     }
 
     async fn dataset_stats(ds_opt: Option<&Arc<Dataset>>) -> Result<DatasetStats, StoreError> {
@@ -2642,11 +2875,59 @@ impl DicomLanceStore {
     }
 
     pub async fn get_stats(&self) -> Result<StoreStats, StoreError> {
+        Box::pin(self.get_stats_inner()).await
+    }
+
+    async fn get_stats_inner(&self) -> Result<StoreStats, StoreError> {
         let series_ds = self.get_series_dataset().await?;
         let frames_ds = self.get_frames_dataset().await?;
 
         let series_dataset = Self::dataset_stats(series_ds.as_ref()).await?;
         let frames_dataset = Self::dataset_stats(frames_ds.as_ref()).await?;
+
+        let series_by_model = Self::collect_model_counts(series_ds.as_ref()).await?;
+        let frames_by_model = Self::collect_model_counts(frames_ds.as_ref()).await?;
+        
+        let active_embedder = self.embedder.name().to_string();
+        let mut stale_series_count = 0;
+        for (model, count) in &series_by_model {
+            if model != &active_embedder {
+                stale_series_count += count;
+            }
+        }
+        let mut stale_frames_count = 0;
+        for (model, count) in &frames_by_model {
+            if model != &active_embedder {
+                stale_frames_count += count;
+            }
+        }
+        let embedding_provenance = EmbeddingProvenance {
+            active_embedder: active_embedder.clone(),
+            series_by_model,
+            frames_by_model,
+            stale_series_count,
+            stale_frames_count,
+        };
+
+        let mut available_body_parts = Vec::new();
+        if let Some(ds) = &series_ds {
+            if ds.count_rows(None).await? > 0 && ds.schema().field("body_part_examined").is_some() {
+                let mut bp_set = BTreeSet::new();
+                let mut scan = ds.scan();
+                scan.project(&["body_part_examined"])?;
+                let mut stream = scan.try_into_stream().await?;
+                while let Some(batch) = stream.try_next().await? {
+                    let col = batch["body_part_examined"].as_string::<i32>();
+                    for i in 0..batch.num_rows() {
+                        let bp = col.value(i).trim().to_uppercase();
+                        if !bp.is_empty() {
+                            bp_set.insert(bp);
+                        }
+                    }
+                }
+                available_body_parts = bp_set.into_iter().collect();
+            }
+        }
 
         let blob_v2_kind_sample = if frames_dataset.exists && frames_dataset.row_count > 0 {
             if let Some(ds_arc) = frames_ds {
@@ -2678,7 +2959,45 @@ impl DicomLanceStore {
             blob_v2_inline_threshold_bytes: 4096,
             series_dataset,
             frames_dataset,
+            embedding_provenance,
+            available_body_parts,
         })
+    }
+
+    async fn collect_model_counts(ds_opt: Option<&Arc<Dataset>>) -> Result<BTreeMap<String, usize>, StoreError> {
+        let Some(ds) = ds_opt else {
+            return Ok(BTreeMap::new());
+        };
+        let row_count = ds.count_rows(None).await?;
+        if row_count == 0 {
+            return Ok(BTreeMap::new());
+        }
+        if ds.schema().field("embedding_model").is_none() {
+            let mut map = BTreeMap::new();
+            map.insert("unknown".to_string(), row_count);
+            return Ok(map);
+        }
+
+        let mut map: BTreeMap<String, usize> = BTreeMap::new();
+        let mut scan = ds.scan();
+        scan.project(&["embedding_model"])?;
+        let mut stream = scan.try_into_stream().await?;
+        while let Some(batch) = stream.try_next().await? {
+            let col = batch["embedding_model"].as_string::<i32>();
+            for i in 0..batch.num_rows() {
+                if col.is_null(i) {
+                    *map.entry("unknown".to_string()).or_insert(0) += 1;
+                } else {
+                    let val = col.value(i).trim();
+                    if val.is_empty() {
+                        *map.entry("unknown".to_string()).or_insert(0) += 1;
+                    } else {
+                        *map.entry(val.to_string()).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+        Ok(map)
     }
 
     async fn ensure_series_indexes(
@@ -2979,16 +3298,24 @@ impl DicomLanceStore {
         Ok(MaintenanceReport { series, frames })
     }
 
-    async fn replace_embedding_column(
+    async fn replace_embedding_and_model_columns(
         ds: &mut Dataset,
         column_name: &str,
         anchor_column: &str,
-        embeddings_by_rowid: Arc<HashMap<u64, Vec<f32>>>,
+        embeddings_by_rowid: Arc<RowVecModelMap>,
     ) -> Result<(), StoreError> {
+        let mut drop_cols = Vec::new();
         if ds.schema().field(column_name).is_some() {
-            ds.drop_columns(&[column_name]).await?;
+            drop_cols.push(column_name);
         }
-        let field = ArrowField::new(
+        if ds.schema().field("embedding_model").is_some() {
+            drop_cols.push("embedding_model");
+        }
+        if !drop_cols.is_empty() {
+            ds.drop_columns(&drop_cols).await?;
+        }
+
+        let field_vec = ArrowField::new(
             column_name,
             DataType::FixedSizeList(
                 Arc::new(ArrowField::new("item", DataType::Float32, true)),
@@ -2996,36 +3323,46 @@ impl DicomLanceStore {
             ),
             true,
         );
-        let output_schema = Arc::new(ArrowSchema::new(vec![field]));
+        let field_model = ArrowField::new("embedding_model", DataType::Utf8, true);
+        let output_schema = Arc::new(ArrowSchema::new(vec![field_vec, field_model]));
         let lookup = Arc::clone(&embeddings_by_rowid);
         let mapper_schema = Arc::clone(&output_schema);
+
         let udf = BatchUDF {
             mapper: Box::new(move |batch: &RecordBatch| {
                 let row_ids = batch[ROW_ID].as_primitive::<UInt64Type>();
-                let mut builder = FixedSizeListBuilder::new(Float32Builder::new(), EMBEDDING_DIM);
+                let mut vec_builder = FixedSizeListBuilder::new(Float32Builder::new(), EMBEDDING_DIM);
+                let mut model_builder = StringBuilder::new();
+
                 for idx in 0..row_ids.len() {
                     let rid = row_ids.value(idx);
-                    if let Some(vec) = lookup.get(&rid) {
+                    if let Some((vec, model_opt)) = lookup.get(&rid) {
                         if vec.len() == EMBEDDING_DIM as usize {
                             for &val in vec {
-                                builder.values().append_value(val);
+                                vec_builder.values().append_value(val);
                             }
-                            builder.append(true);
+                            vec_builder.append(true);
                         } else {
                             for _ in 0..EMBEDDING_DIM {
-                                builder.values().append_null();
+                                vec_builder.values().append_null();
                             }
-                            builder.append(false);
+                            vec_builder.append(false);
+                        }
+                        match model_opt {
+                            Some(m) => model_builder.append_value(m),
+                            None => model_builder.append_null(),
                         }
                     } else {
                         for _ in 0..EMBEDDING_DIM {
-                            builder.values().append_null();
+                            vec_builder.values().append_null();
                         }
-                        builder.append(false);
+                        vec_builder.append(false);
+                        model_builder.append_null();
                     }
                 }
-                let arr: Arc<dyn Array> = Arc::new(builder.finish());
-                RecordBatch::try_new(Arc::clone(&mapper_schema), vec![arr])
+                let arr_vec: Arc<dyn Array> = Arc::new(vec_builder.finish());
+                let arr_model: Arc<dyn Array> = Arc::new(model_builder.finish());
+                RecordBatch::try_new(Arc::clone(&mapper_schema), vec![arr_vec, arr_model])
                     .map_err(lance::Error::from)
             }),
             output_schema,
@@ -3073,6 +3410,13 @@ impl DicomLanceStore {
         &self,
         opts: &ReembedOptions,
     ) -> Result<ReembedReport, StoreError> {
+        Box::pin(self.reembed_datasets_inner(opts)).await
+    }
+
+    async fn reembed_datasets_inner(
+        &self,
+        opts: &ReembedOptions,
+    ) -> Result<ReembedReport, StoreError> {
         let started = std::time::Instant::now();
         let target_study = match opts.study_uid.as_deref().map(str::trim).filter(|s| !s.is_empty())
         {
@@ -3092,6 +3436,8 @@ impl DicomLanceStore {
                 study_uid: None,
                 series_reembedded: 0,
                 frames_reembedded: 0,
+                series_skipped: 0,
+                frames_skipped: 0,
                 series_version: 0,
                 frames_version: 0,
                 duration_ms: started.elapsed().as_millis() as u64,
@@ -3108,6 +3454,8 @@ impl DicomLanceStore {
                 study_uid: None,
                 series_reembedded: 0,
                 frames_reembedded: 0,
+                series_skipped: 0,
+                frames_skipped: 0,
                 series_version: series_ds.version().version,
                 frames_version: 0,
                 duration_ms: started.elapsed().as_millis() as u64,
@@ -3115,6 +3463,7 @@ impl DicomLanceStore {
         }
 
         let has_series_emb = series_ds.schema().field("series_embedding").is_some();
+        let has_series_model = series_ds.schema().field("embedding_model").is_some();
         let mut s_proj = vec![
             "study_instance_uid",
             "series_instance_uid",
@@ -3144,14 +3493,20 @@ impl DicomLanceStore {
         if has_series_emb {
             s_proj.push("series_embedding");
         }
+        if has_series_model {
+            s_proj.push("embedding_model");
+        }
         let mut s_scan = series_ds.scan();
         s_scan.with_row_id();
         s_scan.project(&s_proj)?;
         let s_batches: Vec<RecordBatch> = s_scan.try_into_stream().await?.try_collect().await?;
 
-        let mut series_entries: Vec<(u64, SeriesRecord, Option<Vec<f32>>)> = Vec::new();
+        let mut series_entries: Vec<SeriesReembedEntry> = Vec::new();
         let mut series_text_map: HashMap<(String, String), String> = HashMap::new();
         let mut target_series_count = 0usize;
+        let mut series_skipped = 0usize;
+        let mut frames_skipped = 0usize;
+        let active_model = self.embedder.name().to_string();
 
         for batch in &s_batches {
             let rids = batch[ROW_ID].as_primitive::<UInt64Type>();
@@ -3180,6 +3535,7 @@ impl DicomLanceStore {
             let search_texts = batch["searchable_text"].as_string::<i32>();
             let updated_ats = batch["updated_at_micros"].as_primitive::<Int64Type>();
             let emb_col = batch.column_by_name("series_embedding");
+            let model_col = batch.column_by_name("embedding_model");
 
             for i in 0..batch.num_rows() {
                 let st = studies.value(i).to_string();
@@ -3190,6 +3546,16 @@ impl DicomLanceStore {
                 }
                 series_text_map.insert((st.clone(), sr.clone()), searchable.clone());
                 let existing_emb = Self::extract_fixed_f32_row(emb_col, i);
+                
+                let existing_model = model_col.and_then(|c| {
+                    let s = c.as_string::<i32>();
+                    if s.is_null(i) {
+                        None
+                    } else {
+                        Some(s.value(i).to_string())
+                    }
+                });
+                
                 let rec = SeriesRecord {
                     study_instance_uid: st,
                     series_instance_uid: sr,
@@ -3214,11 +3580,12 @@ impl DicomLanceStore {
                     is_volumetric: is_vols.value(i),
                     sr_text: sr_texts.value(i).to_string(),
                     searchable_text: searchable,
+                    embedding_model: None,
                     series_embedding: None,
                     thumbnail_png: None,
                     updated_at_micros: updated_ats.value(i),
                 };
-                series_entries.push((rids.value(i), rec, existing_emb));
+                series_entries.push((rids.value(i), rec, existing_emb, existing_model));
             }
         }
 
@@ -3232,10 +3599,12 @@ impl DicomLanceStore {
         let mut frames_version = 0u64;
         let mut sampled_frames_by_series: HashMap<(String, String), Vec<FrameRecord>> =
             HashMap::new();
+        let mut target_counts_by_series: HashMap<(String, String), usize> = HashMap::new();
 
         if let Some(frames_ds) = self.open_opt(&self.frames_uri()).await? {
             if frames_ds.count_rows(None).await? > 0 {
                 let has_frame_emb = frames_ds.schema().field("frame_embedding").is_some();
+                let has_frame_model = frames_ds.schema().field("embedding_model").is_some();
                 let mut f_proj = vec![
                     "study_instance_uid",
                     "series_instance_uid",
@@ -3269,15 +3638,17 @@ impl DicomLanceStore {
                 if has_frame_emb {
                     f_proj.push("frame_embedding");
                 }
+                if has_frame_model {
+                    f_proj.push("embedding_model");
+                }
                 let mut f_scan = frames_ds.scan();
                 f_scan.with_row_id();
                 f_scan.project(&f_proj)?;
                 let f_batches: Vec<RecordBatch> =
                     f_scan.try_into_stream().await?.try_collect().await?;
 
-                let mut frame_vecs_by_rowid: HashMap<u64, Vec<f32>> = HashMap::new();
+                let mut frame_vecs_by_rowid: RowVecModelMap = HashMap::new();
                 let mut target_frames: Vec<(u64, FrameRecord)> = Vec::new();
-                let mut target_counts_by_series: HashMap<(String, String), usize> = HashMap::new();
 
                 for batch in &f_batches {
                     let rids = batch[ROW_ID].as_primitive::<UInt64Type>();
@@ -3310,13 +3681,27 @@ impl DicomLanceStore {
                     let ipp_zs = batch["ipp_z"].as_primitive::<Float64Type>();
                     let iop_col = batch.column_by_name("iop");
                     let emb_col = batch.column_by_name("frame_embedding");
+                    let model_col = batch.column_by_name("embedding_model");
 
                     for i in 0..batch.num_rows() {
                         let rid = rids.value(i);
                         let st = studies.value(i).to_string();
-                        if target_study.as_deref().is_some_and(|t| t != st) {
+                        
+                        let existing_model = model_col.and_then(|c| {
+                            let s = c.as_string::<i32>();
+                            if s.is_null(i) {
+                                None
+                            } else {
+                                Some(s.value(i).to_string())
+                            }
+                        });
+                        
+                        if target_study.as_deref().is_some_and(|t| t != st) || (opts.only_stale && existing_model.as_deref() == Some(&active_model)) {
                             if let Some(existing) = Self::extract_fixed_f32_row(emb_col, i) {
-                                frame_vecs_by_rowid.insert(rid, existing);
+                                frame_vecs_by_rowid.insert(rid, (existing, existing_model));
+                            }
+                            if target_study.as_deref().is_none_or(|t| t == st) {
+                                frames_skipped += 1;
                             }
                             continue;
                         }
@@ -3354,6 +3739,7 @@ impl DicomLanceStore {
                             ipp_z: ipp_zs.value(i),
                             iop: Self::extract_iop_row(iop_col, i),
                             dicom_json_header: String::new(),
+                            embedding_model: None,
                             frame_embedding: None,
                             pixel_bytes: Vec::new(),
                         };
@@ -3377,7 +3763,7 @@ impl DicomLanceStore {
                         let series_text =
                             series_text_map.get(&key).map(String::as_str).unwrap_or("");
                         let vec = self.embedder.embed_frame(frame, series_text).await?;
-                        frame_vecs_by_rowid.insert(*rid, vec);
+                        frame_vecs_by_rowid.insert(*rid, (vec, Some(active_model.clone())));
                         frames_reembedded += 1;
 
                         let total_in_series =
@@ -3403,7 +3789,7 @@ impl DicomLanceStore {
                 })?;
 
                 if frames_reembedded > 0 {
-                    Self::replace_embedding_column(
+                    Self::replace_embedding_and_model_columns(
                         &mut frames_ds,
                         "frame_embedding",
                         "sop_instance_uid",
@@ -3417,33 +3803,38 @@ impl DicomLanceStore {
             }
         }
 
-        let mut series_vecs_by_rowid: HashMap<u64, Vec<f32>> = HashMap::new();
+        let mut series_vecs_by_rowid: RowVecModelMap = HashMap::new();
         let mut series_reembedded = 0usize;
-        for (rid, rec, existing_emb) in &series_entries {
-            if target_study
-                .as_deref()
-                .is_some_and(|t| t != rec.study_instance_uid)
-            {
-                if let Some(existing) = existing_emb {
-                    series_vecs_by_rowid.insert(*rid, existing.clone());
-                }
-                continue;
-            }
+        for (rid, rec, existing_emb, existing_model) in &series_entries {
             let key = (
                 rec.study_instance_uid.clone(),
                 rec.series_instance_uid.clone(),
             );
+            let frames_were_reembedded = target_counts_by_series.contains_key(&key) && frames_reembedded > 0;
+            
+            if target_study
+                .as_deref()
+                .is_some_and(|t| t != rec.study_instance_uid) || (opts.only_stale && existing_model.as_deref() == Some(&active_model) && !frames_were_reembedded)
+            {
+                if let Some(existing) = existing_emb {
+                    series_vecs_by_rowid.insert(*rid, (existing.clone(), existing_model.clone()));
+                }
+                if target_study.as_deref().is_none_or(|t| t == rec.study_instance_uid) {
+                    series_skipped += 1;
+                }
+                continue;
+            }
             let sampled = sampled_frames_by_series
                 .get(&key)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
             let vec = self.embedder.embed_series(rec, sampled).await?;
-            series_vecs_by_rowid.insert(*rid, vec);
+            series_vecs_by_rowid.insert(*rid, (vec, Some(active_model.clone())));
             series_reembedded += 1;
         }
 
         if series_reembedded > 0 {
-            Self::replace_embedding_column(
+            Self::replace_embedding_and_model_columns(
                 &mut series_ds,
                 "series_embedding",
                 "series_instance_uid",
@@ -3460,6 +3851,8 @@ impl DicomLanceStore {
             study_uid: target_study,
             series_reembedded,
             frames_reembedded,
+            series_skipped,
+            frames_skipped,
             series_version,
             frames_version,
             duration_ms: started.elapsed().as_millis() as u64,

@@ -40,10 +40,12 @@ def _update_embedding_column(
     column_name: str,
     embeddings_by_rowid: dict[int, np.ndarray],
     anchor_column: str,
+    embedding_model: str,
 ) -> lance.LanceDataset:
-    """Replace an embedding column cleanly via metadata drop + BatchUDF without rewriting blobs."""
-    if column_name in ds.schema.names:
-        ds.drop_columns([column_name])
+    """Replace embedding + provenance columns cleanly via metadata drop + BatchUDF without rewriting blobs."""
+    cols_to_drop = [c for c in (column_name, "embedding_model") if c in ds.schema.names]
+    if cols_to_drop:
+        ds.drop_columns(cols_to_drop)
 
     def _populate_batch(batch: pa.RecordBatch) -> pa.RecordBatch:
         rids = batch["_rowid"].to_pylist()
@@ -55,7 +57,8 @@ def _update_embedding_column(
             flat.append(np.asarray(vec, dtype=np.float32).reshape(EMBEDDING_DIM))
         values = pa.array(np.concatenate(flat), type=pa.float32())
         fixed = pa.FixedSizeListArray.from_arrays(values, EMBEDDING_DIM)
-        return pa.RecordBatch.from_arrays([fixed], names=[column_name])
+        models = pa.array([embedding_model] * len(rids), type=pa.string())
+        return pa.RecordBatch.from_arrays([fixed, models], names=[column_name, "embedding_model"])
 
     ds.add_columns(_populate_batch, read_columns=[anchor_column, "_rowid"])
     return lance.dataset(ds.uri)
@@ -123,12 +126,15 @@ def update_embeddings(
         )
         series_embeddings_by_rowid[int(srow["_rowid"])] = svec
 
+    model_name = str(getattr(embedder, "name", type(embedder).__name__))
+
     if frame_embeddings_by_rowid:
         frames_ds = _update_embedding_column(
             frames_ds,
             "frame_embedding",
             frame_embeddings_by_rowid,
             anchor_column="sop_instance_uid",
+            embedding_model=model_name,
         )
         _maybe_rebuild_vector_index(frames_ds, "frame_embedding", "frame_embedding_ivf_flat")
 
@@ -138,6 +144,7 @@ def update_embeddings(
             "series_embedding",
             series_embeddings_by_rowid,
             anchor_column="series_instance_uid",
+            embedding_model=model_name,
         )
         _maybe_rebuild_vector_index(series_ds, "series_embedding", "series_embedding_ivf_flat")
 

@@ -30,7 +30,10 @@ use crate::codecs::{
     NegotiatedTransferSyntax, SUPPORTED_WADO_TRANSFER_SYNTAXES,
 };
 use crate::deid::DeidConfig;
-use crate::dicom_ingest::{parse_dicom_instances, parse_dicom_instances_with_deid, IngestError};
+use crate::dicom_ingest::{
+    decode_query_image_to_frame, parse_dicom_instances, parse_dicom_instances_with_deid,
+    IngestError, MAX_QUERY_IMAGE_BYTES,
+};
 use crate::export::{
     format_cohort_ndjson, format_frames_cohort_csv, format_series_cohort_csv,
     negotiate_cohort_format, CohortFormat,
@@ -55,7 +58,8 @@ use crate::render::{
 use crate::sr::{build_tid1500_measurement_sr, MeasurementSrRequest};
 use crate::store::{
     DicomLanceStore, IngestReport, MaintenanceOptions, ReembedOptions, RenderedFrameBlob,
-    ResolvedFrameHandle, ResolvedInstanceHandle, SearchMode, StoreError, StoreStats, StudySummary,
+    ResolvedFrameHandle, ResolvedInstanceHandle, SearchFilters, SearchMode, StoreError, StoreStats,
+    StudySummary,
 };
 
 const WADO_BOUNDARY: &str = "dicom-lance-boundary";
@@ -262,6 +266,9 @@ pub struct SearchParams {
     pub q: Option<String>,
     pub modality: Option<String>,
     pub patient_id: Option<String>,
+    pub body_part: Option<String>,
+    pub study_date_from: Option<String>,
+    pub study_date_to: Option<String>,
     pub limit: Option<usize>,
     pub mode: Option<SearchMode>,
 }
@@ -309,6 +316,7 @@ pub struct MaintenanceRequest {
 pub struct ReembedRequest {
     pub study_uid: Option<String>,
     pub batch_size: Option<usize>,
+    pub only_stale: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -359,6 +367,7 @@ pub fn build_router_with_metrics(
         .route("/api/export/frames", get(export_frames_cohort))
         .route("/api/cache/invalidate", post(invalidate_cache))
         .route("/api/search", get(search_get).post(search_post))
+        .route("/api/search/by-image", post(search_by_image))
         .route("/api/studies/{study}", delete(delete_study))
         .route("/api/maintenance/compact", post(compact_datasets))
         .route("/api/maintenance/reembed", post(reembed_datasets))
@@ -701,6 +710,7 @@ async fn reembed_datasets(
     let opts = ReembedOptions {
         study_uid: req.study_uid,
         batch_size: req.batch_size.unwrap_or(defaults.batch_size).clamp(1, 256),
+        only_stale: req.only_stale.unwrap_or(defaults.only_stale),
     };
     let report = state.store.reembed_datasets(&opts).await?;
     state.metrics.record_reembed();
@@ -719,12 +729,18 @@ async fn search_get(
     Query(params): Query<SearchParams>,
 ) -> Result<Json<SearchResponse>, ApiError> {
     let mode = params.mode.unwrap_or_default();
+    let filters = SearchFilters {
+        modality: params.modality.as_deref(),
+        patient_id: params.patient_id.as_deref(),
+        body_part: params.body_part.as_deref(),
+        study_date_from: params.study_date_from.as_deref(),
+        study_date_to: params.study_date_to.as_deref(),
+    };
     let studies = state
         .store
-        .search_series_with_mode(
+        .search_series_with_filters(
             params.q.as_deref(),
-            params.modality.as_deref(),
-            params.patient_id.as_deref(),
+            &filters,
             params.limit.unwrap_or(50),
             mode,
         )
@@ -737,17 +753,130 @@ async fn search_post(
     Json(params): Json<SearchParams>,
 ) -> Result<Json<SearchResponse>, ApiError> {
     let mode = params.mode.unwrap_or_default();
+    let filters = SearchFilters {
+        modality: params.modality.as_deref(),
+        patient_id: params.patient_id.as_deref(),
+        body_part: params.body_part.as_deref(),
+        study_date_from: params.study_date_from.as_deref(),
+        study_date_to: params.study_date_to.as_deref(),
+    };
     let studies = state
         .store
-        .search_series_with_mode(
+        .search_series_with_filters(
             params.q.as_deref(),
-            params.modality.as_deref(),
-            params.patient_id.as_deref(),
+            &filters,
             params.limit.unwrap_or(50),
             mode,
         )
         .await?;
     Ok(Json(SearchResponse { mode, studies }))
+}
+
+async fn search_by_image(
+    State(state): State<AppState>,
+    mut multipart: Multipart,
+) -> Result<impl IntoResponse, ApiError> {
+    let mut image_bytes: Option<Vec<u8>> = None;
+    let mut text_hint = String::new();
+    let mut modality: Option<String> = None;
+    let mut limit: usize = 6;
+    let mut include_seg = false;
+
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| ApiError::BadRequest(format!("multipart error: {e}")))?
+    {
+        let name = field.name().unwrap_or("").to_string();
+        match name.as_str() {
+            "file" | "image" => {
+                let data = field
+                    .bytes()
+                    .await
+                    .map_err(|e| ApiError::BadRequest(format!("failed reading image bytes: {e}")))?;
+                if data.len() > MAX_QUERY_IMAGE_BYTES {
+                    return Err(ApiError::BadRequest(format!(
+                        "query image exceeds {} MiB limit",
+                        MAX_QUERY_IMAGE_BYTES / (1024 * 1024)
+                    )));
+                }
+                if !data.is_empty() && image_bytes.is_none() {
+                    image_bytes = Some(data.to_vec());
+                }
+            }
+            "text_hint" => {
+                let txt = field
+                    .text()
+                    .await
+                    .map_err(|e| ApiError::BadRequest(format!("invalid text_hint field: {e}")))?;
+                text_hint = txt.trim().to_string();
+            }
+            "modality" => {
+                let txt = field
+                    .text()
+                    .await
+                    .map_err(|e| ApiError::BadRequest(format!("invalid modality field: {e}")))?;
+                let trimmed = txt.trim();
+                if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("ALL") {
+                    modality = Some(trimmed.to_string());
+                }
+            }
+            "limit" => {
+                let txt = field
+                    .text()
+                    .await
+                    .map_err(|e| ApiError::BadRequest(format!("invalid limit field: {e}")))?;
+                let trimmed = txt.trim();
+                if !trimmed.is_empty() {
+                    let parsed: usize = trimmed.parse().map_err(|_| {
+                        ApiError::BadRequest(format!("invalid integer limit: {trimmed}"))
+                    })?;
+                    limit = parsed.clamp(1, 50);
+                }
+            }
+            "include_seg" => {
+                let txt = field
+                    .text()
+                    .await
+                    .map_err(|e| ApiError::BadRequest(format!("invalid include_seg field: {e}")))?;
+                let trimmed = txt.trim();
+                include_seg = trimmed.eq_ignore_ascii_case("true") || trimmed == "1";
+            }
+            _ => {}
+        }
+    }
+
+    let img_bytes = image_bytes.ok_or_else(|| {
+        ApiError::BadRequest("missing uploaded image field ('file' or 'image')".to_string())
+    })?;
+
+    let decoded = tokio::task::spawn_blocking(move || decode_query_image_to_frame(&img_bytes))
+        .await
+        .map_err(|e| ApiError::BadRequest(e.to_string()))?
+        .map_err(ApiError::BadRequest)?;
+
+    let hits = state
+        .store
+        .search_similar_by_image(
+            &decoded.frame,
+            &text_hint,
+            modality.as_deref(),
+            limit,
+            include_seg,
+        )
+        .await?;
+
+    Ok(Json(serde_json::json!({
+        "embedder": state.store.embedder_name(),
+        "query": {
+            "source_kind": decoded.source_kind,
+            "width": decoded.width,
+            "height": decoded.height,
+            "text_hint": text_hint,
+            "modality": modality,
+        },
+        "hits": hits,
+    })))
 }
 
 async fn similar_frames(

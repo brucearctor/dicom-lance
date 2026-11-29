@@ -13,10 +13,13 @@ import {
   getAuthToken,
   ingestDirectory,
   reembedDatasets,
+  searchByImage,
+  type SearchFacetFilters,
   type SearchMode,
   searchStudies,
   seedPhantoms,
   setAuthToken,
+  type SimilarFrameHit,
   uploadDicomFiles,
   type SeriesSummary,
   type StoreStats,
@@ -87,6 +90,9 @@ export function App() {
   const [query, setQuery] = useState('');
   const [modality, setModality] = useState('ALL');
   const [searchMode, setSearchMode] = useState<SearchMode>('hybrid');
+  const [bodyPart, setBodyPart] = useState('');
+  const [studyDateFrom, setStudyDateFrom] = useState('');
+  const [studyDateTo, setStudyDateTo] = useState('');
   const [pendingSliceIndex, setPendingSliceIndex] = useState<number | null>(null);
   const [statusMessage, setStatusMessage] = useState('Initializing Lance v2.2 catalog...');
   const [busy, setBusy] = useState(false);
@@ -115,8 +121,18 @@ export function App() {
   const [reembedScope, setReembedScope] = useState<'all' | 'study'>('all');
   const [reembedStudyUid, setReembedStudyUid] = useState('');
   const [reembedBatchSize, setReembedBatchSize] = useState('32');
+  const [reembedOnlyStale, setReembedOnlyStale] = useState(false);
   const [compactRetainVersions, setCompactRetainVersions] = useState('1');
   const [compactDeleteUnverified, setCompactDeleteUnverified] = useState(false);
+
+  const imageSearchDialogRef = useRef<HTMLDialogElement | null>(null);
+  const visualFileInputRef = useRef<HTMLInputElement | null>(null);
+  const [visualFile, setVisualFile] = useState<File | null>(null);
+  const [visualTextHint, setVisualTextHint] = useState('');
+  const [visualModality, setVisualModality] = useState('ALL');
+  const [visualHits, setVisualHits] = useState<SimilarFrameHit[]>([]);
+  const [visualBusy, setVisualBusy] = useState(false);
+  const [visualStatus, setVisualStatus] = useState('');
 
   const handleApiError = useCallback((err: unknown, fallback: string) => {
     if (err instanceof ApiUnauthorizedError) {
@@ -129,9 +145,14 @@ export function App() {
   }, []);
 
   const refreshData = useCallback(
-    async (nextQuery: string, nextModality: string, nextMode: SearchMode) => {
+    async (
+      nextQuery: string,
+      nextModality: string,
+      nextMode: SearchMode,
+      nextFilters: SearchFacetFilters = {},
+    ) => {
       const [studyResults, nextStats] = await Promise.all([
-        searchStudies(nextQuery, nextModality, nextMode),
+        searchStudies(nextQuery, nextModality, nextMode, nextFilters),
         fetchStats(),
       ]);
       setAuthRequired(false);
@@ -167,7 +188,7 @@ export function App() {
   );
 
   useEffect(() => {
-    void refreshData('', 'ALL', 'hybrid').catch((err) => {
+    void refreshData('', 'ALL', 'hybrid', {}).catch((err) => {
       handleApiError(err, 'Failed to load catalog');
     });
     return () => {
@@ -182,6 +203,7 @@ export function App() {
       uploadDialogRef.current,
       exportDialogRef.current,
       maintDialogRef.current,
+      imageSearchDialogRef.current,
     ].filter((d): d is HTMLDialogElement => d !== null);
     if (dialogs.length === 0) return;
 
@@ -213,13 +235,19 @@ export function App() {
     };
   }, []);
 
+  const currentFacetFilters = (): SearchFacetFilters => ({
+    bodyPart,
+    studyDateFrom,
+    studyDateTo,
+  });
+
   const handleTokenUnlock = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (!tokenInput.trim()) return;
     setAuthToken(tokenInput);
     setBusy(true);
     try {
-      await refreshData(query, modality, searchMode);
+      await refreshData(query, modality, searchMode, currentFacetFilters());
       setTokenInput('');
       setAuthRequired(false);
     } catch (err) {
@@ -246,7 +274,7 @@ export function App() {
       if (selectedSeries?.study_instance_uid === studyUid) {
         setSelectedSeries(null);
       }
-      await refreshData(query, modality, searchMode);
+      await refreshData(query, modality, searchMode, currentFacetFilters());
       setStatusMessage(
         `Deleted study (${report.series_deleted} series, ${report.frames_deleted} frames).`,
       );
@@ -261,7 +289,7 @@ export function App() {
     e.preventDefault();
     setBusy(true);
     try {
-      await refreshData(query, modality, searchMode);
+      await refreshData(query, modality, searchMode, currentFacetFilters());
     } catch (err) {
       handleApiError(err, 'Search failed');
     } finally {
@@ -273,7 +301,7 @@ export function App() {
     setModality(nextModality);
     setBusy(true);
     try {
-      await refreshData(query, nextModality, searchMode);
+      await refreshData(query, nextModality, searchMode, currentFacetFilters());
     } catch (err) {
       handleApiError(err, 'Filter failed');
     } finally {
@@ -283,10 +311,10 @@ export function App() {
 
   const handleSearchModeSelect = async (nextMode: SearchMode) => {
     setSearchMode(nextMode);
-    if (!query.trim()) return;
+    if (!query.trim() && !bodyPart.trim() && !studyDateFrom.trim() && !studyDateTo.trim()) return;
     setBusy(true);
     try {
-      await refreshData(query, modality, nextMode);
+      await refreshData(query, modality, nextMode, currentFacetFilters());
     } catch (err) {
       handleApiError(err, 'Search failed');
     } finally {
@@ -310,7 +338,7 @@ export function App() {
     setStatusMessage('Generating 3D CT + SR + SEG + Brain MRI phantoms into Lance v2.2...');
     try {
       const report = await seedPhantoms();
-      await refreshData(query, modality, searchMode);
+      await refreshData(query, modality, searchMode, currentFacetFilters());
       setStatusMessage(
         `Ingested ${report.series_ingested} series (${report.frames_ingested} frames) into Lance v2.2.`,
       );
@@ -361,6 +389,85 @@ export function App() {
     }
   };
 
+  const openImageSearchDialog = () => {
+    const dialog = imageSearchDialogRef.current;
+    if (dialog && !dialog.open) {
+      dialog.showModal();
+    }
+  };
+
+  const handleImageSearchDialogClose = () => {
+    const dialog = imageSearchDialogRef.current;
+    if (dialog) {
+      dialog.returnValue = '';
+    }
+  };
+
+  const handleVisualSearchSubmit = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (!visualFile) {
+      setVisualStatus('Choose a PNG, JPEG, WebP, or DICOM (.dcm) query image first.');
+      visualFileInputRef.current?.focus();
+      return;
+    }
+    setVisualBusy(true);
+    setVisualStatus('Embedding query image & scanning Lance vectors...');
+    try {
+      const resp = await searchByImage(visualFile, {
+        textHint: visualTextHint,
+        modality: visualModality,
+        limit: 8,
+      });
+      setVisualHits(resp.hits);
+      setVisualStatus(
+        resp.hits.length === 0
+          ? `No matching frames found (${resp.embedder}).`
+          : `Found ${resp.hits.length} matching slices (${resp.query.source_kind} ${resp.query.width}x${resp.query.height}, ${resp.embedder}).`,
+      );
+    } catch (err) {
+      if (err instanceof ApiUnauthorizedError) {
+        imageSearchDialogRef.current?.close();
+        handleApiError(err, 'Authentication required');
+      } else {
+        setVisualStatus(err instanceof Error ? err.message : 'Visual search failed');
+      }
+    } finally {
+      setVisualBusy(false);
+    }
+  };
+
+  const handleSelectVisualHit = async (hit: SimilarFrameHit) => {
+    let foundSeries: SeriesSummary | null = null;
+    for (const st of studies) {
+      const match = st.series.find((s) => s.series_instance_uid === hit.series_instance_uid);
+      if (match) {
+        foundSeries = match;
+        break;
+      }
+    }
+    if (!foundSeries) {
+      try {
+        const allStudies = await searchStudies('', 'ALL', searchMode, {});
+        setStudies(allStudies);
+        for (const st of allStudies) {
+          const match = st.series.find((s) => s.series_instance_uid === hit.series_instance_uid);
+          if (match) {
+            foundSeries = match;
+            break;
+          }
+        }
+      } catch (err) {
+        handleApiError(err, 'Failed loading matched series');
+        return;
+      }
+    }
+    setPendingSliceIndex(hit.slice_sort_index);
+    if (foundSeries) {
+      setSelectedSeries(foundSeries);
+    }
+    imageSearchDialogRef.current?.close();
+  };
+
   const openMaintenanceDialog = () => {
     if (!reembedStudyUid && studies.length > 0) {
       setReembedStudyUid(studies[0].study_instance_uid);
@@ -389,11 +496,16 @@ export function App() {
       const report = await reembedDatasets({
         ...(targetStudy ? { study_uid: targetStudy } : {}),
         batch_size: batchSize,
+        only_stale: reembedOnlyStale,
       });
-      await refreshData(query, modality, searchMode);
+      await refreshData(query, modality, searchMode, currentFacetFilters());
       maintDialogRef.current?.close();
+      const skippedS = report.series_skipped ?? 0;
+      const skippedF = report.frames_skipped ?? 0;
+      const skipNote =
+        skippedS > 0 || skippedF > 0 ? ` (${skippedS} series, ${skippedF} frames skipped)` : '';
       setStatusMessage(
-        `Re-embedded ${report.series_reembedded} series (${report.frames_reembedded} frames) with ${report.embedder} in ${report.duration_ms} ms.`,
+        `Re-embedded ${report.series_reembedded} series (${report.frames_reembedded} frames) with ${report.embedder} in ${report.duration_ms} ms.${skipNote}`,
       );
     } catch (err) {
       handleApiError(err, 'Re-embedding failed');
@@ -413,7 +525,7 @@ export function App() {
         retain_versions: retainVersions,
         delete_unverified: compactDeleteUnverified,
       });
-      await refreshData(query, modality, searchMode);
+      await refreshData(query, modality, searchMode, currentFacetFilters());
       maintDialogRef.current?.close();
       const totalReclaimed = report.series.bytes_removed + report.frames.bytes_removed;
       setStatusMessage(
@@ -493,7 +605,7 @@ export function App() {
       setDirPath('');
       setDeidentifyUpload(false);
       uploadDialogRef.current?.close();
-      await refreshData(query, modality, searchMode);
+      await refreshData(query, modality, searchMode, currentFacetFilters());
       setStatusMessage(
         `Ingested ${report.series_ingested} series (${report.frames_ingested} frames) into Lance v2.2.`,
       );
@@ -508,6 +620,12 @@ export function App() {
     studies.find((st) => st.study_instance_uid === selectedSeries?.study_instance_uid) ?? null;
   const scoreBadgePrefix =
     searchMode === 'bm25' ? 'BM25' : searchMode === 'vector' ? 'Vec' : 'RRF';
+  const staleSeriesCount = stats?.embedding_provenance?.stale_series_count ?? 0;
+  const staleFramesCount = stats?.embedding_provenance?.stale_frames_count ?? 0;
+  const totalStaleVectors = staleSeriesCount + staleFramesCount;
+  const provenanceSeriesSummary = Object.entries(stats?.embedding_provenance?.series_by_model ?? {})
+    .map(([model, count]) => `${model}: ${count}`)
+    .join(', ');
 
   return (
     <div className="app-shell">
@@ -527,7 +645,12 @@ export function App() {
             <span className="pill">
               Frames: {stats?.frames_dataset.row_count ?? 0}
             </span>
-            {stats?.embedder && <span className="pill">Embedder: {stats.embedder}</span>}
+            {stats?.embedder && (
+              <span className={totalStaleVectors > 0 ? 'pill pill-warn' : 'pill'}>
+                Embedder: {stats.embedder}
+                {totalStaleVectors > 0 ? ` (${totalStaleVectors} stale)` : ''}
+              </span>
+            )}
             {stats?.dimse_enabled && stats?.dimse_port && (
               <span className="pill">DIMSE :{stats.dimse_port}</span>
             )}
@@ -547,6 +670,9 @@ export function App() {
             onClick={() => void handleSeedPhantoms()}
           >
             Seed 3D Phantoms
+          </button>
+          <button type="button" className="btn" disabled={authRequired} onClick={openImageSearchDialog}>
+            Visual Search
           </button>
           <button type="button" className="btn" disabled={authRequired} onClick={openUploadDialog}>
             Upload DICOM
@@ -624,13 +750,73 @@ export function App() {
                   Search
                 </button>
               </div>
-              {query && (
+              <details className="facet-disclosure">
+                <summary className="facet-summary">Date &amp; Body Part Filters</summary>
+                <div className="facet-grid">
+                  <div className="field-group">
+                    <label htmlFor="facet-body-part" className="search-label">
+                      Body part examined
+                    </label>
+                    <input
+                      id="facet-body-part"
+                      name="body_part"
+                      type="text"
+                      list="available-body-parts"
+                      className="text-input"
+                      placeholder="e.g. CHEST, BRAIN"
+                      value={bodyPart}
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      onChange={(e) => setBodyPart(e.target.value)}
+                    />
+                    <datalist id="available-body-parts">
+                      {(stats?.available_body_parts ?? []).map((bp) => (
+                        <option key={bp} value={bp} />
+                      ))}
+                    </datalist>
+                  </div>
+                  <div className="field-group">
+                    <label htmlFor="facet-date-from" className="search-label">
+                      Study date from
+                    </label>
+                    <input
+                      id="facet-date-from"
+                      name="study_date_from"
+                      type="date"
+                      className="text-input"
+                      value={studyDateFrom}
+                      onChange={(e) => setStudyDateFrom(e.target.value)}
+                    />
+                  </div>
+                  <div className="field-group">
+                    <label htmlFor="facet-date-to" className="search-label">
+                      Study date to
+                    </label>
+                    <input
+                      id="facet-date-to"
+                      name="study_date_to"
+                      type="date"
+                      className="text-input"
+                      value={studyDateTo}
+                      onChange={(e) => setStudyDateTo(e.target.value)}
+                    />
+                  </div>
+                  <button type="submit" className="btn btn-primary" disabled={busy}>
+                    Apply Filters
+                  </button>
+                </div>
+              </details>
+              {(query || bodyPart || studyDateFrom || studyDateTo) && (
                 <button
                   type="button"
                   className="btn"
                   onClick={() => {
                     setQuery('');
-                    void refreshData('', modality, searchMode);
+                    setBodyPart('');
+                    setStudyDateFrom('');
+                    setStudyDateTo('');
+                    void refreshData('', modality, searchMode, {});
                   }}
                 >
                   Clear Search
@@ -769,7 +955,9 @@ export function App() {
             requestedSliceIndex={pendingSliceIndex}
             onConsumedRequestedSlice={() => setPendingSliceIndex(null)}
             deidentifyEnabled={Boolean(stats?.deidentify_enabled)}
-            onCatalogUpdated={() => refreshData(query, modality, searchMode)}
+            onCatalogUpdated={() =>
+              refreshData(query, modality, searchMode, currentFacetFilters())
+            }
           />
         </main>
       </div>
@@ -1040,6 +1228,107 @@ export function App() {
       </dialog>
 
       <dialog
+        ref={imageSearchDialogRef}
+        className="upload-dialog visual-search-dialog"
+        aria-labelledby="visual-search-dialog-title"
+        onClose={handleImageSearchDialogClose}
+        {...({ closedby: 'any' } as Record<string, string>)}
+      >
+        <form
+          className="dialog-form"
+          action="/api/search/by-image"
+          method="POST"
+          aria-labelledby="visual-search-dialog-title"
+          onSubmit={(e) => void handleVisualSearchSubmit(e)}
+        >
+          <h2 id="visual-search-dialog-title">Visual Search (Image-to-Archive)</h2>
+          <div className="field-group">
+            <label htmlFor="visual-search-file">
+              Query image (PNG, JPEG, WebP, or DICOM .dcm)
+            </label>
+            <input
+              ref={visualFileInputRef}
+              id="visual-search-file"
+              name="file"
+              type="file"
+              accept=".dcm,.dicom,application/dicom,image/png,image/jpeg,image/webp"
+              autoFocus
+              onChange={(e) => setVisualFile(e.target.files?.[0] ?? null)}
+            />
+          </div>
+          <div className="field-group">
+            <label htmlFor="visual-search-hint">Clinical text hint (optional)</label>
+            <input
+              id="visual-search-hint"
+              name="text_hint"
+              type="text"
+              className="text-input"
+              placeholder="e.g. spiculated nodule, frontal lesion"
+              value={visualTextHint}
+              onChange={(e) => setVisualTextHint(e.target.value)}
+            />
+          </div>
+          <div className="field-group">
+            <label htmlFor="visual-search-modality">Modality filter</label>
+            <select
+              id="visual-search-modality"
+              name="modality"
+              className="text-input"
+              value={visualModality}
+              onChange={(e) => setVisualModality(e.target.value)}
+            >
+              <option value="ALL">All modalities</option>
+              <option value="CT">CT</option>
+              <option value="MR">MR</option>
+            </select>
+          </div>
+          {visualStatus && (
+            <div role="status" aria-live="polite" className="status-banner">
+              {visualStatus}
+            </div>
+          )}
+          <div className="dialog-actions">
+            <button
+              type="button"
+              className="btn"
+              onClick={() => imageSearchDialogRef.current?.close()}
+            >
+              Close
+            </button>
+            <button type="submit" className="btn btn-primary" disabled={visualBusy}>
+              Find Matching Slices
+            </button>
+          </div>
+        </form>
+        {visualHits.length > 0 && (
+          <ul className="visual-results-list" aria-label="Visual search results">
+            {visualHits.map((hit) => (
+              <li key={`${hit.series_instance_uid}-${hit.sop_instance_uid}-${hit.frame_number}`}>
+                <button
+                  type="button"
+                  className="visual-hit-btn"
+                  onClick={() => void handleSelectVisualHit(hit)}
+                >
+                  <div className="visual-hit-top">
+                    <span className="visual-hit-label">
+                      [{hit.modality}] {hit.series_description}
+                    </span>
+                    <span className="visual-score-badge">
+                      {(hit.similarity * 100).toFixed(1)}%
+                    </span>
+                  </div>
+                  <span className="visual-hit-meta">
+                    {hit.patient_name || 'Patient'} · Instance #{hit.instance_number} · z=
+                    {hit.slice_location.toFixed(1)} mm
+                  </span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+      </dialog>
+
+      <dialog
         ref={maintDialogRef}
         className="upload-dialog maintenance-dialog"
         aria-labelledby="maint-dialog-title"
@@ -1063,6 +1352,15 @@ export function App() {
             <dt>Frames Dataset</dt>
             <dd>
               v{stats?.frames_dataset.version ?? 0} · {stats?.frames_dataset.row_count ?? 0} rows
+            </dd>
+          </div>
+          <div className="maint-stat-cell">
+            <dt>Vector Provenance</dt>
+            <dd>
+              {totalStaleVectors === 0
+                ? 'All fresh'
+                : `${staleSeriesCount} stale series · ${staleFramesCount} stale frames`}
+              {provenanceSeriesSummary ? ` (${provenanceSeriesSummary})` : ''}
             </dd>
           </div>
         </dl>
@@ -1145,6 +1443,20 @@ export function App() {
               value={reembedBatchSize}
               onChange={(e) => setReembedBatchSize(e.target.value)}
             />
+          </div>
+
+          <div className="checkbox-row">
+            <input
+              id="maint-only-stale"
+              name="only_stale"
+              type="checkbox"
+              className="deid-checkbox"
+              checked={reembedOnlyStale}
+              onChange={(e) => setReembedOnlyStale(e.target.checked)}
+            />
+            <label htmlFor="maint-only-stale">
+              Only re-embed stale vectors (skip rows matching active embedder)
+            </label>
           </div>
 
           <div className="dialog-actions">

@@ -164,6 +164,28 @@ body,
   border: 1px solid var(--border-color);
 }
 
+.pill-warn {
+  background-color: #fef3c7;
+  color: #92400e;
+  border-color: #b45309;
+}
+
+@media (prefers-color-scheme: dark) {
+  .pill-warn {
+    background-color: #451a03;
+    color: #fde68a;
+    border-color: #f59e0b;
+  }
+}
+
+@supports (color: light-dark(white, black)) {
+  .pill-warn {
+    background-color: light-dark(#fef3c7, #451a03);
+    color: light-dark(#92400e, #fde68a);
+    border-color: light-dark(#b45309, #f59e0b);
+  }
+}
+
 .topbar-actions {
   display: flex;
   flex-wrap: wrap;
@@ -1019,6 +1041,101 @@ select.text-input {
   min-height: 30px;
   padding: 0.2rem 0.55rem;
   font-size: 0.76rem;
+}
+
+.facet-disclosure {
+  border: 1px solid var(--border-color);
+  border-radius: 0.45rem;
+  padding: 0.35rem 0.6rem;
+  background-color: var(--bg-page);
+}
+
+.facet-summary {
+  display: list-item;
+  min-height: 36px;
+  line-height: 36px;
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+.facet-summary:focus-visible {
+  outline: 3px solid var(--brand);
+  outline-offset: 2px;
+}
+
+.facet-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  margin-top: 0.45rem;
+  padding-bottom: 0.25rem;
+}
+
+.visual-search-dialog {
+  width: min(580px, 94vw);
+  max-height: 85vh;
+  overflow-y: auto;
+}
+
+.visual-results-list {
+  list-style: none;
+  margin: 0.9rem 0 0;
+  padding: 0.75rem 0 0;
+  border-top: 1px solid var(--border-color);
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+.visual-hit-btn {
+  width: 100%;
+  min-height: 48px;
+  padding: 0.5rem 0.65rem;
+  text-align: left;
+  border-radius: 0.45rem;
+  border: 1px solid var(--border-color);
+  background-color: var(--bg-elevated);
+  color: var(--text-primary);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+}
+
+.visual-hit-btn:hover {
+  border-color: var(--brand);
+}
+
+.visual-hit-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.visual-hit-label {
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.visual-score-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.15rem 0.45rem;
+  border-radius: 999px;
+  font-size: 0.75rem;
+  font-weight: 700;
+  background-color: var(--badge-bg);
+  color: var(--badge-text);
+  border: 1px solid var(--border-color);
+}
+
+.visual-hit-meta {
+  font-size: 0.78rem;
+  color: var(--text-muted);
 }
 
 @media (forced-colors: active) {

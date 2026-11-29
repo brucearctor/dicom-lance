@@ -17,7 +17,8 @@ use dicom_lance::codecs::{
 };
 use dicom_lance::deid::DeidConfig;
 use dicom_lance::dicom_ingest::{
-    extract_sr_text, parse_dicom_instances, render_thumbnail_png, slice_normal_projection,
+    decode_query_image_to_frame, extract_sr_text, parse_dicom_instances, render_thumbnail_png,
+    slice_normal_projection,
 };
 use dicom_lance::dimse::{
     build_part10_from_dimse_dataset, decode_p_data_pdvs, encode_associate_ac, encode_associate_rq,
@@ -53,7 +54,10 @@ use dicom_lance::seg::{dicom_cielab_to_rgb, rgb_to_dicom_cielab, unpack_bitpacke
 use dicom_lance::sr::{
     build_tid1500_measurement_sr, MeasurementInput, MeasurementSrRequest, MeasurementToolKind,
 };
-use dicom_lance::store::{parse_storage_root, validate_sql_literal, DicomLanceStore, SeriesSummary};
+use dicom_lance::store::{
+    parse_storage_root, validate_sql_literal, validate_study_date_yyyymmdd, DicomLanceStore,
+    SeriesSummary,
+};
 use dicom_object::{from_reader, FileMetaTableBuilder, InMemDicomObject};
 use dicom_pixeldata::PixelDecoder;
 use hegel::generators as gs;
@@ -542,6 +546,7 @@ fn pbt_render_thumbnail_png_never_panics_and_emits_valid_png(tc: TestCase) {
         dicom_json_header: "{}".to_string(),
         frame_embedding: None,
         pixel_bytes,
+        embedding_model: None,
     };
 
     let res = render_thumbnail_png(&frame).expect("thumbnail encoding must not error");
@@ -786,6 +791,7 @@ fn pbt_local_embedder_unit_norm_and_determinism() {
             dicom_json_header: "{}".to_string(),
             frame_embedding: None,
             pixel_bytes,
+            embedding_model: None,
         };
 
         let f1 = rt.block_on(embedder.embed_frame(&frame, &query)).unwrap();
@@ -822,6 +828,7 @@ fn pbt_local_embedder_unit_norm_and_determinism() {
             series_embedding: None,
             thumbnail_png: None,
             updated_at_micros: 0,
+            embedding_model: None,
         };
         let empty_s = rt.block_on(embedder.embed_series(&series, &[])).unwrap();
         assert_eq!(empty_s.len(), EMBEDDING_DIM as usize);
@@ -2104,6 +2111,7 @@ fn pbt_onnx_preprocessing_dimension_adaptation_and_pooling_invariants(tc: TestCa
         dicom_json_header: "{}".to_string(),
         frame_embedding: None,
         pixel_bytes,
+        embedding_model: None,
     };
 
     let image_size = tc.draw(gs::integers::<usize>().min_value(8).max_value(32));
@@ -2170,4 +2178,62 @@ fn pbt_onnx_preprocessing_dimension_adaptation_and_pooling_invariants(tc: TestCa
     let seq = [1.0_f32, 3.0, 5.0, 7.0, 999.0, 999.0];
     let pooled = pool_sequence_output(&[1, 3, 2], &seq, Some(&[1, 1, 0])).unwrap();
     assert_eq!(pooled, vec![3.0, 5.0]);
+}
+
+#[hegel::test]
+fn pbt_study_date_validation_and_query_image_decoding(tc: TestCase) {
+    let year = tc.draw(gs::integers::<u16>().min_value(1900).max_value(2999));
+    let month = tc.draw(gs::integers::<u8>().min_value(1).max_value(12));
+    let day = tc.draw(gs::integers::<u8>().min_value(1).max_value(31));
+
+    let compact = format!("{year:04}{month:02}{day:02}");
+    let dashed = format!("{year:04}-{month:02}-{day:02}");
+    let norm_compact = validate_study_date_yyyymmdd(&compact, "study_date_from").unwrap();
+    let norm_dashed = validate_study_date_yyyymmdd(&dashed, "study_date_from").unwrap();
+    assert_eq!(norm_compact, compact);
+    assert_eq!(norm_dashed, compact);
+
+    for bad in [
+        "",
+        "20261301",
+        "20260010",
+        "20260100",
+        "20260132",
+        "18990101",
+        "20260101' OR '1'='1",
+        "not-a-date",
+    ] {
+        assert!(
+            validate_study_date_yyyymmdd(bad, "study_date_from").is_err(),
+            "expected invalid date error for {bad:?}"
+        );
+    }
+
+    assert!(decode_query_image_to_frame(&[]).is_err());
+    let noise_len = tc.draw(gs::integers::<usize>().min_value(1).max_value(64));
+    let noise: Vec<u8> = (0..noise_len).map(|i| ((i * 7 + 3) % 251) as u8).collect();
+    assert!(decode_query_image_to_frame(&noise).is_err());
+
+    let w = tc.draw(gs::integers::<u32>().min_value(4).max_value(32));
+    let h = tc.draw(gs::integers::<u32>().min_value(4).max_value(32));
+    let img: dicom_pixeldata::image::GrayImage = dicom_pixeldata::image::ImageBuffer::from_fn(
+        w,
+        h,
+        |x, y| dicom_pixeldata::image::Luma([((x * 13 + y * 29) % 256) as u8]),
+    );
+    let mut png_bytes = Vec::new();
+    img.write_to(
+        &mut Cursor::new(&mut png_bytes),
+        dicom_pixeldata::image::ImageFormat::Png,
+    )
+    .unwrap();
+
+    let decoded = decode_query_image_to_frame(&png_bytes).unwrap();
+    assert_eq!(decoded.source_kind, "image");
+    assert_eq!(decoded.width, w);
+    assert_eq!(decoded.height, h);
+    assert_eq!(decoded.frame.rows, h as i32);
+    assert_eq!(decoded.frame.columns, w as i32);
+    assert_eq!(decoded.frame.photometric_interpretation, "MONOCHROME2");
+    assert_eq!(decoded.frame.pixel_bytes.len(), (w * h) as usize);
 }

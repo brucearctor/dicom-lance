@@ -107,6 +107,35 @@ export interface DatasetStats {
   indexes: string[];
 }
 
+export interface EmbeddingProvenance {
+  active_embedder: string;
+  series_by_model: Record<string, number>;
+  frames_by_model: Record<string, number>;
+  stale_series_count: number;
+  stale_frames_count: number;
+}
+
+export interface SearchFacetFilters {
+  bodyPart?: string;
+  studyDateFrom?: string;
+  studyDateTo?: string;
+  patientId?: string;
+}
+
+export interface VisualSearchQueryInfo {
+  source_kind: string;
+  width: number;
+  height: number;
+  text_hint: string;
+  modality: string | null;
+}
+
+export interface VisualSearchResponse {
+  embedder: string;
+  query: VisualSearchQueryInfo;
+  hits: SimilarFrameHit[];
+}
+
 export interface StoreStats {
   data_dir: string;
   storage_uri?: string;
@@ -123,6 +152,8 @@ export interface StoreStats {
   blob_v2_inline_threshold_bytes: number;
   series_dataset: DatasetStats;
   frames_dataset: DatasetStats;
+  embedding_provenance?: EmbeddingProvenance;
+  available_body_parts?: string[];
 }
 
 export interface IngestReport {
@@ -193,6 +224,7 @@ export interface MaintenanceReport {
 export interface ReembedOptions {
   study_uid?: string | null;
   batch_size?: number;
+  only_stale?: boolean;
 }
 
 export interface ReembedReport {
@@ -200,6 +232,8 @@ export interface ReembedReport {
   study_uid: string | null;
   series_reembedded: number;
   frames_reembedded: number;
+  series_skipped?: number;
+  frames_skipped?: number;
   series_version: number;
   frames_version: number;
   duration_ms: number;
@@ -312,6 +346,7 @@ export function buildSearchUrl(
   query: string,
   modality: string,
   mode: SearchMode = 'hybrid',
+  filters?: SearchFacetFilters,
 ): string {
   const params = new URLSearchParams();
   const trimmed = query.trim();
@@ -323,6 +358,22 @@ export function buildSearchUrl(
   }
   if (mode !== 'hybrid') {
     params.set('mode', mode);
+  }
+  const bodyPart = filters?.bodyPart?.trim() ?? '';
+  if (bodyPart && bodyPart.toUpperCase() !== 'ALL') {
+    params.set('body_part', bodyPart);
+  }
+  const dateFrom = filters?.studyDateFrom?.trim() ?? '';
+  if (dateFrom) {
+    params.set('study_date_from', dateFrom);
+  }
+  const dateTo = filters?.studyDateTo?.trim() ?? '';
+  if (dateTo) {
+    params.set('study_date_to', dateTo);
+  }
+  const patientId = filters?.patientId?.trim() ?? '';
+  if (patientId) {
+    params.set('patient_id', patientId);
   }
   const qs = params.toString();
   return qs ? `/api/search?${qs}` : '/api/search';
@@ -351,13 +402,54 @@ export async function searchStudies(
   query: string,
   modality: string,
   mode: SearchMode = 'hybrid',
+  filters?: SearchFacetFilters,
 ): Promise<StudySummary[]> {
-  const res = await apiFetch(buildSearchUrl(query, modality, mode));
+  const res = await apiFetch(buildSearchUrl(query, modality, mode, filters));
   if (!res.ok) {
+    if (res.status === 400) {
+      const body = await res.text();
+      throw new Error(`Invalid search filter: ${body}`);
+    }
     throw new Error(`Search failed: ${res.status}`);
   }
   const data = (await res.json()) as { studies: StudySummary[] };
   return data.studies;
+}
+
+export async function searchByImage(
+  file: File,
+  opts?: {
+    textHint?: string;
+    modality?: string;
+    limit?: number;
+    includeSeg?: boolean;
+  },
+): Promise<VisualSearchResponse> {
+  const form = new FormData();
+  form.append('file', file, file.name || 'query-image.png');
+  const hint = opts?.textHint?.trim() ?? '';
+  if (hint) {
+    form.append('text_hint', hint);
+  }
+  const mod = opts?.modality?.trim() ?? '';
+  if (mod && mod.toUpperCase() !== 'ALL') {
+    form.append('modality', mod);
+  }
+  if (typeof opts?.limit === 'number' && Number.isFinite(opts.limit) && opts.limit >= 1) {
+    form.append('limit', String(Math.min(50, Math.floor(opts.limit))));
+  }
+  if (opts?.includeSeg) {
+    form.append('include_seg', 'true');
+  }
+  const res = await apiFetch('/api/search/by-image', {
+    method: 'POST',
+    body: form,
+  });
+  if (!res.ok) {
+    const body = await res.text();
+    throw new Error(`Visual search failed (${res.status}): ${body}`);
+  }
+  return (await res.json()) as VisualSearchResponse;
 }
 
 export async function seedPhantoms(): Promise<IngestReport> {

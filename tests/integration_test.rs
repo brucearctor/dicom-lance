@@ -24,7 +24,7 @@ use dicom_lance::dimse::{
     serve_dimse_scp_with_metrics, DimseConfig, DimseError, DIMSE_STATUS_WARNING_SUBOPS_FAILURES,
     PATIENT_ROOT_QR_FIND_UID, STUDY_ROOT_QR_FIND_UID, STUDY_ROOT_QR_GET_UID,
 };
-use dicom_lance::embedding::{Embedder, HttpEmbedder};
+use dicom_lance::embedding::{BoxFuture, EmbedError, Embedder, HttpEmbedder, LocalMultimodalEmbedder};
 use dicom_lance::export::parse_csv_records_rfc4180;
 use dicom_lance::metrics::{AppMetrics, PROMETHEUS_CONTENT_TYPE};
 use dicom_lance::phantom::{
@@ -2449,6 +2449,7 @@ async fn streaming_multiframe_wado_rs_matches_individual_frames_byte_for_byte() 
             dicom_json_header: r#"{"00280008":{"vr":"IS","Value":["20"]}}"#.to_string(),
             frame_embedding: None,
             pixel_bytes: px,
+            embedding_model: None,
         });
     }
 
@@ -2481,6 +2482,7 @@ async fn streaming_multiframe_wado_rs_matches_individual_frames_byte_for_byte() 
                 series_embedding: None,
                 thumbnail_png: None,
                 updated_at_micros: 1_764_180_000_000_000,
+                embedding_model: None,
             },
             frames: records,
         }])
@@ -2666,6 +2668,7 @@ async fn incremental_multi_batch_ingest_optimizes_indexes_and_preserves_knn() {
                 dicom_json_header: r#"{"00280010":{"vr":"US","Value":[16]}}"#.to_string(),
                 frame_embedding: Some(emb),
                 pixel_bytes: vec![0u8; 16 * 16 * 2],
+                embedding_model: None,
             });
         }
         IngestedSeries {
@@ -2696,6 +2699,7 @@ async fn incremental_multi_batch_ingest_optimizes_indexes_and_preserves_knn() {
                 series_embedding: None,
                 thumbnail_png: None,
                 updated_at_micros: 1_764_180_000_000_000,
+                embedding_model: None,
             },
             frames,
         }
@@ -4022,4 +4026,422 @@ async fn reembed_in_place_preserves_blob_v2_and_supports_study_scoping() {
         .await
         .unwrap();
     assert_eq!(missing_res.status(), StatusCode::NOT_FOUND);
+}
+
+struct AltNameEmbedder {
+    inner: LocalMultimodalEmbedder,
+}
+
+impl Embedder for AltNameEmbedder {
+    fn name(&self) -> &'static str {
+        "alt-test-embedder-768"
+    }
+
+    fn embed_text<'a>(&'a self, text: &'a str) -> BoxFuture<'a, Result<Vec<f32>, EmbedError>> {
+        self.inner.embed_text(text)
+    }
+
+    fn embed_frame<'a>(
+        &'a self,
+        frame: &'a FrameRecord,
+        series_text: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<f32>, EmbedError>> {
+        self.inner.embed_frame(frame, series_text)
+    }
+
+    fn embed_series<'a>(
+        &'a self,
+        series: &'a SeriesRecord,
+        frames: &'a [FrameRecord],
+    ) -> BoxFuture<'a, Result<Vec<f32>, EmbedError>> {
+        self.inner.embed_series(series, frames)
+    }
+}
+
+fn build_multipart_image_body(
+    boundary: &str,
+    field_name: &str,
+    filename: &str,
+    content_type: &str,
+    payload: &[u8],
+    extra_fields: &[(&str, &str)],
+) -> Vec<u8> {
+    let mut body = Vec::new();
+    for (k, v) in extra_fields {
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n"
+            )
+            .as_bytes(),
+        );
+    }
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"{field_name}\"; filename=\"{filename}\"\r\nContent-Type: {content_type}\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(payload);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    body
+}
+
+#[tokio::test]
+async fn test_v08_facets_visual_search_provenance_and_legacy_evolution() {
+    let tmp = TempDir::new().unwrap();
+    let store = Arc::new(DicomLanceStore::new(tmp.path()));
+    seed_phantoms_into_store(&store).await.unwrap();
+    let app = build_router(store.clone(), None);
+
+    // 1. /api/stats reports available_body_parts and fresh embedding_provenance
+    let stats_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/stats")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stats_res.status(), StatusCode::OK);
+    let stats_json: serde_json::Value =
+        serde_json::from_slice(&stats_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let body_parts = stats_json["available_body_parts"].as_array().unwrap();
+    assert!(body_parts.iter().any(|v| v == "CHEST"));
+    assert!(body_parts.iter().any(|v| v == "BRAIN"));
+    assert_eq!(stats_json["embedding_provenance"]["active_embedder"], "local-multimodal-768");
+    assert_eq!(stats_json["embedding_provenance"]["stale_series_count"], 0);
+    assert_eq!(stats_json["embedding_provenance"]["stale_frames_count"], 0);
+
+    // 2. Facet filters: body_part and study_date_from / study_date_to
+    let chest_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/search?body_part=chest")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(chest_res.status(), StatusCode::OK);
+    let chest_json: serde_json::Value =
+        serde_json::from_slice(&chest_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let chest_studies = chest_json["studies"].as_array().unwrap();
+    assert_eq!(chest_studies.len(), 1);
+    assert_eq!(chest_studies[0]["patient_name"], "Rivera^Elena");
+
+    let date_hit_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/search?study_date_from=2026-11-15&study_date_to=2026-11-15")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(date_hit_res.status(), StatusCode::OK);
+    let date_hit_json: serde_json::Value = serde_json::from_slice(
+        &date_hit_res.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert!(!date_hit_json["studies"].as_array().unwrap().is_empty());
+
+    let date_miss_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/search?study_date_from=2099-01-01")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(date_miss_res.status(), StatusCode::OK);
+    let date_miss_json: serde_json::Value = serde_json::from_slice(
+        &date_miss_res.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(date_miss_json["studies"].as_array().unwrap().len(), 0);
+
+    let bad_range_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/search?study_date_from=20261201&study_date_to=20260101")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_range_res.status(), StatusCode::BAD_REQUEST);
+
+    let bad_date_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/search?study_date_from=notadate")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_date_res.status(), StatusCode::BAD_REQUEST);
+
+    // 3. Visual Search (POST /api/search/by-image) with rendered PNG and raw DICOM Part-10
+    let nodule_sop = format!("{CT_SERIES_UID}.23");
+    let png_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/dicomweb/studies/{CT_STUDY_UID}/series/{CT_SERIES_UID}/instances/{nodule_sop}/frames/1/rendered"
+                ))
+                .header(header::ACCEPT, "image/png")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(png_res.status(), StatusCode::OK);
+    let png_bytes = png_res.into_body().collect().await.unwrap().to_bytes();
+
+    let boundary = "v08-visual-boundary";
+    let png_body = build_multipart_image_body(
+        boundary,
+        "file",
+        "slice23.png",
+        "image/png",
+        &png_bytes,
+        &[("modality", "CT"), ("limit", "4"), ("text_hint", "nodule")],
+    );
+    let img_search_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/search/by-image")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(png_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(img_search_res.status(), StatusCode::OK);
+    let img_json: serde_json::Value = serde_json::from_slice(
+        &img_search_res.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(img_json["embedder"], "local-multimodal-768");
+    assert_eq!(img_json["query"]["source_kind"], "image");
+    let hits = img_json["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 4);
+    assert!(hits.iter().all(|h| h["modality"] == "CT"));
+    assert!(hits[0]["similarity"].as_f64().unwrap() > 0.7);
+
+    let query_dcm_paths = generate_phantom_dicom_files(&tmp.path().join("query_phantoms")).unwrap();
+    let first_dcm = query_dcm_paths
+        .iter()
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.contains("slice") || n.starts_with("ct_"))
+        })
+        .unwrap_or(&query_dcm_paths[0]);
+    let dcm_bytes = std::fs::read(first_dcm).unwrap();
+    let dcm_body = build_multipart_image_body(
+        boundary,
+        "image",
+        "query.dcm",
+        "application/dicom",
+        &dcm_bytes,
+        &[("limit", "3")],
+    );
+    let dcm_search_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/search/by-image")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(dcm_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dcm_search_res.status(), StatusCode::OK);
+    let dcm_json: serde_json::Value = serde_json::from_slice(
+        &dcm_search_res.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(dcm_json["query"]["source_kind"], "dicom");
+    assert_eq!(dcm_json["hits"].as_array().unwrap().len(), 3);
+
+    let corrupt_body = build_multipart_image_body(
+        boundary,
+        "file",
+        "bad.bin",
+        "application/octet-stream",
+        b"not-a-valid-image",
+        &[],
+    );
+    let bad_img_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/search/by-image")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(corrupt_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_img_res.status(), StatusCode::BAD_REQUEST);
+
+    // 4. Incremental only_stale re-embed when already fresh -> 0 re-embedded, versions unchanged
+    let v_before = store.get_stats().await.unwrap();
+    let skip_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/maintenance/reembed")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{\"only_stale\":true}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(skip_res.status(), StatusCode::OK);
+    let skip_json: serde_json::Value =
+        serde_json::from_slice(&skip_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(skip_json["series_reembedded"], 0);
+    assert_eq!(skip_json["frames_reembedded"], 0);
+    assert_eq!(skip_json["series_skipped"], 4);
+    assert_eq!(
+        skip_json["frames_skipped"],
+        CT_SLICES + CT_SEG_FRAMES + MR_SLICES
+    );
+    assert_eq!(skip_json["series_version"], v_before.series_dataset.version);
+    assert_eq!(skip_json["frames_version"], v_before.frames_dataset.version);
+
+    // 5. Switch active embedder -> stale gauges + only_stale incremental re-embed clears staleness
+    let alt_store = Arc::new(
+        DicomLanceStore::new(tmp.path()).with_embedder(Arc::new(AltNameEmbedder {
+            inner: LocalMultimodalEmbedder,
+        })),
+    );
+    let alt_app = build_router(alt_store.clone(), None);
+    let alt_stats = alt_store.get_stats().await.unwrap();
+    assert_eq!(alt_stats.embedding_provenance.stale_series_count, 4);
+    assert_eq!(
+        alt_stats.embedding_provenance.stale_frames_count,
+        CT_SLICES + CT_SEG_FRAMES + MR_SLICES
+    );
+    assert_eq!(
+        alt_stats
+            .embedding_provenance
+            .series_by_model
+            .get("local-multimodal-768")
+            .copied(),
+        Some(4)
+    );
+
+    let alt_metrics = alt_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let alt_prom = String::from_utf8(
+        alt_metrics.into_body().collect().await.unwrap().to_bytes().to_vec(),
+    )
+    .unwrap();
+    assert!(alt_prom.contains("dicom_lance_stale_series_embeddings 4"));
+    assert!(alt_prom.contains(&format!(
+        "dicom_lance_stale_frames_embeddings {}",
+        CT_SLICES + CT_SEG_FRAMES + MR_SLICES
+    )));
+
+    let alt_reembed_res = alt_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/maintenance/reembed")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{\"only_stale\":true}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(alt_reembed_res.status(), StatusCode::OK);
+    let alt_reembed_json: serde_json::Value = serde_json::from_slice(
+        &alt_reembed_res.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(alt_reembed_json["series_reembedded"], 4);
+    assert_eq!(
+        alt_reembed_json["frames_reembedded"],
+        CT_SLICES + CT_SEG_FRAMES + MR_SLICES
+    );
+    assert_eq!(alt_reembed_json["series_skipped"], 0);
+    assert_eq!(alt_reembed_json["frames_skipped"], 0);
+    let after_alt_stats = alt_store.get_stats().await.unwrap();
+    assert_eq!(after_alt_stats.embedding_provenance.stale_series_count, 0);
+    assert_eq!(after_alt_stats.embedding_provenance.stale_frames_count, 0);
+
+    // 6. Legacy dataset evolution: drop embedding_model column and confirm stats + MergeInsert recovery
+    drop(alt_app);
+    drop(alt_store);
+    drop(app);
+    drop(store);
+
+    let series_uri = tmp.path().join("lance").join("dicom_series.lance");
+    let frames_uri = tmp.path().join("lance").join("dicom_frames.lance");
+    let mut legacy_series = lance::Dataset::open(series_uri.to_str().unwrap())
+        .await
+        .unwrap();
+    legacy_series.drop_columns(&["embedding_model"]).await.unwrap();
+    let mut legacy_frames = lance::Dataset::open(frames_uri.to_str().unwrap())
+        .await
+        .unwrap();
+    legacy_frames.drop_columns(&["embedding_model"]).await.unwrap();
+
+    let reopened_store = Arc::new(DicomLanceStore::new(tmp.path()));
+    let legacy_stats = reopened_store.get_stats().await.unwrap();
+    assert_eq!(
+        legacy_stats
+            .embedding_provenance
+            .series_by_model
+            .get("unknown")
+            .copied(),
+        Some(4)
+    );
+    assert_eq!(legacy_stats.embedding_provenance.stale_series_count, 4);
+    assert_eq!(
+        legacy_stats.embedding_provenance.stale_frames_count,
+        CT_SLICES + CT_SEG_FRAMES + MR_SLICES
+    );
+
+    seed_phantoms_into_store(&reopened_store).await.unwrap();
+    let evolved_stats = reopened_store.get_stats().await.unwrap();
+    assert_eq!(evolved_stats.embedding_provenance.stale_series_count, 0);
+    assert_eq!(evolved_stats.embedding_provenance.stale_frames_count, 0);
 }

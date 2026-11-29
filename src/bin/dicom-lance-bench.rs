@@ -318,6 +318,7 @@ fn generate_synthetic_study_pair(
             dicom_json_header: r#"{"00280010":{"vr":"US","Value":[128]}}"#.to_string(),
             frame_embedding: Some(deterministic_embedding(frame_seed)),
             pixel_bytes: px,
+            embedding_model: None,
         });
     }
 
@@ -351,6 +352,7 @@ fn generate_synthetic_study_pair(
             series_embedding: Some(deterministic_embedding(study_idx as u64 * 97 + 1)),
             thumbnail_png: thumb,
             updated_at_micros: 1_764_180_000_000_000,
+            embedding_model: None,
         },
         frames,
     };
@@ -384,6 +386,7 @@ fn generate_synthetic_study_pair(
             series_embedding: Some(deterministic_embedding(study_idx as u64 * 97 + 2)),
             thumbnail_png: None,
             updated_at_micros: 1_764_180_000_000_000,
+            embedding_model: None,
         },
         frames: Vec::new(),
     };
@@ -482,6 +485,7 @@ fn generate_multiframe_sop_series(
             dicom_json_header: r#"{"00280010":{"vr":"US","Value":[128]}}"#.to_string(),
             frame_embedding: Some(deterministic_embedding(9_000_000 + f as u64)),
             pixel_bytes: px,
+            embedding_model: None,
         });
     }
     let thumb = render_thumbnail_png(&frames[num_frames / 2]).unwrap_or(None);
@@ -513,6 +517,7 @@ fn generate_multiframe_sop_series(
             series_embedding: Some(deterministic_embedding(9_000_999)),
             thumbnail_png: thumb,
             updated_at_micros: 1_764_180_000_000_000,
+            embedding_model: None,
         },
         frames,
     }

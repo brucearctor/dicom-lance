@@ -138,6 +138,14 @@ test.describe('DICOM on Lance Workstation (Hermetic Tier-2 E2E)', () => {
           embedder: 'local-multimodal-768',
           blob_v2_kind_sample: 'Packed',
           blob_v2_inline_threshold_bytes: 4096,
+          available_body_parts: ['CHEST'],
+          embedding_provenance: {
+            active_embedder: 'local-multimodal-768',
+            series_by_model: { unknown: 1, 'local-multimodal-768': 1 },
+            frames_by_model: { unknown: 1 },
+            stale_series_count: 1,
+            stale_frames_count: 1,
+          },
           series_dataset: {
             exists: true,
             version: 2,
@@ -358,6 +366,40 @@ test.describe('DICOM on Lance Workstation (Hermetic Tier-2 E2E)', () => {
       });
     });
 
+    await page.route('**/api/search/by-image', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          embedder: 'local-multimodal-768',
+          query: {
+            source_kind: 'image',
+            width: 1,
+            height: 1,
+            text_hint: '',
+            modality: null,
+          },
+          hits: [
+            {
+              study_instance_uid: STUDY_UID,
+              series_instance_uid: CT_SERIES_UID,
+              sop_instance_uid: `${CT_SERIES_UID}.24`,
+              frame_number: 1,
+              slice_sort_index: 0,
+              instance_number: 24,
+              slice_location: -22.5,
+              ipp_z: -22.5,
+              modality: 'CT',
+              series_description: 'Axial Lung 2.5mm RUL Spiculated Nodule',
+              patient_name: 'Rivera^Elena',
+              similarity: 0.942,
+              distance: 0.058,
+            },
+          ],
+        }),
+      }),
+    );
+
     await page.route('**/api/datasets/versions', (route) =>
       route.fulfill({
         status: 200,
@@ -425,7 +467,7 @@ test.describe('DICOM on Lance Workstation (Hermetic Tier-2 E2E)', () => {
 
     await expect(page.getByRole('heading', { name: 'DICOM on Lance v2.2' })).toBeVisible();
     await expect(page.getByText('Blob V2: Packed')).toBeVisible();
-    await expect(page.getByText('Embedder: local-multimodal-768')).toBeVisible();
+    await expect(page.getByText(/Embedder: local-multimodal-768 \(2 stale\)/)).toBeVisible();
     await expect(page.getByText('Rivera^Elena')).toBeVisible();
 
     // Open Similar Slices panel while CT series is active
@@ -446,6 +488,24 @@ test.describe('DICOM on Lance Workstation (Hermetic Tier-2 E2E)', () => {
     await page.getByRole('searchbox', { name: /search studies/i }).fill('spiculated');
     await page.getByRole('button', { name: 'Vector', exact: true }).click();
     await expect.poll(() => searchRequests.some((u) => u.includes('mode=vector'))).toBe(true);
+
+    // Date & Body Part facet disclosure filtering
+    await page.getByText('Date & Body Part Filters').click();
+    await page.getByLabel('Body part examined').fill('CHEST');
+    await page.getByLabel('Study date from').fill('2026-11-01');
+    await page.getByLabel('Study date to').fill('2026-11-30');
+    await page.getByRole('button', { name: 'Apply Filters' }).click();
+    await expect
+      .poll(() =>
+        searchRequests.some(
+          (u) =>
+            u.includes('body_part=CHEST') &&
+            u.includes('study_date_from=2026-11-01') &&
+            u.includes('study_date_to=2026-11-30'),
+        ),
+      )
+      .toBe(true);
+
     await page.getByRole('button', { name: 'Hybrid', exact: true }).click();
     await expect(page.getByText(/Showing 1 studies/)).toBeVisible();
 
@@ -552,12 +612,36 @@ test.describe('DICOM on Lance Workstation (Hermetic Tier-2 E2E)', () => {
       page.getByText('Exported frames cohort (dicom-lance-frames-v1.ndjson, Lance v1).'),
     ).toBeVisible();
 
+    // Visual Search (Image-to-Archive) modal + WCAG 2.2 AA check + click-to-jump
+    await page.getByRole('button', { name: 'Visual Search' }).click();
+    const visualDialog = page.getByRole('dialog', {
+      name: /Visual Search \(Image-to-Archive\)/i,
+    });
+    await expect(visualDialog).toBeVisible();
+    await visualDialog.locator('#visual-search-file').setInputFiles({
+      name: 'query.png',
+      mimeType: 'image/png',
+      buffer: TINY_PNG,
+    });
+    await visualDialog.getByRole('button', { name: 'Find Matching Slices' }).click();
+    await expect(visualDialog.getByText('94.2%')).toBeVisible();
+
+    const visualA11y = await new AxeBuilder({ page })
+      .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'])
+      .options({ rules: { 'target-size': { enabled: true } } })
+      .analyze();
+    expect(visualA11y.violations).toEqual([]);
+
+    await visualDialog.locator('.visual-hit-btn').first().click();
+    await expect(visualDialog).toBeHidden();
+
     // Lance Maintenance & Re-Embedding modal + WCAG 2.2 AA check
     await page.getByRole('button', { name: 'Maintenance' }).click();
     const maintDialog = page.getByRole('dialog', {
       name: /Lance Maintenance & Embeddings/i,
     });
     await expect(maintDialog).toBeVisible();
+    await expect(maintDialog.getByText(/1 stale series · 1 stale frames/)).toBeVisible();
 
     const maintA11y = await new AxeBuilder({ page })
       .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'])
@@ -565,7 +649,15 @@ test.describe('DICOM on Lance Workstation (Hermetic Tier-2 E2E)', () => {
       .analyze();
     expect(maintA11y.violations).toEqual([]);
 
+    const reembedReqPromise = page.waitForRequest(
+      (req) => req.url().includes('/api/maintenance/reembed') && req.method() === 'POST',
+    );
+    await maintDialog
+      .getByRole('checkbox', { name: /Only re-embed stale vectors/i })
+      .check();
     await maintDialog.getByRole('button', { name: 'Re-embed Vectors' }).click();
+    const reembedReq = await reembedReqPromise;
+    expect(reembedReq.postDataJSON()).toMatchObject({ only_stale: true });
     await expect(maintDialog).toBeHidden();
     await expect(
       page.getByText(/Re-embedded 2 series \(1 frames\) with local-multimodal-768/),

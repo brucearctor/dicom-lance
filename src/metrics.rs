@@ -36,6 +36,7 @@ pub fn classify_http_route(path: &str) -> &'static str {
         "/api/export/series" => "/api/export/series",
         "/api/export/frames" => "/api/export/frames",
         "/api/search" => "/api/search",
+        "/api/search/by-image" => "/api/search/by-image",
         "/api/maintenance/compact" => "/api/maintenance/compact",
         "/api/maintenance/reembed" => "/api/maintenance/reembed",
         "/api/ingest/seed-phantoms" => "/api/ingest/seed-phantoms",
@@ -524,6 +525,28 @@ impl AppMetrics {
                 out,
                 "dicom_lance_dataset_cache_hits_total{{dataset=\"frames\"}} {}",
                 st.cache_hits_frames
+            );
+
+            let _ = writeln!(
+                out,
+                "# HELP dicom_lance_stale_series_embeddings Series rows whose stored embedding_model differs from the active embedder."
+            );
+            let _ = writeln!(out, "# TYPE dicom_lance_stale_series_embeddings gauge");
+            let _ = writeln!(
+                out,
+                "dicom_lance_stale_series_embeddings {}",
+                st.embedding_provenance.stale_series_count
+            );
+
+            let _ = writeln!(
+                out,
+                "# HELP dicom_lance_stale_frames_embeddings Frame rows whose stored embedding_model differs from the active embedder."
+            );
+            let _ = writeln!(out, "# TYPE dicom_lance_stale_frames_embeddings gauge");
+            let _ = writeln!(
+                out,
+                "dicom_lance_stale_frames_embeddings {}",
+                st.embedding_provenance.stale_frames_count
             );
         }
 

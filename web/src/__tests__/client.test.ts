@@ -16,6 +16,7 @@ import {
   getPresetsForModality,
   parseContentDispositionFilename,
   reembedDatasets,
+  searchByImage,
   type SegmentationMetadata,
   setAuthToken,
   stowDicomParts,
@@ -59,6 +60,16 @@ describe('DICOM Lance API helpers', () => {
     );
     expect(buildSearchUrl('nodular', 'CT', 'vector')).toBe(
       '/api/search?q=nodular&modality=CT&mode=vector',
+    );
+    expect(
+      buildSearchUrl('nodule', 'CT', 'hybrid', {
+        bodyPart: 'CHEST',
+        studyDateFrom: '2026-11-01',
+        studyDateTo: '2026-11-30',
+        patientId: 'PAT-001',
+      }),
+    ).toBe(
+      '/api/search?q=nodule&modality=CT&body_part=CHEST&study_date_from=2026-11-01&study_date_to=2026-11-30&patient_id=PAT-001',
     );
   });
 
@@ -663,7 +674,7 @@ describe('DICOM Lance API helpers', () => {
     );
   });
 
-  it('triggers in-place Lance re-embedding with optional study scope and Bearer auth', async () => {
+  it('triggers in-place Lance re-embedding with optional study scope, only_stale, and Bearer auth', async () => {
     setAuthToken('secret-tok');
     const fetchMock = vi.fn().mockResolvedValueOnce(
       new Response(
@@ -672,6 +683,8 @@ describe('DICOM Lance API helpers', () => {
           study_uid: '1.2.3.4',
           series_reembedded: 3,
           frames_reembedded: 80,
+          series_skipped: 1,
+          frames_skipped: 48,
           series_version: 5,
           frames_version: 7,
           duration_ms: 42,
@@ -681,16 +694,81 @@ describe('DICOM Lance API helpers', () => {
     );
     vi.stubGlobal('fetch', fetchMock);
 
-    const report = await reembedDatasets({ study_uid: '1.2.3.4', batch_size: 16 });
+    const report = await reembedDatasets({
+      study_uid: '1.2.3.4',
+      batch_size: 16,
+      only_stale: true,
+    });
     expect(report.embedder).toBe('onnx-multimodal');
     expect(report.series_reembedded).toBe(3);
     expect(report.frames_reembedded).toBe(80);
+    expect(report.series_skipped).toBe(1);
+    expect(report.frames_skipped).toBe(48);
     expect(fetchMock.mock.calls[0][0]).toBe('/api/maintenance/reembed');
     expect(fetchMock.mock.calls[0][1].method).toBe('POST');
-    expect(fetchMock.mock.calls[0][1].body).toBe('{"study_uid":"1.2.3.4","batch_size":16}');
+    expect(fetchMock.mock.calls[0][1].body).toBe(
+      '{"study_uid":"1.2.3.4","batch_size":16,"only_stale":true}',
+    );
     expect(new Headers(fetchMock.mock.calls[0][1].headers).get('Authorization')).toBe(
       'Bearer secret-tok',
     );
+  });
+
+  it('posts multipart image query via searchByImage', async () => {
+    setAuthToken('secret-tok');
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          embedder: 'local-multimodal-768',
+          query: {
+            source_kind: 'image',
+            width: 64,
+            height: 64,
+            text_hint: 'nodule',
+            modality: 'CT',
+          },
+          hits: [
+            {
+              study_instance_uid: '1.2.3',
+              series_instance_uid: '1.2.3.1',
+              sop_instance_uid: '1.2.3.1.23',
+              frame_number: 1,
+              slice_sort_index: 22,
+              instance_number: 23,
+              slice_location: -25.0,
+              ipp_z: -25.0,
+              modality: 'CT',
+              series_description: 'Chest CT',
+              patient_name: 'Rivera^Elena',
+              similarity: 0.91,
+              distance: 0.09,
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const file = new File([new Uint8Array([137, 80, 78, 71])], 'slice.png', {
+      type: 'image/png',
+    });
+    const resp = await searchByImage(file, {
+      textHint: 'nodule',
+      modality: 'CT',
+      limit: 6,
+    });
+    expect(resp.embedder).toBe('local-multimodal-768');
+    expect(resp.hits).toHaveLength(1);
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe('/api/search/by-image');
+    expect(init.method).toBe('POST');
+    expect(init.body).toBeInstanceOf(FormData);
+    const fd = init.body as FormData;
+    expect(fd.get('text_hint')).toBe('nodule');
+    expect(fd.get('modality')).toBe('CT');
+    expect(fd.get('limit')).toBe('6');
+    expect(new Headers(init.headers).get('Authorization')).toBe('Bearer secret-tok');
   });
 
   afterEach(() => {
