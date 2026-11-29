@@ -4,8 +4,9 @@ use std::sync::Arc;
 
 use dicom_lance::api::{parse_cors_origins, ServerConfig};
 use dicom_lance::deid::DeidConfig;
-use dicom_lance::dimse::{serve_dimse_scp, validate_ae_title, DimseConfig};
+use dicom_lance::dimse::{serve_dimse_scp_with_metrics, validate_ae_title, DimseConfig};
 use dicom_lance::embedding::HttpEmbedder;
+use dicom_lance::metrics::AppMetrics;
 use dicom_lance::store::DicomLanceStore;
 use tracing_subscriber::EnvFilter;
 
@@ -237,31 +238,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let store_arc = Arc::new(store);
+    let metrics = Arc::new(AppMetrics::new());
     if let (Some(d_port), Some(ae)) = (dimse_port, validated_ae) {
         let d_addr = SocketAddr::new(dimse_host.unwrap_or(host), d_port);
         let d_listener = tokio::net::TcpListener::bind(d_addr).await?;
         let d_store = Arc::clone(&store_arc);
+        let d_metrics = Arc::clone(&metrics);
         let d_cfg = DimseConfig {
             ae_title: ae.clone(),
             strict_ae_title: dimse_strict_ae,
             deid,
             ..DimseConfig::default()
         };
-        tracing::info!(addr = %d_addr, ae_title = %ae, strict_ae = dimse_strict_ae, "DIMSE C-ECHO/C-STORE SCP listening");
+        tracing::info!(
+            addr = %d_addr,
+            ae_title = %ae,
+            strict_ae = dimse_strict_ae,
+            "DIMSE C-ECHO/C-STORE/C-FIND/C-GET SCP listening"
+        );
         tokio::spawn(async move {
-            if let Err(err) = serve_dimse_scp(d_listener, d_store, d_cfg).await {
+            if let Err(err) = serve_dimse_scp_with_metrics(d_listener, d_store, d_cfg, d_metrics).await
+            {
                 tracing::error!(%err, "DIMSE SCP stopped with error");
             }
         });
     }
 
     let addr = SocketAddr::new(host, port);
-    dicom_lance::api::serve_with_config(
+    dicom_lance::api::serve_with_config_and_metrics(
         addr,
         store_arc,
         Some(static_dir),
         seed_on_start,
         server_config,
+        metrics,
     )
     .await
 }

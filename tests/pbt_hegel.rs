@@ -27,6 +27,9 @@ use dicom_lance::dimse::{
     CMD_C_GET_RSP, CMD_C_STORE_RQ, DIMSE_DATASET_PRESENT, DIMSE_NO_DATASET, DIMSE_STATUS_PENDING,
 };
 use dicom_lance::embedding::{rrf_fuse, Embedder, LocalMultimodalEmbedder};
+use dicom_lance::metrics::{
+    classify_http_route, escape_prom_label_value, AppMetrics, LATENCY_BUCKETS_SECS,
+};
 use dicom_lance::part10::{
     encode_reconstructed_dimse_dataset, encode_reconstructed_part10,
     negotiate_wado_instance_accept, InstanceReconstructionInput, Part10TransferSyntax,
@@ -1892,4 +1895,83 @@ fn pbt_part10_reconstruction_and_wado_instance_accept_invariants(tc: TestCase) {
     assert!(!single.multipart);
     assert_eq!(single.syntax, Part10TransferSyntax::RleLossless);
     assert!(negotiate_wado_instance_accept(Some("application/dicom"), true).is_err());
+}
+
+#[hegel::test(test_cases = 25)]
+fn pbt_prometheus_metrics_formatting_and_histogram_invariants(tc: TestCase) {
+    let raw_label = tc.draw(gs::text().max_size(64));
+    let escaped = escape_prom_label_value(&raw_label);
+    assert!(!escaped.contains('\n'));
+    assert!(!escaped.contains('\r'));
+    // Every double-quote in escaped output must be preceded by an odd number of backslashes
+    let bytes = escaped.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'"' {
+            let mut slashes = 0usize;
+            let mut p = idx;
+            while p > 0 && bytes[p - 1] == b'\\' {
+                slashes += 1;
+                p -= 1;
+            }
+            assert_eq!(slashes % 2, 1, "unescaped quote in {escaped:?}");
+        }
+    }
+
+    let uid_part = tc.draw(gs::from_regex(r"1\.2\.826\.[1-9][0-9]{1,8}"));
+    let dyn_paths = [
+        format!("/dicomweb/studies/{uid_part}"),
+        format!("/dicomweb/studies/{uid_part}/series/{uid_part}.1"),
+        format!("/dicomweb/studies/{uid_part}/series/{uid_part}.1/metadata"),
+        format!("/dicomweb/studies/{uid_part}/series/{uid_part}.1/instances/{uid_part}.2"),
+        format!("/dicomweb/studies/{uid_part}/series/{uid_part}.1/instances/{uid_part}.2/frames/1,2"),
+        format!("/api/studies/{uid_part}/series/{uid_part}.1/frames-manifest"),
+    ];
+    for p in &dyn_paths {
+        let label = classify_http_route(p);
+        assert!(!label.contains(&uid_part), "route label leaked UID: {label}");
+    }
+
+    let metrics = AppMetrics::new();
+    let sample_ms = tc.draw(
+        gs::vecs(gs::integers::<u64>().max_value(4000))
+            .min_size(1)
+            .max_size(16),
+    );
+    for ms in &sample_ms {
+        metrics.record_http_request("GET", "/healthz", 200, std::time::Duration::from_millis(*ms));
+    }
+    let body = metrics.render_prometheus(None);
+    let mut bucket_vals = Vec::with_capacity(LATENCY_BUCKETS_SECS.len());
+    for bound in LATENCY_BUCKETS_SECS {
+        let needle = format!("dicom_lance_http_request_duration_seconds_bucket{{le=\"{bound}\"}} ");
+        let line = body.lines().find(|l| l.starts_with(&needle)).unwrap();
+        let val = line[needle.len()..].trim().parse::<u64>().unwrap();
+        bucket_vals.push(val);
+    }
+    for win in bucket_vals.windows(2) {
+        assert!(win[0] <= win[1], "histogram buckets not monotonic: {bucket_vals:?}");
+    }
+    let inf_line = body
+        .lines()
+        .find(|l| l.starts_with("dicom_lance_http_request_duration_seconds_bucket{le=\"+Inf\"} "))
+        .unwrap();
+    let inf_val = inf_line
+        .split_whitespace()
+        .last()
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    let count_line = body
+        .lines()
+        .find(|l| l.starts_with("dicom_lance_http_request_duration_seconds_count "))
+        .unwrap();
+    let count_val = count_line
+        .split_whitespace()
+        .last()
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    assert_eq!(inf_val, sample_ms.len() as u64);
+    assert_eq!(count_val, sample_ms.len() as u64);
+    assert!(bucket_vals.last().copied().unwrap_or(0) <= inf_val);
 }

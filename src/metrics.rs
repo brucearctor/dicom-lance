@@ -1,0 +1,597 @@
+use std::collections::BTreeMap;
+use std::fmt::Write;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+
+use crate::store::StoreStats;
+
+pub const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
+pub const LATENCY_BUCKETS_SECS: &[f64] = &[0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5];
+
+/// Escapes backslash, double-quote, and newline characters for Prometheus label values.
+pub fn escape_prom_label_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Normalizes HTTP paths into fixed, low-cardinality Prometheus route labels (never embedding DICOM UIDs).
+pub fn classify_http_route(path: &str) -> &'static str {
+    match path {
+        "/healthz" => "/healthz",
+        "/metrics" => "/metrics",
+        "/api/stats" => "/api/stats",
+        "/api/cache/invalidate" => "/api/cache/invalidate",
+        "/api/search" => "/api/search",
+        "/api/maintenance/compact" => "/api/maintenance/compact",
+        "/api/ingest/seed-phantoms" => "/api/ingest/seed-phantoms",
+        "/api/ingest/upload" => "/api/ingest/upload",
+        "/api/ingest/directory" => "/api/ingest/directory",
+        "/dicomweb/studies" => "/dicomweb/studies",
+        "/dicomweb/series" => "/dicomweb/series",
+        "/dicomweb/instances" => "/dicomweb/instances",
+        p if p.starts_with("/api/studies/") => {
+            if p.ends_with("/frames-manifest") {
+                "/api/studies/{study}/series/{series}/frames-manifest"
+            } else if p.ends_with("/segmentations") {
+                "/api/studies/{study}/series/{series}/segmentations"
+            } else if p.ends_with("/measurements/sr") {
+                "/api/studies/{study}/series/{series}/measurements/sr"
+            } else if p.ends_with("/similar") {
+                "/api/studies/{study}/series/{series}/instances/{sop}/frames/{frame}/similar"
+            } else {
+                "/api/studies/{study}"
+            }
+        }
+        p if p.starts_with("/api/series/") && p.ends_with("/thumbnail") => {
+            "/api/series/{study}/{series}/thumbnail"
+        }
+        p if p.starts_with("/dicomweb/studies/") => {
+            if p.ends_with("/rendered") && p.contains("/frames/") {
+                "/dicomweb/.../frames/{frames}/rendered"
+            } else if p.contains("/frames/") {
+                "/dicomweb/.../frames/{frames}"
+            } else if p.ends_with("/rendered") && p.contains("/instances/") {
+                "/dicomweb/.../instances/{sop}/rendered"
+            } else if p.ends_with("/rendered") {
+                "/dicomweb/.../series/{series}/rendered"
+            } else if p.ends_with("/metadata") {
+                "/dicomweb/.../series/{series}/metadata"
+            } else if p.contains("/instances/") {
+                "/dicomweb/.../instances/{sop}"
+            } else if p.ends_with("/instances") {
+                "/dicomweb/.../instances"
+            } else if p.ends_with("/series") {
+                "/dicomweb/.../series"
+            } else if p.contains("/series/") {
+                "/dicomweb/.../series/{series}"
+            } else {
+                "/dicomweb/studies/{study}"
+            }
+        }
+        _ => "/static",
+    }
+}
+
+pub fn status_class_label(status_code: u16) -> &'static str {
+    match status_code {
+        200..=299 => "2xx",
+        300..=399 => "3xx",
+        400..=499 => "4xx",
+        500..=599 => "5xx",
+        _ => "other",
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct LatencyHistogram {
+    buckets: [AtomicU64; 9],
+    count: AtomicU64,
+    sum_micros: AtomicU64,
+}
+
+impl LatencyHistogram {
+    pub fn observe_duration(&self, duration: Duration) {
+        let secs = duration.as_secs_f64();
+        let micros = duration.as_micros().min(u64::MAX as u128) as u64;
+        self.count.fetch_add(1, Ordering::Relaxed);
+        self.sum_micros.fetch_add(micros, Ordering::Relaxed);
+        if let Some(idx) = LATENCY_BUCKETS_SECS.iter().position(|&bound| secs <= bound) {
+            self.buckets[idx].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Returns `(cumulative_buckets, total_count, total_sum_secs)`.
+    pub fn snapshot(&self) -> ([u64; 9], u64, f64) {
+        let mut cumulative = [0u64; 9];
+        let mut running = 0u64;
+        for (idx, dst) in cumulative.iter_mut().enumerate() {
+            running += self.buckets[idx].load(Ordering::Relaxed);
+            *dst = running;
+        }
+        let total = self.count.load(Ordering::Relaxed).max(running);
+        let sum_secs = self.sum_micros.load(Ordering::Relaxed) as f64 / 1_000_000.0;
+        (cumulative, total, sum_secs)
+    }
+}
+
+pub struct DimseActiveGuard {
+    metrics: Arc<AppMetrics>,
+}
+
+impl Drop for DimseActiveGuard {
+    fn drop(&mut self) {
+        self.metrics
+            .dimse_assoc_active
+            .fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[derive(Debug)]
+pub struct AppMetrics {
+    started_at: Instant,
+    http_requests: RwLock<BTreeMap<(String, &'static str, &'static str), u64>>,
+    http_duration: LatencyHistogram,
+    auth_failures_total: AtomicU64,
+    ingested_series_total: AtomicU64,
+    ingested_frames_total: AtomicU64,
+    wado_frames_bytes_total: AtomicU64,
+    wado_part10_bytes_total: AtomicU64,
+    studies_deleted_total: AtomicU64,
+    compactions_total: AtomicU64,
+    dimse_assoc_accepted_total: AtomicU64,
+    dimse_assoc_rejected_total: AtomicU64,
+    dimse_assoc_active: AtomicI64,
+    dimse_commands: RwLock<BTreeMap<(&'static str, &'static str), u64>>,
+    dimse_c_get_instances_sent_total: AtomicU64,
+}
+
+impl Default for AppMetrics {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AppMetrics {
+    pub fn new() -> Self {
+        Self {
+            started_at: Instant::now(),
+            http_requests: RwLock::new(BTreeMap::new()),
+            http_duration: LatencyHistogram::default(),
+            auth_failures_total: AtomicU64::new(0),
+            ingested_series_total: AtomicU64::new(0),
+            ingested_frames_total: AtomicU64::new(0),
+            wado_frames_bytes_total: AtomicU64::new(0),
+            wado_part10_bytes_total: AtomicU64::new(0),
+            studies_deleted_total: AtomicU64::new(0),
+            compactions_total: AtomicU64::new(0),
+            dimse_assoc_accepted_total: AtomicU64::new(0),
+            dimse_assoc_rejected_total: AtomicU64::new(0),
+            dimse_assoc_active: AtomicI64::new(0),
+            dimse_commands: RwLock::new(BTreeMap::new()),
+            dimse_c_get_instances_sent_total: AtomicU64::new(0),
+        }
+    }
+
+    pub fn record_http_request(
+        &self,
+        method: &str,
+        route: &'static str,
+        status_code: u16,
+        duration: Duration,
+    ) {
+        self.http_duration.observe_duration(duration);
+        let status_class = status_class_label(status_code);
+        if let Ok(mut map) = self.http_requests.write() {
+            let key = (method.to_ascii_uppercase(), route, status_class);
+            *map.entry(key).or_insert(0) += 1;
+        }
+    }
+
+    pub fn record_auth_failure(&self) {
+        self.auth_failures_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_ingest(&self, series: usize, frames: usize) {
+        self.ingested_series_total
+            .fetch_add(series as u64, Ordering::Relaxed);
+        self.ingested_frames_total
+            .fetch_add(frames as u64, Ordering::Relaxed);
+    }
+
+    pub fn record_wado_frames_bytes(&self, bytes: u64) {
+        self.wado_frames_bytes_total
+            .fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    pub fn record_wado_part10_bytes(&self, bytes: u64) {
+        self.wado_part10_bytes_total
+            .fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    pub fn record_study_deleted(&self) {
+        self.studies_deleted_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_compaction(&self) {
+        self.compactions_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_dimse_rejected(&self) {
+        self.dimse_assoc_rejected_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn enter_dimse_association(self: &Arc<Self>) -> DimseActiveGuard {
+        self.dimse_assoc_accepted_total
+            .fetch_add(1, Ordering::Relaxed);
+        self.dimse_assoc_active.fetch_add(1, Ordering::Relaxed);
+        DimseActiveGuard {
+            metrics: Arc::clone(self),
+        }
+    }
+
+    pub fn record_dimse_command(&self, command: &'static str, outcome: &'static str) {
+        if let Ok(mut map) = self.dimse_commands.write() {
+            *map.entry((command, outcome)).or_insert(0) += 1;
+        }
+    }
+
+    pub fn record_dimse_c_get_instance_sent(&self) {
+        self.dimse_c_get_instances_sent_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Renders all counters, gauges, and latency histograms in Prometheus text exposition format (`0.0.4`).
+    pub fn render_prometheus(&self, stats: Option<&StoreStats>) -> String {
+        let mut out = String::with_capacity(2048);
+
+        let _ = writeln!(
+            out,
+            "# HELP dicom_lance_uptime_seconds Seconds since the dicom-lance process metrics registry initialized."
+        );
+        let _ = writeln!(out, "# TYPE dicom_lance_uptime_seconds gauge");
+        let _ = writeln!(
+            out,
+            "dicom_lance_uptime_seconds {:.3}",
+            self.started_at.elapsed().as_secs_f64()
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP dicom_lance_http_requests_total Total HTTP requests handled grouped by method, route template, and status class."
+        );
+        let _ = writeln!(out, "# TYPE dicom_lance_http_requests_total counter");
+        if let Ok(map) = self.http_requests.read() {
+            for ((method, route, status), count) in map.iter() {
+                let _ = writeln!(
+                    out,
+                    "dicom_lance_http_requests_total{{method=\"{}\",route=\"{}\",status=\"{}\"}} {count}",
+                    escape_prom_label_value(method),
+                    escape_prom_label_value(route),
+                    escape_prom_label_value(status),
+                );
+            }
+        }
+
+        let (buckets, total_count, total_sum) = self.http_duration.snapshot();
+        let _ = writeln!(
+            out,
+            "# HELP dicom_lance_http_request_duration_seconds HTTP request latency histogram in seconds."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE dicom_lance_http_request_duration_seconds histogram"
+        );
+        for (idx, bound) in LATENCY_BUCKETS_SECS.iter().enumerate() {
+            let _ = writeln!(
+                out,
+                "dicom_lance_http_request_duration_seconds_bucket{{le=\"{bound}\"}} {}",
+                buckets[idx]
+            );
+        }
+        let _ = writeln!(
+            out,
+            "dicom_lance_http_request_duration_seconds_bucket{{le=\"+Inf\"}} {total_count}"
+        );
+        let _ = writeln!(
+            out,
+            "dicom_lance_http_request_duration_seconds_sum {total_sum:.6}"
+        );
+        let _ = writeln!(
+            out,
+            "dicom_lance_http_request_duration_seconds_count {total_count}"
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP dicom_lance_auth_failures_total Total rejected HTTP Bearer authentication attempts."
+        );
+        let _ = writeln!(out, "# TYPE dicom_lance_auth_failures_total counter");
+        let _ = writeln!(
+            out,
+            "dicom_lance_auth_failures_total {}",
+            self.auth_failures_total.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP dicom_lance_ingested_series_total Total DICOM series committed to Lance."
+        );
+        let _ = writeln!(out, "# TYPE dicom_lance_ingested_series_total counter");
+        let _ = writeln!(
+            out,
+            "dicom_lance_ingested_series_total {}",
+            self.ingested_series_total.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP dicom_lance_ingested_frames_total Total DICOM frames committed to Lance Blob V2."
+        );
+        let _ = writeln!(out, "# TYPE dicom_lance_ingested_frames_total counter");
+        let _ = writeln!(
+            out,
+            "dicom_lance_ingested_frames_total {}",
+            self.ingested_frames_total.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP dicom_lance_wado_streamed_bytes_total Total payload bytes streamed across WADO-RS endpoints."
+        );
+        let _ = writeln!(out, "# TYPE dicom_lance_wado_streamed_bytes_total counter");
+        let _ = writeln!(
+            out,
+            "dicom_lance_wado_streamed_bytes_total{{kind=\"frames\"}} {}",
+            self.wado_frames_bytes_total.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "dicom_lance_wado_streamed_bytes_total{{kind=\"part10\"}} {}",
+            self.wado_part10_bytes_total.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP dicom_lance_studies_deleted_total Total studies soft-deleted via API."
+        );
+        let _ = writeln!(out, "# TYPE dicom_lance_studies_deleted_total counter");
+        let _ = writeln!(
+            out,
+            "dicom_lance_studies_deleted_total {}",
+            self.studies_deleted_total.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP dicom_lance_compactions_total Total Lance compact_files lifecycle maintenance runs."
+        );
+        let _ = writeln!(out, "# TYPE dicom_lance_compactions_total counter");
+        let _ = writeln!(
+            out,
+            "dicom_lance_compactions_total {}",
+            self.compactions_total.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP dicom_lance_dimse_associations_total Total DIMSE TCP associations handled by outcome."
+        );
+        let _ = writeln!(out, "# TYPE dicom_lance_dimse_associations_total counter");
+        let _ = writeln!(
+            out,
+            "dicom_lance_dimse_associations_total{{outcome=\"accepted\"}} {}",
+            self.dimse_assoc_accepted_total.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "dicom_lance_dimse_associations_total{{outcome=\"rejected\"}} {}",
+            self.dimse_assoc_rejected_total.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP dicom_lance_dimse_associations_active Currently open DIMSE SCP associations."
+        );
+        let _ = writeln!(out, "# TYPE dicom_lance_dimse_associations_active gauge");
+        let _ = writeln!(
+            out,
+            "dicom_lance_dimse_associations_active {}",
+            self.dimse_assoc_active.load(Ordering::Relaxed).max(0)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP dicom_lance_dimse_commands_total Total DIMSE-C commands processed by command and outcome."
+        );
+        let _ = writeln!(out, "# TYPE dicom_lance_dimse_commands_total counter");
+        if let Ok(map) = self.dimse_commands.read() {
+            for ((command, outcome), count) in map.iter() {
+                let _ = writeln!(
+                    out,
+                    "dicom_lance_dimse_commands_total{{command=\"{command}\",outcome=\"{outcome}\"}} {count}"
+                );
+            }
+        }
+
+        let _ = writeln!(
+            out,
+            "# HELP dicom_lance_dimse_c_get_instances_sent_total Total DICOM instances streamed to SCUs via C-GET sub-operations."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE dicom_lance_dimse_c_get_instances_sent_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "dicom_lance_dimse_c_get_instances_sent_total {}",
+            self.dimse_c_get_instances_sent_total
+                .load(Ordering::Relaxed)
+        );
+
+        if let Some(st) = stats {
+            let _ = writeln!(
+                out,
+                "# HELP dicom_lance_dataset_rows Live row counts in Lance v2.2 datasets."
+            );
+            let _ = writeln!(out, "# TYPE dicom_lance_dataset_rows gauge");
+            let _ = writeln!(
+                out,
+                "dicom_lance_dataset_rows{{dataset=\"series\"}} {}",
+                st.series_dataset.row_count
+            );
+            let _ = writeln!(
+                out,
+                "dicom_lance_dataset_rows{{dataset=\"frames\"}} {}",
+                st.frames_dataset.row_count
+            );
+
+            let _ = writeln!(
+                out,
+                "# HELP dicom_lance_dataset_fragments Fragment counts in Lance v2.2 datasets."
+            );
+            let _ = writeln!(out, "# TYPE dicom_lance_dataset_fragments gauge");
+            let _ = writeln!(
+                out,
+                "dicom_lance_dataset_fragments{{dataset=\"series\"}} {}",
+                st.series_dataset.fragment_count
+            );
+            let _ = writeln!(
+                out,
+                "dicom_lance_dataset_fragments{{dataset=\"frames\"}} {}",
+                st.frames_dataset.fragment_count
+            );
+
+            let _ = writeln!(
+                out,
+                "# HELP dicom_lance_dataset_version Latest committed manifest version per Lance dataset."
+            );
+            let _ = writeln!(out, "# TYPE dicom_lance_dataset_version gauge");
+            let _ = writeln!(
+                out,
+                "dicom_lance_dataset_version{{dataset=\"series\"}} {}",
+                st.series_dataset.version
+            );
+            let _ = writeln!(
+                out,
+                "dicom_lance_dataset_version{{dataset=\"frames\"}} {}",
+                st.frames_dataset.version
+            );
+
+            let _ = writeln!(
+                out,
+                "# HELP dicom_lance_dataset_cache_hits_total Cached Arc<Dataset> handle hits."
+            );
+            let _ = writeln!(out, "# TYPE dicom_lance_dataset_cache_hits_total counter");
+            let _ = writeln!(
+                out,
+                "dicom_lance_dataset_cache_hits_total{{dataset=\"series\"}} {}",
+                st.cache_hits_series
+            );
+            let _ = writeln!(
+                out,
+                "dicom_lance_dataset_cache_hits_total{{dataset=\"frames\"}} {}",
+                st.cache_hits_frames
+            );
+        }
+
+        out
+    }
+}
+
+pub fn audit_auth_failure(method: &str, route: &str) {
+    tracing::warn!(
+        target: "audit",
+        event = "auth_failure",
+        method = %method,
+        route = %route,
+        "rejected unauthorized HTTP API/DICOMweb request"
+    );
+}
+
+pub fn audit_directory_ingest_blocked(path: &str) {
+    tracing::warn!(
+        target: "audit",
+        event = "directory_ingest_blocked",
+        path = %path,
+        "blocked server-side directory ingest request"
+    );
+}
+
+pub fn audit_ingest(source: &str, deidentify: bool, series: usize, frames: usize) {
+    tracing::info!(
+        target: "audit",
+        event = "ingest",
+        source = %source,
+        deidentify = deidentify,
+        series = series,
+        frames = frames,
+        "committed DICOM ingest to Lance"
+    );
+}
+
+pub fn audit_study_deleted(study_uid: &str, series_deleted: u64, frames_deleted: u64) {
+    tracing::info!(
+        target: "audit",
+        event = "study_deleted",
+        study_instance_uid = %study_uid,
+        series_deleted = series_deleted,
+        frames_deleted = frames_deleted,
+        "deleted DICOM study from Lance"
+    );
+}
+
+pub fn audit_compaction(series_ver: u64, frames_ver: u64, bytes_removed: u64) {
+    tracing::info!(
+        target: "audit",
+        event = "lance_compaction",
+        series_version = series_ver,
+        frames_version = frames_ver,
+        bytes_removed = bytes_removed,
+        "completed Lance compaction and cleanup"
+    );
+}
+
+pub fn audit_dimse_association(peer: SocketAddr, calling_ae: &str, called_ae: &str, outcome: &str) {
+    tracing::info!(
+        target: "audit",
+        event = "dimse_association",
+        %peer,
+        calling_ae = %calling_ae,
+        called_ae = %called_ae,
+        outcome = %outcome,
+        "DIMSE association event"
+    );
+}
+
+pub fn audit_dimse_command(
+    peer: SocketAddr,
+    calling_ae: &str,
+    command: &str,
+    outcome: &str,
+    count: usize,
+    deidentify: bool,
+) {
+    tracing::info!(
+        target: "audit",
+        event = "dimse_command",
+        %peer,
+        calling_ae = %calling_ae,
+        command = %command,
+        outcome = %outcome,
+        count = count,
+        deidentify = deidentify,
+        "DIMSE command completed"
+    );
+}

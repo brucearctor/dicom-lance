@@ -7,6 +7,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Added
+- **Prometheus `/metrics` Telemetry & Structured Security Audit Logs (`src/metrics.rs`, `src/api.rs`, `src/dimse.rs`, `src/main.rs`)**:
+  - Added lock-free Prometheus text exposition (`GET /metrics`, Bearer-protected when `API_TOKEN` is configured) tracking HTTP request counts and latency buckets (`dicom_lance_http_requests_total`, `dicom_lance_http_request_duration_seconds`), auth failures, streamed WADO-RS bytes, DIMSE associations/active gauge/commands/`C-GET` sub-ops, and live Lance v2.2 row/fragment/version/cache-hit gauges.
+  - Added UID-free route normalization (`classify_http_route`), Prometheus label escaping (`escape_prom_label_value`), and structured `tracing` audit events under target `"audit"` (`auth_failure`, `directory_ingest_blocked`, `ingest`, `study_deleted`, `lance_compaction`, `dimse_association`, `dimse_command`).
+  - Updated `docs/DEPLOYMENT.md`, `deploy/k8s/dicom-lance.yaml`, and the CI `docker` smoke check for `/metrics`.
 - **WADO-RS Part-10 Study / Series / Instance Retrieve (`src/part10.rs`, `src/store.rs`, `src/api.rs`)**:
   - Added zero-new-dependency DICOM Part-10 & DIMSE dataset reconstruction (`build_dicom_object_from_stored`, `encode_reconstructed_part10`, `encode_reconstructed_dimse_dataset`) supporting `ExplicitVRLittleEndian`, `ImplicitVRLittleEndian`, `DeflatedExplicitVRLittleEndian`, and multi-frame `RLELossless`.
   - Added streaming WADO-RS Part-10 retrieve routes at `/dicomweb/studies/{study}`, `/dicomweb/studies/{study}/series/{series}`, and `/dicomweb/studies/{study}/series/{series}/instances/{sop}` via `resolve_instance_handles` + `read_resolved_instance` and PS3.18 `Accept` / `transfer-syntax` negotiation (`multipart/related; type="application/dicom"` and single-part `application/dicom`).

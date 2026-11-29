@@ -14,6 +14,7 @@ use tokio::sync::Semaphore;
 
 use crate::deid::DeidConfig;
 use crate::dicom_ingest::parse_dicom_instances_with_deid;
+use crate::metrics::{audit_dimse_association, audit_dimse_command, AppMetrics};
 use crate::part10::{encode_reconstructed_dimse_dataset, Part10TransferSyntax};
 use crate::qido::{filter_instances, filter_series, filter_studies, IncludeFields, QidoQuery};
 use crate::store::{DicomLanceStore, ResolvedInstanceHandle};
@@ -1293,12 +1294,17 @@ async fn handle_c_find(
     ds_bytes: &[u8],
     local_ae: &str,
     store: &Arc<DicomLanceStore>,
+    peer: SocketAddr,
+    calling_ae: &str,
+    metrics: &Arc<AppMetrics>,
     peer_max_pdu: u32,
 ) -> Result<(), DimseError> {
     let query_ds = match decode_dimse_object_bytes(&cmd.affected_sop_class_uid, ts_uid, ds_bytes) {
         Ok(ds) => ds,
         Err(err) => {
             tracing::warn!(%err, "failed parsing C-FIND query dataset");
+            metrics.record_dimse_command("c_find", "failure");
+            audit_dimse_command(peer, calling_ae, "c_find", "failure", 0, false);
             return send_c_find_rsp(
                 stream,
                 pc_id,
@@ -1318,6 +1324,8 @@ async fn handle_c_find(
     let level_valid = matches!(level.as_str(), "STUDY" | "SERIES" | "IMAGE")
         || (level == "PATIENT" && cmd.affected_sop_class_uid == PATIENT_ROOT_QR_FIND_UID);
     if !level_valid {
+        metrics.record_dimse_command("c_find", "failure");
+        audit_dimse_command(peer, calling_ae, "c_find", "failure", 0, false);
         return send_c_find_rsp(
             stream,
             pc_id,
@@ -1333,6 +1341,8 @@ async fn handle_c_find(
     let q = match qido_query_from_dimse_dataset(&query_ds) {
         Ok(q) => q,
         Err(_) => {
+            metrics.record_dimse_command("c_find", "failure");
+            audit_dimse_command(peer, calling_ae, "c_find", "failure", 0, false);
             return send_c_find_rsp(
                 stream,
                 pc_id,
@@ -1546,6 +1556,7 @@ async fn handle_c_find(
         _ => {}
     }
 
+    let match_count = matches.len();
     for obj in matches {
         let rsp_ds = encode_dimse_object_bytes(obj, &cmd.affected_sop_class_uid, ts_uid)?;
         send_c_find_rsp(
@@ -1560,6 +1571,8 @@ async fn handle_c_find(
         .await?;
     }
 
+    metrics.record_dimse_command("c_find", "success");
+    audit_dimse_command(peer, calling_ae, "c_find", "success", match_count, false);
     send_c_find_rsp(
         stream,
         pc_id,
@@ -1591,12 +1604,17 @@ async fn handle_c_get(
     pc_contexts: &HashMap<u8, (String, String)>,
     store: &Arc<DicomLanceStore>,
     config: &DimseConfig,
+    peer: SocketAddr,
+    calling_ae: &str,
+    metrics: &Arc<AppMetrics>,
     peer_max_pdu: u32,
 ) -> Result<(), DimseError> {
     let query_ds = match decode_dimse_object_bytes(&cmd.affected_sop_class_uid, ts_uid, ds_bytes) {
         Ok(ds) => ds,
         Err(err) => {
             tracing::warn!(%err, "failed parsing C-GET identifier dataset");
+            metrics.record_dimse_command("c_get", "failure");
+            audit_dimse_command(peer, calling_ae, "c_get", "failure", 0, false);
             return send_c_get_rsp(
                 stream,
                 pc_id,
@@ -1617,6 +1635,8 @@ async fn handle_c_get(
         .map(|s| s.to_ascii_uppercase())
         .unwrap_or_default();
     if !matches!(level.as_str(), "STUDY" | "SERIES" | "IMAGE") {
+        metrics.record_dimse_command("c_get", "failure");
+        audit_dimse_command(peer, calling_ae, "c_get", "failure", 0, false);
         return send_c_get_rsp(
             stream,
             pc_id,
@@ -1637,6 +1657,8 @@ async fn handle_c_get(
     let sop_uids = split_uid_list(dimse_tag_str(&query_ds, tags::SOP_INSTANCE_UID));
 
     if study_uids.is_empty() && series_uids.is_empty() && sop_uids.is_empty() {
+        metrics.record_dimse_command("c_get", "failure");
+        audit_dimse_command(peer, calling_ae, "c_get", "failure", 0, false);
         return send_c_get_rsp(
             stream,
             pc_id,
@@ -1707,6 +1729,8 @@ async fn handle_c_get(
 
     let total = resolved_batches.len();
     if total == 0 {
+        metrics.record_dimse_command("c_get", "success");
+        audit_dimse_command(peer, calling_ae, "c_get", "success", 0, false);
         return send_c_get_rsp(
             stream,
             pc_id,
@@ -1808,6 +1832,7 @@ async fn handle_c_get(
                         let st = sub_msg.status.unwrap_or(DIMSE_STATUS_PROCESSING_FAILURE);
                         if st == DIMSE_STATUS_SUCCESS {
                             completed = completed.saturating_add(1);
+                            metrics.record_dimse_c_get_instance_sent();
                         } else if (st & 0xF000) == 0xB000 {
                             warning = warning.saturating_add(1);
                         } else {
@@ -1841,16 +1866,25 @@ async fn handle_c_get(
         }
     }
 
-    let final_status = if cancelled {
-        DIMSE_STATUS_CANCEL
+    let (final_status, outcome) = if cancelled {
+        (DIMSE_STATUS_CANCEL, "warning")
     } else if failed > 0 && completed == 0 && warning == 0 {
-        DIMSE_STATUS_PROCESSING_FAILURE
+        (DIMSE_STATUS_PROCESSING_FAILURE, "failure")
     } else if failed > 0 || warning > 0 {
-        DIMSE_STATUS_WARNING_SUBOPS_FAILURES
+        (DIMSE_STATUS_WARNING_SUBOPS_FAILURES, "warning")
     } else {
-        DIMSE_STATUS_SUCCESS
+        (DIMSE_STATUS_SUCCESS, "success")
     };
 
+    metrics.record_dimse_command("c_get", outcome);
+    audit_dimse_command(
+        peer,
+        calling_ae,
+        "c_get",
+        outcome,
+        completed as usize,
+        false,
+    );
     send_c_get_rsp(
         stream,
         pc_id,
@@ -1871,6 +1905,7 @@ async fn handle_association(
     peer: SocketAddr,
     store: Arc<DicomLanceStore>,
     config: DimseConfig,
+    metrics: Arc<AppMetrics>,
 ) -> Result<(), DimseError> {
     let max_pdu = config.max_pdu_length.clamp(4096, 1_048_576);
     let rq_pdu = tokio::time::timeout(
@@ -1889,6 +1924,8 @@ async fn handle_association(
     let rq = parse_associate_rq(&rq_pdu.payload)?;
     let local_ae = validate_ae_title(&config.ae_title)?;
     if config.strict_ae_title && rq.called_ae != local_ae {
+        metrics.record_dimse_rejected();
+        audit_dimse_association(peer, &rq.calling_ae, &rq.called_ae, "rejected");
         let rj = encode_associate_rj(1, 1, 7);
         write_pdu(&mut stream, PDU_ASSOCIATE_RJ, &rj).await?;
         return Err(DimseError::Rejected {
@@ -1935,6 +1972,8 @@ async fn handle_association(
     let ac_payload = encode_associate_ac(&ac)?;
     write_pdu(&mut stream, PDU_ASSOCIATE_AC, &ac_payload).await?;
     let peer_max_pdu = rq.max_pdu_length;
+    let _active_guard = metrics.enter_dimse_association();
+    audit_dimse_association(peer, &rq.calling_ae, &rq.called_ae, "accepted");
 
     tracing::debug!(
         %peer,
@@ -1951,6 +1990,8 @@ async fn handle_association(
 
         match cmd.command_field {
             CMD_C_ECHO_RQ => {
+                metrics.record_dimse_command("c_echo", "success");
+                audit_dimse_command(peer, &rq.calling_ae, "c_echo", "success", 1, false);
                 let rsp = DimseCommand {
                     affected_sop_class_uid: cmd.affected_sop_class_uid,
                     command_field: CMD_C_ECHO_RSP,
@@ -1970,6 +2011,7 @@ async fn handle_association(
             }
             CMD_C_STORE_RQ => {
                 let sop_inst = cmd.affected_sop_instance_uid.clone().unwrap_or_default();
+                let deid_enabled = config.deid.enabled;
                 let status = if let (Some((_, ts_uid)), Some(ds_bytes)) =
                     (pc_contexts.get(&pc_id).cloned(), dataset_opt)
                 {
@@ -1980,7 +2022,7 @@ async fn handle_association(
                         &ts_uid,
                         &ds_bytes,
                     );
-                    let deid_opt = config.deid.enabled.then(|| config.deid.clone());
+                    let deid_opt = deid_enabled.then(|| config.deid.clone());
                     let parse_res = tokio::task::spawn_blocking(move || {
                         parse_dicom_instances_with_deid(&[Bytes::from(part10)], deid_opt.as_ref())
                     })
@@ -1989,6 +2031,16 @@ async fn handle_association(
                     match parse_res {
                         Ok(Ok(series)) if !series.is_empty() => match store.ingest(&series).await {
                             Ok(report) => {
+                                metrics.record_ingest(report.series_ingested, report.frames_ingested);
+                                metrics.record_dimse_command("c_store", "success");
+                                audit_dimse_command(
+                                    peer,
+                                    &rq.calling_ae,
+                                    "c_store",
+                                    "success",
+                                    report.frames_ingested,
+                                    deid_enabled,
+                                );
                                 tracing::info!(
                                     %peer,
                                     calling_ae = %rq.calling_ae,
@@ -1999,21 +2051,68 @@ async fn handle_association(
                                 DIMSE_STATUS_SUCCESS
                             }
                             Err(err) => {
+                                metrics.record_dimse_command("c_store", "failure");
+                                audit_dimse_command(
+                                    peer,
+                                    &rq.calling_ae,
+                                    "c_store",
+                                    "failure",
+                                    0,
+                                    deid_enabled,
+                                );
                                 tracing::warn!(%peer, %err, "DIMSE C-STORE ingest failed");
                                 DIMSE_STATUS_PROCESSING_FAILURE
                             }
                         },
-                        Ok(Ok(_)) => DIMSE_STATUS_PROCESSING_FAILURE,
+                        Ok(Ok(_)) => {
+                            metrics.record_dimse_command("c_store", "failure");
+                            audit_dimse_command(
+                                peer,
+                                &rq.calling_ae,
+                                "c_store",
+                                "failure",
+                                0,
+                                deid_enabled,
+                            );
+                            DIMSE_STATUS_PROCESSING_FAILURE
+                        }
                         Ok(Err(err)) => {
+                            metrics.record_dimse_command("c_store", "failure");
+                            audit_dimse_command(
+                                peer,
+                                &rq.calling_ae,
+                                "c_store",
+                                "failure",
+                                0,
+                                deid_enabled,
+                            );
                             tracing::warn!(%peer, %err, "DIMSE C-STORE parse/decode failed");
                             DIMSE_STATUS_PROCESSING_FAILURE
                         }
                         Err(err) => {
+                            metrics.record_dimse_command("c_store", "failure");
+                            audit_dimse_command(
+                                peer,
+                                &rq.calling_ae,
+                                "c_store",
+                                "failure",
+                                0,
+                                deid_enabled,
+                            );
                             tracing::warn!(%peer, %err, "DIMSE C-STORE blocking worker panicked");
                             DIMSE_STATUS_PROCESSING_FAILURE
                         }
                     }
                 } else {
+                    metrics.record_dimse_command("c_store", "failure");
+                    audit_dimse_command(
+                        peer,
+                        &rq.calling_ae,
+                        "c_store",
+                        "failure",
+                        0,
+                        deid_enabled,
+                    );
                     DIMSE_STATUS_REFUSED_UNSUPPORTED
                 };
 
@@ -2046,10 +2145,14 @@ async fn handle_association(
                         &ds_bytes,
                         &local_ae,
                         &store,
+                        peer,
+                        &rq.calling_ae,
+                        &metrics,
                         peer_max_pdu,
                     )
                     .await?;
                 } else {
+                    metrics.record_dimse_command("c_find", "failure");
                     send_c_find_rsp(
                         &mut stream,
                         pc_id,
@@ -2075,10 +2178,14 @@ async fn handle_association(
                         &pc_contexts,
                         &store,
                         &config,
+                        peer,
+                        &rq.calling_ae,
+                        &metrics,
                         peer_max_pdu,
                     )
                     .await?;
                 } else {
+                    metrics.record_dimse_command("c_get", "failure");
                     send_c_get_rsp(
                         &mut stream,
                         pc_id,
@@ -2111,6 +2218,16 @@ pub async fn serve_dimse_scp(
     store: Arc<DicomLanceStore>,
     config: DimseConfig,
 ) -> Result<(), DimseError> {
+    serve_dimse_scp_with_metrics(listener, store, config, Arc::new(AppMetrics::new())).await
+}
+
+/// Starts an asynchronous DIMSE SCP listener recording metrics into a shared `AppMetrics` registry.
+pub async fn serve_dimse_scp_with_metrics(
+    listener: TcpListener,
+    store: Arc<DicomLanceStore>,
+    config: DimseConfig,
+    metrics: Arc<AppMetrics>,
+) -> Result<(), DimseError> {
     let _ = validate_ae_title(&config.ae_title)?;
     let semaphore = Arc::new(Semaphore::new(config.max_concurrent_associations.max(1)));
     let config_arc = Arc::new(config);
@@ -2123,10 +2240,13 @@ pub async fn serve_dimse_scp(
         };
         let store_cloned = Arc::clone(&store);
         let cfg_cloned = (*config_arc).clone();
+        let metrics_cloned = Arc::clone(&metrics);
 
         tokio::spawn(async move {
             let _permit = permit;
-            if let Err(err) = handle_association(stream, peer, store_cloned, cfg_cloned).await {
+            if let Err(err) =
+                handle_association(stream, peer, store_cloned, cfg_cloned, metrics_cloned).await
+            {
                 tracing::debug!(%peer, %err, "DIMSE association ended");
             }
         });

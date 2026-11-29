@@ -107,7 +107,8 @@ See [compose.yaml](compose.yaml), [deploy/k8s/dicom-lance.yaml](deploy/k8s/dicom
 ### Example `curl` Commands
 
 ```bash
-# Lance telemetry (confirms v2.2, BM25 FTS index, and Packed Blob V2)
+# Prometheus /metrics exposition & Lance telemetry
+curl -s http://127.0.0.1:8090/metrics | head -n 30
 curl -s http://127.0.0.1:8090/api/stats | jq
 
 # Hybrid BM25 + 768-d vector search across DICOM metadata, SR findings & radiomics

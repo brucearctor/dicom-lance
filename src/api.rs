@@ -4,6 +4,7 @@ use std::net::SocketAddr;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Multipart, Path as AxumPath, Query, State};
@@ -29,6 +30,10 @@ use crate::codecs::{
 };
 use crate::deid::DeidConfig;
 use crate::dicom_ingest::{parse_dicom_instances, parse_dicom_instances_with_deid, IngestError};
+use crate::metrics::{
+    audit_auth_failure, audit_compaction, audit_directory_ingest_blocked, audit_ingest,
+    audit_study_deleted, classify_http_route, AppMetrics, PROMETHEUS_CONTENT_TYPE,
+};
 use crate::part10::{
     encode_reconstructed_part10, negotiate_wado_instance_accept, Part10TransferSyntax,
 };
@@ -77,6 +82,7 @@ impl Default for ServerConfig {
 pub struct AppState {
     pub store: Arc<DicomLanceStore>,
     pub config: Arc<ServerConfig>,
+    pub metrics: Arc<AppMetrics>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -186,6 +192,19 @@ pub fn parse_cors_origins(origins: &[String]) -> Result<Vec<HeaderValue>, String
     Ok(out)
 }
 
+async fn observe_http_metrics(
+    State(metrics): State<Arc<AppMetrics>>,
+    req: axum::extract::Request,
+    next: Next,
+) -> Response {
+    let method = req.method().as_str().to_string();
+    let route = classify_http_route(req.uri().path());
+    let started = Instant::now();
+    let response = next.run(req).await;
+    metrics.record_http_request(&method, route, response.status().as_u16(), started.elapsed());
+    response
+}
+
 async fn require_bearer_auth(
     State(state): State<AppState>,
     req: axum::extract::Request,
@@ -195,6 +214,8 @@ async fn require_bearer_auth(
         return next.run(req).await;
     }
     if let Some(expected) = state.config.api_token.as_deref().filter(|s| !s.is_empty()) {
+        let method = req.method().as_str().to_string();
+        let route = classify_http_route(req.uri().path());
         let provided = req
             .headers()
             .get(AUTHORIZATION)
@@ -210,6 +231,8 @@ async fn require_bearer_auth(
         match provided {
             Some(tok) if constant_time_token_eq(expected, tok) => {}
             _ => {
+                state.metrics.record_auth_failure();
+                audit_auth_failure(&method, route);
                 return ApiError::Unauthorized("missing or invalid bearer token".to_string())
                     .into_response();
             }
@@ -297,6 +320,15 @@ pub fn build_router_with_config(
     static_dir: Option<PathBuf>,
     config: ServerConfig,
 ) -> Router {
+    build_router_with_metrics(store, static_dir, config, Arc::new(AppMetrics::new()))
+}
+
+pub fn build_router_with_metrics(
+    store: Arc<DicomLanceStore>,
+    static_dir: Option<PathBuf>,
+    config: ServerConfig,
+    metrics: Arc<AppMetrics>,
+) -> Router {
     let parsed_origins = parse_cors_origins(&config.cors_origins)
         .expect("CORS origins should be validated at server startup");
     let has_cors_allowlist = !parsed_origins.is_empty();
@@ -304,9 +336,11 @@ pub fn build_router_with_config(
     let state = AppState {
         store,
         config: config_arc,
+        metrics: Arc::clone(&metrics),
     };
 
     let protected_router = Router::new()
+        .route("/metrics", get(get_metrics))
         .route("/api/stats", get(get_stats))
         .route("/api/cache/invalidate", post(invalidate_cache))
         .route("/api/search", get(search_get).post(search_post))
@@ -414,6 +448,7 @@ pub fn build_router_with_config(
     };
 
     router
+        .layer(middleware::from_fn_with_state(metrics, observe_http_metrics))
         .layer(cors)
         .layer(SetResponseHeaderLayer::overriding(
             axum::http::header::HeaderName::from_static("cross-origin-opener-policy"),
@@ -431,6 +466,16 @@ pub fn build_router_with_config(
 
 async fn healthz() -> impl IntoResponse {
     Json(serde_json::json!({ "status": "ok" }))
+}
+
+async fn get_metrics(State(state): State<AppState>) -> Result<Response, ApiError> {
+    let stats = state.store.get_stats().await.ok();
+    let body = state.metrics.render_prometheus(stats.as_ref());
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, PROMETHEUS_CONTENT_TYPE)
+        .body(Body::from(body))
+        .map_err(|e| ApiError::BadRequest(e.to_string()))
 }
 
 fn build_api_stats_response(stats: StoreStats, cfg: &ServerConfig) -> ApiStatsResponse {
@@ -461,6 +506,12 @@ async fn delete_study(
     AxumPath(study): AxumPath<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     let report = state.store.delete_study(&study).await?;
+    state.metrics.record_study_deleted();
+    audit_study_deleted(
+        &report.study_instance_uid,
+        report.series_deleted,
+        report.frames_deleted,
+    );
     Ok(Json(report))
 }
 
@@ -481,6 +532,12 @@ async fn compact_datasets(
             .unwrap_or(defaults.materialize_deletions_threshold),
     };
     let report = state.store.compact_and_cleanup(&opts).await?;
+    state.metrics.record_compaction();
+    audit_compaction(
+        report.series.version,
+        report.frames.version,
+        report.series.bytes_removed + report.frames.bytes_removed,
+    );
     Ok(Json(report))
 }
 
@@ -605,6 +662,15 @@ async fn create_measurement_sr(
         .map(|s| s.series.sr_text.clone())
         .unwrap_or_default();
     let report = state.store.ingest(&parsed).await?;
+    state
+        .metrics
+        .record_ingest(report.series_ingested, report.frames_ingested);
+    audit_ingest(
+        "measurement_sr",
+        false,
+        report.series_ingested,
+        report.frames_ingested,
+    );
 
     Ok(Json(serde_json::json!({
         "study_instance_uid": generated.study_instance_uid,
@@ -673,7 +739,17 @@ async fn seed_phantoms(
     Query(query): Query<IngestQuery>,
 ) -> Result<Json<IngestReport>, ApiError> {
     let deid = effective_deid(&state.config.deid, query.deidentify);
+    let deid_enabled = deid.is_some();
     let report = seed_phantoms_into_store_with_deid(&state.store, deid).await?;
+    state
+        .metrics
+        .record_ingest(report.series_ingested, report.frames_ingested);
+    audit_ingest(
+        "seed_phantoms",
+        deid_enabled,
+        report.series_ingested,
+        report.frames_ingested,
+    );
     Ok(Json(report))
 }
 
@@ -702,11 +778,21 @@ async fn ingest_upload(
         ));
     }
     let deid = effective_deid(&state.config.deid, query.deidentify);
+    let deid_enabled = deid.is_some();
     let parsed =
         tokio::task::spawn_blocking(move || parse_dicom_instances_with_deid(&buffers, deid.as_ref()))
             .await
             .map_err(|e| ApiError::BadRequest(e.to_string()))??;
     let report = state.store.ingest(&parsed).await?;
+    state
+        .metrics
+        .record_ingest(report.series_ingested, report.frames_ingested);
+    audit_ingest(
+        "upload",
+        deid_enabled,
+        report.series_ingested,
+        report.frames_ingested,
+    );
     Ok(Json(report))
 }
 
@@ -754,6 +840,7 @@ async fn ingest_directory(
     Json(req): Json<DirectoryIngestRequest>,
 ) -> Result<Json<IngestReport>, ApiError> {
     if !state.config.allow_directory_ingest {
+        audit_directory_ingest_blocked(&req.path);
         return Err(ApiError::Forbidden(
             "directory ingestion is disabled on this server".to_string(),
         ));
@@ -780,7 +867,17 @@ async fn ingest_directory(
         )));
     }
     let deid = effective_deid(&state.config.deid, req.deidentify);
+    let deid_enabled = deid.is_some();
     let report = ingest_paths(&state.store, &paths, deid).await?;
+    state
+        .metrics
+        .record_ingest(report.series_ingested, report.frames_ingested);
+    audit_ingest(
+        "directory",
+        deid_enabled,
+        report.series_ingested,
+        report.frames_ingested,
+    );
     Ok(Json(report))
 }
 
@@ -908,11 +1005,21 @@ async fn stow_studies(
     };
 
     let deid = effective_deid(&state.config.deid, query.deidentify);
+    let deid_enabled = deid.is_some();
     let parsed =
         tokio::task::spawn_blocking(move || parse_dicom_instances_with_deid(&buffers, deid.as_ref()))
             .await
             .map_err(|e| ApiError::BadRequest(e.to_string()))??;
     let report = state.store.ingest(&parsed).await?;
+    state
+        .metrics
+        .record_ingest(report.series_ingested, report.frames_ingested);
+    audit_ingest(
+        "stow_rs",
+        deid_enabled,
+        report.series_ingested,
+        report.frames_ingested,
+    );
 
     let resp_json = serde_json::json!({
         "00081190": { "vr": "UR", "Value": report.study_uids.iter().map(|u| format!("/dicomweb/studies/{u}")).collect::<Vec<_>>() },
@@ -1143,6 +1250,7 @@ pub fn parse_frame_numbers(frames_str: &str) -> Result<Vec<i32>, ApiError> {
 
 struct WadoInstanceStreamState {
     dataset: Arc<lance::Dataset>,
+    metrics: Arc<AppMetrics>,
     handles: Vec<ResolvedInstanceHandle>,
     next_idx: usize,
     syntax: Part10TransferSyntax,
@@ -1181,6 +1289,7 @@ async fn wado_retrieve_instances(
             .await
             .map_err(|e| ApiError::BadRequest(e.to_string()))?
             .map_err(ApiError::BadRequest)?;
+        state.metrics.record_wado_part10_bytes(part10.len() as u64);
         return Response::builder()
             .status(StatusCode::OK)
             .header(CONTENT_TYPE, negotiated.part_content_type)
@@ -1194,6 +1303,7 @@ async fn wado_retrieve_instances(
     );
     let stream_state = WadoInstanceStreamState {
         dataset,
+        metrics: Arc::clone(&state.metrics),
         handles,
         next_idx: 0,
         syntax: negotiated.syntax,
@@ -1229,6 +1339,7 @@ async fn wado_retrieve_instances(
                     .await
                     .map_err(|e| io::Error::other(e.to_string()))?
                     .map_err(io::Error::other)?;
+            st.metrics.record_wado_part10_bytes(part10.len() as u64);
 
             let part_header = format!(
                 "--{WADO_BOUNDARY}\r\nContent-Type: {}\r\nContent-Length: {}\r\n\r\n",
@@ -1275,6 +1386,7 @@ async fn wado_retrieve_instance(
 
 struct WadoFrameStreamState {
     dataset: Arc<lance::Dataset>,
+    metrics: Arc<AppMetrics>,
     sop_label: String,
     handles: Vec<ResolvedFrameHandle>,
     next_idx: usize,
@@ -1326,6 +1438,7 @@ async fn wado_instance_frames(
     );
     let stream_state = WadoFrameStreamState {
         dataset,
+        metrics: Arc::clone(&state.metrics),
         sop_label: sop,
         handles,
         next_idx: 0,
@@ -1376,6 +1489,7 @@ async fn wado_instance_frames(
                     range_active,
                 )
                 .map_err(io::Error::other)?;
+                st.metrics.record_wado_frames_bytes(encoded.len() as u64);
                 let part_header = format!(
                     "--{WADO_BOUNDARY}\r\nContent-Type: {}\r\nContent-Length: {}\r\n\r\n",
                     st.part_content_type,
@@ -1546,12 +1660,39 @@ pub async fn serve_with_config(
     seed_on_start: bool,
     config: ServerConfig,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    serve_with_config_and_metrics(
+        addr,
+        store,
+        static_dir,
+        seed_on_start,
+        config,
+        Arc::new(AppMetrics::new()),
+    )
+    .await
+}
+
+pub async fn serve_with_config_and_metrics(
+    addr: SocketAddr,
+    store: Arc<DicomLanceStore>,
+    static_dir: Option<PathBuf>,
+    seed_on_start: bool,
+    config: ServerConfig,
+    metrics: Arc<AppMetrics>,
+) -> Result<(), Box<dyn std::error::Error>> {
     parse_cors_origins(&config.cors_origins)?;
     if seed_on_start {
         let stats = store.get_stats().await?;
         if stats.series_dataset.row_count == 0 {
             let deid = config.deid.enabled.then(|| config.deid.clone());
+            let deid_enabled = deid.is_some();
             let report = seed_phantoms_into_store_with_deid(&store, deid).await?;
+            metrics.record_ingest(report.series_ingested, report.frames_ingested);
+            audit_ingest(
+                "seed_on_start",
+                deid_enabled,
+                report.series_ingested,
+                report.frames_ingested,
+            );
             tracing::info!(
                 series = report.series_ingested,
                 frames = report.frames_ingested,
@@ -1560,7 +1701,7 @@ pub async fn serve_with_config(
         }
     }
 
-    let router = build_router_with_config(store, static_dir, config);
+    let router = build_router_with_metrics(store, static_dir, config, metrics);
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(%addr, "dicom-lance server listening");
     axum::serve(listener, router).await?;

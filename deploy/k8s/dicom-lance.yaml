@@ -43,6 +43,11 @@ spec:
     metadata:
       labels:
         app.kubernetes.io/name: dicom-lance
+      # Enable if scraping /metrics without API_TOKEN on a private cluster network:
+      # annotations:
+      #   prometheus.io/scrape: "true"
+      #   prometheus.io/path: "/metrics"
+      #   prometheus.io/port: "8090"
     spec:
       securityContext:
         runAsNonRoot: true

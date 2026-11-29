@@ -9,8 +9,9 @@ use dicom_core::value::{DataSetSequence, PixelFragmentSequence};
 use dicom_core::{DataElement, Length, PrimitiveValue, Tag, VR};
 use dicom_dictionary_std::{tags, uids};
 use dicom_lance::api::{
-    build_router, build_router_with_config, encode_multipart_related, seed_phantoms_into_store,
-    seed_phantoms_into_store_with_deid, split_multipart_related, ServerConfig,
+    build_router, build_router_with_config, build_router_with_metrics, encode_multipart_related,
+    seed_phantoms_into_store, seed_phantoms_into_store_with_deid, split_multipart_related,
+    ServerConfig,
 };
 use dicom_lance::codecs::{
     encode_deflated_image_frame, encode_rle_lossless_frame, TS_DEFLATED_EXPLICIT_VR_LE,
@@ -20,10 +21,11 @@ use dicom_lance::deid::DeidConfig;
 use dicom_lance::dicom_ingest::IngestedSeries;
 use dicom_lance::dimse::{
     send_c_echo, send_c_find, send_c_get, send_c_store_part10_batch, serve_dimse_scp,
-    DimseConfig, DimseError, DIMSE_STATUS_WARNING_SUBOPS_FAILURES, PATIENT_ROOT_QR_FIND_UID,
-    STUDY_ROOT_QR_FIND_UID, STUDY_ROOT_QR_GET_UID,
+    serve_dimse_scp_with_metrics, DimseConfig, DimseError, DIMSE_STATUS_WARNING_SUBOPS_FAILURES,
+    PATIENT_ROOT_QR_FIND_UID, STUDY_ROOT_QR_FIND_UID, STUDY_ROOT_QR_GET_UID,
 };
 use dicom_lance::embedding::{Embedder, HttpEmbedder};
+use dicom_lance::metrics::{AppMetrics, PROMETHEUS_CONTENT_TYPE};
 use dicom_lance::phantom::{
     generate_phantom_dicom_files, CT_DIM, CT_SEG_FRAMES, CT_SEG_SERIES_UID, CT_SERIES_UID,
     CT_SLICES, CT_SR_SERIES_UID, CT_STUDY_UID, MR_SERIES_UID, MR_SLICES, MR_STUDY_UID,
@@ -3480,6 +3482,197 @@ async fn dimse_c_find_and_c_get_end_to_end() {
     assert_eq!(partial.completed as usize, CT_SLICES);
     assert_eq!(partial.failed, 1);
     assert_eq!(partial.instances.len(), CT_SLICES);
+
+    scp_task.abort();
+}
+
+#[tokio::test]
+async fn prometheus_metrics_http_wado_dimse_and_auth_end_to_end() {
+    let tmp = TempDir::new().unwrap();
+    let store = Arc::new(DicomLanceStore::new(tmp.path()));
+    let metrics = Arc::new(AppMetrics::new());
+
+    let cfg = ServerConfig {
+        api_token: Some("metrics-secret-token".to_string()),
+        dimse_ae_title: Some("METRICS_PACS".to_string()),
+        dimse_port: Some(11112),
+        ..ServerConfig::default()
+    };
+    let app = build_router_with_metrics(store.clone(), None, cfg, metrics.clone());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let scp_addr = listener.local_addr().unwrap();
+    let dimse_cfg = DimseConfig {
+        ae_title: "METRICS_PACS".to_string(),
+        strict_ae_title: true,
+        ..DimseConfig::default()
+    };
+    let scp_task = tokio::spawn(serve_dimse_scp_with_metrics(
+        listener,
+        store.clone(),
+        dimse_cfg,
+        metrics.clone(),
+    ));
+
+    // Unauthenticated /metrics is rejected with 401 and increments auth_failures_total
+    let unauth = app
+        .clone()
+        .oneshot(Request::builder().uri("/metrics").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    let auth_header = "Bearer metrics-secret-token";
+    let seed_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/ingest/seed-phantoms")
+                .header(header::AUTHORIZATION, auth_header)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(seed_res.status(), StatusCode::OK);
+
+    // Stream frame + Part-10 instance via WADO-RS
+    let ct_sop23 = format!("{CT_SERIES_UID}.23");
+    let frame_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/dicomweb/studies/{CT_STUDY_UID}/series/{CT_SERIES_UID}/instances/{ct_sop23}/frames/1"
+                ))
+                .header(header::AUTHORIZATION, auth_header)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(frame_res.status(), StatusCode::OK);
+    let _ = frame_res.into_body().collect().await.unwrap();
+
+    let p10_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/dicomweb/studies/{CT_STUDY_UID}/series/{CT_SERIES_UID}/instances/{ct_sop23}"
+                ))
+                .header(header::AUTHORIZATION, auth_header)
+                .header(header::ACCEPT, format!("application/dicom; transfer-syntax={TS_EXPLICIT_VR_LE}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(p10_res.status(), StatusCode::OK);
+    let _ = p10_res.into_body().collect().await.unwrap();
+
+    // Exercise DIMSE rejected association + C-ECHO + C-FIND + C-GET
+    assert!(send_c_echo(scp_addr, "SCU", "WRONG_AE").await.is_err());
+    assert_eq!(send_c_echo(scp_addr, "SCU", "METRICS_PACS").await.unwrap(), 0);
+
+    let mut q = InMemDicomObject::new_empty();
+    q.put_element(DataElement::new(tags::QUERY_RETRIEVE_LEVEL, VR::CS, PrimitiveValue::from("STUDY")));
+    let _ = send_c_find(scp_addr, "SCU", "METRICS_PACS", STUDY_ROOT_QR_FIND_UID, &q)
+        .await
+        .unwrap();
+
+    let mut get_q = InMemDicomObject::new_empty();
+    get_q.put_element(DataElement::new(tags::QUERY_RETRIEVE_LEVEL, VR::CS, PrimitiveValue::from("IMAGE")));
+    get_q.put_element(DataElement::new(tags::STUDY_INSTANCE_UID, VR::UI, PrimitiveValue::from(CT_STUDY_UID)));
+    get_q.put_element(DataElement::new(tags::SERIES_INSTANCE_UID, VR::UI, PrimitiveValue::from(CT_SERIES_UID)));
+    get_q.put_element(DataElement::new(tags::SOP_INSTANCE_UID, VR::UI, PrimitiveValue::from(ct_sop23.as_str())));
+    let c_get_res = send_c_get(
+        scp_addr,
+        "SCU",
+        "METRICS_PACS",
+        STUDY_ROOT_QR_GET_UID,
+        &get_q,
+        &[uids::CT_IMAGE_STORAGE],
+        TS_EXPLICIT_VR_LE,
+    )
+    .await
+    .unwrap();
+    assert_eq!(c_get_res.final_status, 0);
+
+    // Delete MR study + run compaction
+    let del_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/studies/{MR_STUDY_UID}"))
+                .header(header::AUTHORIZATION, auth_header)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_res.status(), StatusCode::OK);
+
+    let cmp_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/maintenance/compact")
+                .header(header::AUTHORIZATION, auth_header)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cmp_res.status(), StatusCode::OK);
+
+    // Scrape /metrics with Bearer token
+    let metrics_res = app
+        .oneshot(
+            Request::builder()
+                .uri("/metrics")
+                .header(header::AUTHORIZATION, auth_header)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(metrics_res.status(), StatusCode::OK);
+    assert_eq!(
+        metrics_res.headers().get(header::CONTENT_TYPE).unwrap(),
+        PROMETHEUS_CONTENT_TYPE
+    );
+    let prom = String::from_utf8(
+        metrics_res.into_body().collect().await.unwrap().to_bytes().to_vec(),
+    )
+    .unwrap();
+
+    for expected_substr in [
+        "dicom_lance_auth_failures_total 1",
+        "dicom_lance_ingested_series_total 4",
+        "dicom_lance_ingested_frames_total 128",
+        "dicom_lance_studies_deleted_total 1",
+        "dicom_lance_compactions_total 1",
+        "dicom_lance_dimse_associations_total{outcome=\"accepted\"} 3",
+        "dicom_lance_dimse_associations_total{outcome=\"rejected\"} 1",
+        "dicom_lance_dimse_associations_active 0",
+        "dicom_lance_dimse_commands_total{command=\"c_echo\",outcome=\"success\"} 1",
+        "dicom_lance_dimse_commands_total{command=\"c_find\",outcome=\"success\"} 1",
+        "dicom_lance_dimse_commands_total{command=\"c_get\",outcome=\"success\"} 1",
+        "dicom_lance_dimse_c_get_instances_sent_total 1",
+        "dicom_lance_wado_streamed_bytes_total{kind=\"frames\"}",
+        "dicom_lance_wado_streamed_bytes_total{kind=\"part10\"}",
+        "dicom_lance_dataset_rows{dataset=\"series\"} 3",
+        "dicom_lance_http_requests_total{method=\"GET\",route=\"/metrics\",status=\"4xx\"} 1",
+    ] {
+        assert!(
+            prom.contains(expected_substr),
+            "missing expected metric {expected_substr:?} in:\n{prom}"
+        );
+    }
 
     scp_task.abort();
 }
