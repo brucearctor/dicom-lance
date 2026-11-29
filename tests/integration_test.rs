@@ -2402,10 +2402,10 @@ async fn streaming_multiframe_wado_rs_matches_individual_frames_byte_for_byte() 
     let mut raw_frames = Vec::with_capacity(total_frames);
     let mut records = Vec::with_capacity(total_frames);
     for idx in 0..total_frames {
-        let mut px = vec![0u8; dim * dim * 2];
-        for (px_i, chunk) in px.chunks_exact_mut(2).enumerate() {
+        let mut px = Vec::with_capacity(dim * dim * 2);
+        for px_i in 0..(dim * dim) {
             let val = ((idx * 131 + px_i) & 0x0fff) as u16;
-            chunk.copy_from_slice(&val.to_le_bytes());
+            px.extend_from_slice(&val.to_le_bytes());
         }
         raw_frames.push(px.clone());
         records.push(FrameRecord {
