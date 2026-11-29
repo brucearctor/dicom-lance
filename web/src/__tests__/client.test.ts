@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  buildCohortExportUrl,
   buildSearchUrl,
   buildWadoImageId,
   compactDatasets,
@@ -7,10 +8,13 @@ import {
   createMeasurementSrDicom,
   createMeasurementSrDirect,
   deleteStudy,
+  downloadCohortExport,
+  fetchDatasetVersions,
   type FrameDescriptor,
   getAuthHeaders,
   getAuthToken,
   getPresetsForModality,
+  parseContentDispositionFilename,
   type SegmentationMetadata,
   setAuthToken,
   stowDicomParts,
@@ -578,6 +582,84 @@ describe('DICOM Lance API helpers', () => {
     const divEl = document.createElement('div');
     expect(isEditableEventTarget(inputEl)).toBe(true);
     expect(isEditableEventTarget(divEl)).toBe(false);
+  });
+
+  it('builds cohort export URLs, parses filenames, and fetches versions/downloads with Bearer auth', async () => {
+    expect(
+      buildCohortExportUrl({
+        scope: 'series',
+        format: 'csv',
+        modality: 'ALL',
+      }),
+    ).toBe('/api/export/series?format=csv');
+
+    expect(
+      buildCohortExportUrl({
+        scope: 'frames',
+        format: 'ndjson',
+        version: 2,
+        modality: 'CT',
+        studyUid: '1.2.3.4',
+        limit: 50,
+      }),
+    ).toBe('/api/export/frames?format=ndjson&version=2&modality=CT&study_uid=1.2.3.4&limit=50');
+
+    expect(
+      parseContentDispositionFilename(
+        'attachment; filename="dicom-lance-frames-v2.ndjson"',
+        'fallback.ndjson',
+      ),
+    ).toBe('dicom-lance-frames-v2.ndjson');
+    expect(
+      parseContentDispositionFilename('attachment; filename=../../evil/path.csv', 'fallback.csv'),
+    ).toBe('path.csv');
+    expect(parseContentDispositionFilename(null, 'fallback.csv')).toBe('fallback.csv');
+
+    setAuthToken('secret-tok');
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            series_latest_version: 2,
+            frames_latest_version: 3,
+            series: [{ version: 2, timestamp: '2026-11-28T20:00:00Z', metadata: {} }],
+            frames: [{ version: 3, timestamp: '2026-11-28T20:01:00Z', metadata: {} }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response('{"study_instance_uid":"1.2.3"}\n', {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/x-ndjson; charset=utf-8',
+            'Content-Disposition': 'attachment; filename="dicom-lance-frames-v3.ndjson"',
+            'X-Lance-Dataset-Version': '3',
+          },
+        }),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const versions = await fetchDatasetVersions();
+    expect(versions.frames_latest_version).toBe(3);
+    expect(new Headers(fetchMock.mock.calls[0][1].headers).get('Authorization')).toBe(
+      'Bearer secret-tok',
+    );
+
+    const dl = await downloadCohortExport({
+      scope: 'frames',
+      format: 'ndjson',
+      version: 3,
+    });
+    expect(dl.filename).toBe('dicom-lance-frames-v3.ndjson');
+    expect(dl.datasetVersion).toBe('3');
+    expect(dl.contentType).toBe('application/x-ndjson; charset=utf-8');
+    expect(dl.blob.size).toBe('{"study_instance_uid":"1.2.3"}\n'.length);
+    expect(fetchMock.mock.calls[1][0]).toBe('/api/export/frames?format=ndjson&version=3');
+    expect(new Headers(fetchMock.mock.calls[1][1].headers).get('Authorization')).toBe(
+      'Bearer secret-tok',
+    );
   });
 
   afterEach(() => {

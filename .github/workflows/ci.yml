@@ -112,6 +112,12 @@ jobs:
           echo "$stats"
           echo "$stats" | jq -e '.frames_dataset.storage_version == "2.2" and .blob_v2_kind_sample == "Packed" and .series_dataset.row_count == 4 and .frames_dataset.row_count == 128 and .dimse_port == 11112 and .dimse_ae_title == "DICOMLANCE"'
           curl -sf http://127.0.0.1:18095/metrics | grep -q 'dicom_lance_dataset_rows{dataset="frames"} 128'
+          curl -sf http://127.0.0.1:18095/api/datasets/versions | jq -e '.series_latest_version >= 1 and .frames_latest_version >= 1'
+          curl -sD /tmp/export.hdr -f "http://127.0.0.1:18095/api/export/series?format=csv" -o /tmp/cohort.csv
+          grep -qi '^x-lance-dataset-version:' /tmp/export.hdr
+          head -n1 /tmp/cohort.csv | grep -q '^study_instance_uid,series_instance_uid,'
+          curl -sf -H 'Accept: application/dicom' "http://127.0.0.1:18095/dicomweb/studies/1.2.826.0.1.3680043.10.5432.1001/series/1.2.826.0.1.3680043.10.5432.1001.1/instances/1.2.826.0.1.3680043.10.5432.1001.1.1" -o /tmp/instance.dcm
+          test "$(od -An -j128 -N4 -tx1 /tmp/instance.dcm | tr -d ' \n')" = "4449434d"
           curl -sf "http://127.0.0.1:18095/dicomweb/studies/1.2.826.0.1.3680043.10.5432.1001/series/1.2.826.0.1.3680043.10.5432.1001.1/rendered?window=-600,1500" -o /tmp/rendered.png
           test "$(od -An -N4 -tx1 /tmp/rendered.png | tr -d ' \n')" = "89504e47"
-          rm -f /tmp/rendered.png
+          rm -f /tmp/rendered.png /tmp/export.hdr /tmp/cohort.csv /tmp/instance.dcm

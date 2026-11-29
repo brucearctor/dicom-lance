@@ -356,6 +356,37 @@ test.describe('DICOM on Lance Workstation (Hermetic Tier-2 E2E)', () => {
         body: JSON.stringify({ studies: filtered }),
       });
     });
+
+    await page.route('**/api/datasets/versions', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          series_latest_version: 2,
+          frames_latest_version: 2,
+          series: [
+            { version: 2, timestamp: '2026-11-28T20:00:00Z', metadata: {} },
+            { version: 1, timestamp: '2026-11-28T19:00:00Z', metadata: {} },
+          ],
+          frames: [
+            { version: 2, timestamp: '2026-11-28T20:00:00Z', metadata: {} },
+            { version: 1, timestamp: '2026-11-28T19:00:00Z', metadata: {} },
+          ],
+        }),
+      }),
+    );
+
+    await page.route('**/api/export/**', (route) =>
+      route.fulfill({
+        status: 200,
+        headers: {
+          'Content-Type': 'application/x-ndjson; charset=utf-8',
+          'Content-Disposition': 'attachment; filename="dicom-lance-frames-v1.ndjson"',
+          'X-Lance-Dataset-Version': '1',
+        },
+        body: '{"study_instance_uid":"1.2.826.0.1.3680043.10.5432.1001"}\n',
+      }),
+    );
   });
 
   test('renders telemetry, search, SR view, upload modal, Zero Browser Storage, and WCAG 2.2 AA', async ({
@@ -467,6 +498,30 @@ test.describe('DICOM on Lance Workstation (Hermetic Tier-2 E2E)', () => {
     await expect(deidCheckbox).toBeChecked();
     await dialog.getByRole('button', { name: 'Cancel' }).click();
     await expect(dialog).toBeHidden();
+
+    // Lakehouse Cohort Export & Lance Time-Travel modal + WCAG 2.2 AA check
+    await page.getByRole('button', { name: 'Export Cohort' }).click();
+    const exportDialog = page.getByRole('dialog', {
+      name: /Export Lakehouse Cohort \(Time-Travel\)/i,
+    });
+    await expect(exportDialog).toBeVisible();
+    await exportDialog.getByRole('radio', { name: 'Frames Cohort' }).check();
+    await exportDialog.getByRole('radio', { name: 'NDJSON' }).check();
+    const versionSelect = exportDialog.getByLabel('Lance snapshot version');
+    await expect(versionSelect).toBeEnabled();
+    await versionSelect.selectOption('1');
+
+    const exportA11y = await new AxeBuilder({ page })
+      .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'])
+      .options({ rules: { 'target-size': { enabled: true } } })
+      .analyze();
+    expect(exportA11y.violations).toEqual([]);
+
+    await exportDialog.getByRole('button', { name: 'Download Cohort' }).click();
+    await expect(exportDialog).toBeHidden();
+    await expect(
+      page.getByText('Exported frames cohort (dicom-lance-frames-v1.ndjson, Lance v1).'),
+    ).toBeVisible();
 
     // Two-step study deletion flow + WCAG 2.2 AA check during Delete Confirm state
     await page.getByRole('button', { name: /Delete study Rivera\^Elena/i }).click();

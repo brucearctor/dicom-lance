@@ -4,9 +4,13 @@ All notable changes to `dicom-lance` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.6.0] - 2026-11-28
 
 ### Added
+- **Viewer Cohort Export & Lance Time-Travel Modal (`web/src/`)**:
+  - Added topbar **Export Cohort** native modal `<dialog>` (`closedby="any"` + progressive pointer fallback) with dataset scope (`Series`/`Frames`), export format (`CSV`/`NDJSON`/`JSON`), **Lance snapshot version** selector backed by `GET /api/datasets/versions`, modality/Study UID/limit filters, and Bearer-authenticated download triggers (`fetchDatasetVersions`, `downloadCohortExport`) preserving Zero Browser Storage.
+- **Python `pylance` Time-Travel & Cohort Manifest Interop (`examples/pylance-embeddings/`)**:
+  - Added `open_lance_dataset(uri, version=...)`, `list_lance_versions(uri)`, and `load_cohort_manifest(path)` (RFC 4180 multi-line CSV, NDJSON, JSON) plus end-to-end Rust <-> Python time-travel parity tests (`uv run pytest`).
 - **Lakehouse Cohort Export & Lance Time-Travel API (`src/export.rs`, `src/store.rs`, `src/api.rs`)**:
   - Added `GET /api/datasets/versions` listing committed Lance manifest versions and UTC timestamps for `dicom_series.lance` and `dicom_frames.lance`.
   - Added zero-pixel-I/O cohort export routes at `GET /api/export/series` and `GET /api/export/frames` supporting **RFC 4180 CSV**, **NDJSON**, and **JSON**, metadata filtering, and `?version=<u64>` **Lance time-travel snapshot** checkout with `X-Lance-Dataset-Version` and `Content-Disposition` headers.

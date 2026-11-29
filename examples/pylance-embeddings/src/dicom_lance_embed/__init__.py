@@ -12,6 +12,9 @@ from dicom_lance_embed.embedders import (
 from dicom_lance_embed.loader import (
     decode_frame_pixels,
     iter_lance_frames,
+    list_lance_versions,
+    load_cohort_manifest,
+    open_lance_dataset,
     window_to_uint8,
 )
 from dicom_lance_embed.writer import (
@@ -20,7 +23,7 @@ from dicom_lance_embed.writer import (
     update_embeddings,
 )
 
-__version__ = "0.2.0"
+__version__ = "0.6.0"
 
 __all__ = [
     "EMBEDDING_DIM",
@@ -35,6 +38,9 @@ __all__ = [
     "invalidate_server_cache",
     "iter_lance_frames",
     "l2_normalize",
+    "list_lance_versions",
+    "load_cohort_manifest",
+    "open_lance_dataset",
     "update_embeddings",
     "window_to_uint8",
 ]

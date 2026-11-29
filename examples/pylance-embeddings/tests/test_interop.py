@@ -26,6 +26,9 @@ from dicom_lance_embed import (
     RadiomicsEmbedder,
     decode_frame_pixels,
     l2_normalize,
+    list_lance_versions,
+    load_cohort_manifest,
+    open_lance_dataset,
     update_embeddings,
     window_to_uint8,
 )
@@ -332,6 +335,88 @@ def test_rust_seed_python_blob_read_embed_write_and_live_reload(tmp_path: Path) 
         vec_json = _get_json(f"{base_url}/api/search?q=nodular&mode=vector")
         assert vec_json["studies"]
         assert vec_json["studies"][0]["patient_name"] == "Rivera^Elena"
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+def test_time_travel_and_cohort_manifest_interop(tmp_path: Path) -> None:
+    # 1. Pure-Python manifest parsing across RFC 4180 multi-line CSV, NDJSON, and JSON
+    csv_path = tmp_path / "sample.csv"
+    csv_path.write_text(
+        'study_instance_uid,series_instance_uid,sr_text\n'
+        '"1.2.3","1.2.3.1","Line 1\nLine ""2"", RUL"\n',
+        encoding="utf-8",
+    )
+    csv_rows = load_cohort_manifest(csv_path)
+    assert len(csv_rows) == 1
+    assert csv_rows[0]["sr_text"] == 'Line 1\nLine "2", RUL'
+
+    ndjson_path = tmp_path / "sample.ndjson"
+    ndjson_path.write_text('{"study_instance_uid":"1.2.3","frame_number":1}\n\n', encoding="utf-8")
+    assert load_cohort_manifest(ndjson_path) == [{"study_instance_uid": "1.2.3", "frame_number": 1}]
+
+    json_path = tmp_path / "sample.json"
+    json_path.write_text('[{"study_instance_uid":"1.2.3","modality":"CT"}]', encoding="utf-8")
+    assert load_cohort_manifest(json_path) == [{"study_instance_uid": "1.2.3", "modality": "CT"}]
+
+    with pytest.raises(ValueError, match="Unsupported cohort manifest extension"):
+        load_cohort_manifest(tmp_path / "bad.parquet")
+    with pytest.raises(ValueError, match=">= 1"):
+        open_lance_dataset(tmp_path / "unused", version=0)
+
+    # 2. Live Rust -> Python cohort export + Lance time-travel checkout parity
+    bin_path = _find_dicom_lance_binary()
+    port = _free_port()
+    base_url = f"http://127.0.0.1:{port}"
+    proc = subprocess.Popen(
+        [
+            str(bin_path),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--data-dir",
+            str(tmp_path),
+            "--seed-on-start",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        _wait_health(base_url, proc)
+        versions_api = _get_json(f"{base_url}/api/datasets/versions")
+        frames_uri = tmp_path / "lance" / "dicom_frames.lance"
+        py_versions = list_lance_versions(frames_uri)
+        assert [v["version"] for v in py_versions] == [v["version"] for v in versions_api["frames"]]
+        pinned_ver = int(versions_api["frames_latest_version"])
+
+        series_csv = tmp_path / "series_export.csv"
+        with urllib.request.urlopen(f"{base_url}/api/export/series?format=csv", timeout=10.0) as r:
+            series_csv.write_bytes(r.read())
+        series_manifest = load_cohort_manifest(series_csv)
+        assert len(series_manifest) == 4
+
+        frames_ndjson = tmp_path / f"frames_v{pinned_ver}.ndjson"
+        with urllib.request.urlopen(
+            f"{base_url}/api/export/frames?format=ndjson&version={pinned_ver}&modality=CT",
+            timeout=10.0,
+        ) as r:
+            assert r.headers.get("X-Lance-Dataset-Version") == str(pinned_ver)
+            frames_ndjson.write_bytes(r.read())
+
+        exported_frames = load_cohort_manifest(frames_ndjson)
+        assert len(exported_frames) == 64
+
+        ds_pinned = open_lance_dataset(frames_uri, version=pinned_ver)
+        assert ds_pinned.version == pinned_ver
+        assert ds_pinned.count_rows(filter=f"series_instance_uid = '{CT_SERIES_UID}'") == len(
+            exported_frames
+        )
     finally:
         proc.terminate()
         try:

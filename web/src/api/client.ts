@@ -137,6 +137,38 @@ export interface DeleteStudyReport {
   frames_deleted: number;
 }
 
+export interface DatasetVersionInfo {
+  version: number;
+  timestamp: string;
+  metadata: Record<string, string>;
+}
+
+export interface DatasetVersionsReport {
+  series_latest_version: number;
+  frames_latest_version: number;
+  series: DatasetVersionInfo[];
+  frames: DatasetVersionInfo[];
+}
+
+export type CohortScope = 'series' | 'frames';
+export type CohortExportFormat = 'csv' | 'ndjson' | 'json';
+
+export interface CohortExportOptions {
+  scope: CohortScope;
+  format: CohortExportFormat;
+  version?: number | null;
+  modality?: string;
+  studyUid?: string;
+  limit?: number | null;
+}
+
+export interface CohortExportDownload {
+  blob: Blob;
+  filename: string;
+  datasetVersion: string | null;
+  contentType: string;
+}
+
 export interface DatasetMaintenanceStats {
   exists: boolean;
   version: number;
@@ -383,6 +415,72 @@ export async function compactDatasets(opts?: {
     throw new Error(`Compaction failed (${res.status}): ${body}`);
   }
   return (await res.json()) as MaintenanceReport;
+}
+
+export function buildCohortExportUrl(opts: CohortExportOptions): string {
+  const params = new URLSearchParams();
+  params.set('format', opts.format);
+
+  if (typeof opts.version === 'number' && Number.isFinite(opts.version) && opts.version >= 1) {
+    params.set('version', String(Math.floor(opts.version)));
+  }
+
+  const trimmedModality = opts.modality?.trim() ?? '';
+  if (trimmedModality && trimmedModality.toUpperCase() !== 'ALL') {
+    params.set('modality', trimmedModality);
+  }
+
+  const trimmedStudyUid = opts.studyUid?.trim() ?? '';
+  if (trimmedStudyUid) {
+    params.set('study_uid', trimmedStudyUid);
+  }
+
+  if (typeof opts.limit === 'number' && Number.isFinite(opts.limit) && opts.limit >= 1) {
+    const clamped = Math.min(100_000, Math.floor(opts.limit));
+    params.set('limit', String(clamped));
+  }
+
+  return `/api/export/${opts.scope}?${params.toString()}`;
+}
+
+export function parseContentDispositionFilename(
+  header: string | null,
+  fallback: string,
+): string {
+  if (!header) return fallback;
+  const quoted = header.match(/filename="([^"]+)"/i);
+  const unquoted = quoted ?? header.match(/filename=([^;\s]+)/i);
+  const candidate = unquoted?.[1]?.trim() ?? '';
+  const sanitized = candidate.replace(/^.*[/\\]/, '').trim();
+  return sanitized.length > 0 ? sanitized : fallback;
+}
+
+export async function fetchDatasetVersions(): Promise<DatasetVersionsReport> {
+  const res = await apiFetch('/api/datasets/versions');
+  if (!res.ok) {
+    const body = await res.text();
+    throw new Error(`Dataset versions failed (${res.status}): ${body}`);
+  }
+  return (await res.json()) as DatasetVersionsReport;
+}
+
+export async function downloadCohortExport(
+  opts: CohortExportOptions,
+): Promise<CohortExportDownload> {
+  const res = await apiFetch(buildCohortExportUrl(opts));
+  if (!res.ok) {
+    const body = await res.text();
+    throw new Error(`Cohort export failed (${res.status}): ${body}`);
+  }
+  const fallbackName = `dicom-lance-${opts.scope}.${opts.format}`;
+  const filename = parseContentDispositionFilename(
+    res.headers.get('Content-Disposition'),
+    fallbackName,
+  );
+  const datasetVersion = res.headers.get('X-Lance-Dataset-Version');
+  const contentType = res.headers.get('Content-Type') ?? 'application/octet-stream';
+  const blob = await res.blob();
+  return { blob, filename, datasetVersion, contentType };
 }
 
 export async function fetchSeriesMetadata(

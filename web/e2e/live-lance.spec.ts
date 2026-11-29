@@ -217,6 +217,21 @@ test.describe('Live Rust + Lance v2.2 + Cornerstone3D WebGL2 E2E', () => {
       .click();
     await expect(page.getByText(/Lung-RADS 4B/)).toBeVisible();
 
+    // 6. Live Lakehouse Cohort Export & Lance Time-Travel modal
+    await page.getByRole('button', { name: 'Export Cohort' }).click();
+    const exportDialog = page.getByRole('dialog', {
+      name: /Export Lakehouse Cohort \(Time-Travel\)/i,
+    });
+    await expect(exportDialog).toBeVisible();
+    await expect(
+      exportDialog.locator('#export-version option[value="1"]'),
+    ).toBeAttached({ timeout: 10_000 });
+    await exportDialog.getByRole('button', { name: 'Download Cohort' }).click();
+    await expect(exportDialog).toBeHidden();
+    await expect(page.getByText(/Exported series cohort \(.*Lance v/)).toBeVisible({
+      timeout: 10_000,
+    });
+
     // Zero Browser Storage & Zero console/runtime errors
     const storageCounts = await page.evaluate(() => ({
       local: window.localStorage.length,

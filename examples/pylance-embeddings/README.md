@@ -39,6 +39,18 @@ uv run python -m dicom_lance_embed.bench --frames 2048 --dim 512 --batch-size 32
 2. **Columnar schema evolution (`writer.py`)**: Evolves ONLY `frame_embedding` / `series_embedding` via `drop_columns` + `add_columns(BatchUDF)`, leaving **`BlobKind::Packed`** `pixel_frame_blob` sidecar files untouched.
 3. **Live cache reload**: Sends `POST /api/cache/invalidate` to the running Axum server so WADO-RS, Hybrid RRF Search, and **Similar Slices** immediately query the updated Lance versions.
 
+## Reproducible Time-Travel Cohort Loading (CPU)
+
+Export a reproducible training cohort manifest from the server (or via **Export Cohort** in the UI) and pin exact `Lance` dataset versions in Python without scanning pixel blobs twice:
+
+```python
+from dicom_lance_embed import list_lance_versions, load_cohort_manifest, open_lance_dataset
+
+rows = load_cohort_manifest("cohort_frames_v1.ndjson")
+versions = list_lance_versions("../../data/lance/dicom_frames.lance")
+ds_v1 = open_lance_dataset("../../data/lance/dicom_frames.lance", version=1)
+```
+
 ## Tests & Linting
 
 ```bash

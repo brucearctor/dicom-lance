@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import csv
+import json
 from collections.abc import Iterator
+from pathlib import Path
 from typing import Any
 
 import lance
@@ -144,3 +147,60 @@ def iter_lance_frames(
                 rescale_intercept=float(meta["rescale_intercept"]),
             )
             yield meta, pixels
+
+
+def open_lance_dataset(uri: str | Path, version: int | None = None) -> lance.LanceDataset:
+    """Open a Lance dataset at the latest version or a specific historical snapshot."""
+    if version is None:
+        return lance.dataset(uri)
+    ver = int(version)
+    if ver < 1:
+        raise ValueError(f"Lance dataset version must be >= 1, got {version}")
+    return lance.dataset(uri, version=ver)
+
+
+def list_lance_versions(uri: str | Path) -> list[dict[str, Any]]:
+    """List committed Lance manifest versions with ISO-8601 UTC timestamps."""
+    ds = lance.dataset(uri)
+    versions: list[dict[str, Any]] = []
+    for entry in ds.versions():
+        ts = entry.get("timestamp")
+        ts_str = ts.isoformat() if hasattr(ts, "isoformat") else str(ts)
+        versions.append(
+            {
+                "version": int(entry["version"]),
+                "timestamp": ts_str,
+                "metadata": dict(entry.get("metadata") or {}),
+            }
+        )
+    return versions
+
+
+def load_cohort_manifest(path: str | Path) -> list[dict[str, Any]]:
+    """Load an exported dicom-lance cohort manifest from CSV, NDJSON, or JSON."""
+    manifest_path = Path(path)
+    suffix = manifest_path.suffix.lower()
+    if suffix == ".csv":
+        with manifest_path.open("r", encoding="utf-8", newline="") as f:
+            return [dict(row) for row in csv.DictReader(f)]
+    if suffix in (".ndjson", ".jsonl"):
+        rows: list[dict[str, Any]] = []
+        with manifest_path.open("r", encoding="utf-8") as f:
+            for line in f:
+                stripped = line.strip()
+                if stripped:
+                    obj = json.loads(stripped)
+                    if not isinstance(obj, dict):
+                        raise ValueError("NDJSON cohort manifest rows must be JSON objects")
+                    rows.append(obj)
+        return rows
+    if suffix == ".json":
+        with manifest_path.open("r", encoding="utf-8") as f:
+            parsed = json.load(f)
+        if not isinstance(parsed, list) or any(not isinstance(item, dict) for item in parsed):
+            raise ValueError("JSON cohort manifest must be an array of objects")
+        return parsed
+    raise ValueError(
+        f"Unsupported cohort manifest extension {manifest_path.suffix!r}; "
+        "expected .csv, .ndjson, .jsonl, or .json"
+    )
