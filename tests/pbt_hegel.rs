@@ -19,8 +19,16 @@ use dicom_lance::deid::DeidConfig;
 use dicom_lance::dicom_ingest::{
     extract_sr_text, parse_dicom_instances, render_thumbnail_png, slice_normal_projection,
 };
+use dicom_lance::dimse::{
+    build_part10_from_dimse_dataset, decode_p_data_pdvs, encode_associate_ac, encode_associate_rq,
+    encode_dimse_command, encode_p_data_pdv, extract_dimse_dataset_from_part10,
+    parse_associate_ac, parse_associate_rq, parse_dimse_command, AcceptedContext, AssociateAc,
+    AssociateRq, DimseCommand, ProposedContext, APPLICATION_CONTEXT_UID, CMD_C_STORE_RQ,
+    DIMSE_DATASET_PRESENT,
+};
 use dicom_lance::embedding::{rrf_fuse, Embedder, LocalMultimodalEmbedder};
 use dicom_lance::phantom::{CT_SERIES_UID, CT_STUDY_UID};
+use dicom_lance::qido::{match_dicom_date_range, match_dicom_wildcard, match_uid_list};
 use dicom_lance::render::{
     negotiate_rendered_accept, parse_viewport_param, parse_window_param, render_frame_image,
     RenderFrameInput, RenderOptions, RenderedImageFormat, VoiLutFunction,
@@ -1638,4 +1646,118 @@ fn pbt_rendered_accept_window_viewport_and_encoding_invariants(tc: TestCase) {
     let jpeg_bytes = render_frame_image(&frame, RenderedImageFormat::Jpeg, &opts).unwrap();
     assert!(jpeg_bytes.starts_with(&[0xff, 0xd8]));
     assert!(jpeg_bytes.ends_with(&[0xff, 0xd9]));
+}
+
+#[hegel::test(test_cases = 25)]
+fn pbt_dimse_pdu_and_command_round_trip(tc: TestCase) {
+    let calling_ae = tc.draw(gs::from_regex(r"[A-Z0-9_]{1,16}"));
+    let called_ae = tc.draw(gs::from_regex(r"[A-Z0-9_]{1,16}"));
+    let max_pdu = tc.draw(gs::integers::<u32>().min_value(4096).max_value(131_072));
+    let sop_class = tc.draw(gs::sampled_from(&[
+        "1.2.840.10008.5.1.4.1.1.2",
+        "1.2.840.10008.5.1.4.1.1.4",
+        "1.2.840.10008.1.1",
+    ]));
+    let sop_inst = tc.draw(gs::from_regex(r"1\.2\.826\.0\.1\.3680043\.[1-9][0-9]{2,6}\.[1-9][0-9]{0,3}"));
+    let ts_uid = tc.draw(gs::sampled_from(&[
+        "1.2.840.10008.1.2.1",
+        "1.2.840.10008.1.2",
+        "1.2.840.10008.1.2.5",
+    ]));
+
+    let rq = AssociateRq {
+        protocol_version: 1,
+        called_ae: called_ae.clone(),
+        calling_ae: calling_ae.clone(),
+        application_context: APPLICATION_CONTEXT_UID.to_string(),
+        presentation_contexts: vec![ProposedContext {
+            id: 1,
+            abstract_syntax: sop_class.to_string(),
+            transfer_syntaxes: vec![ts_uid.to_string()],
+        }],
+        max_pdu_length: max_pdu,
+        impl_class_uid: Some("1.2.826.0.1.3680043.10.5432.1".to_string()),
+        impl_version_name: Some("PBT050".to_string()),
+    };
+    let rq_wire = encode_associate_rq(&rq).unwrap();
+    assert_eq!(parse_associate_rq(&rq_wire).unwrap(), rq);
+
+    let ac = AssociateAc {
+        protocol_version: 1,
+        called_ae,
+        calling_ae,
+        application_context: APPLICATION_CONTEXT_UID.to_string(),
+        presentation_contexts: vec![AcceptedContext {
+            id: 1,
+            result: 0,
+            transfer_syntax: Some(ts_uid.to_string()),
+        }],
+        max_pdu_length: max_pdu,
+        impl_class_uid: Some("1.2.826.0.1.3680043.10.5432.1".to_string()),
+        impl_version_name: Some("PBT050".to_string()),
+    };
+    let ac_wire = encode_associate_ac(&ac).unwrap();
+    assert_eq!(parse_associate_ac(&ac_wire).unwrap(), ac);
+
+    let cmd = DimseCommand {
+        affected_sop_class_uid: sop_class.to_string(),
+        command_field: CMD_C_STORE_RQ,
+        message_id: Some(tc.draw(gs::integers::<u16>().min_value(1).max_value(65000))),
+        message_id_being_responded_to: None,
+        priority: Some(0),
+        data_set_type: DIMSE_DATASET_PRESENT,
+        status: None,
+        affected_sop_instance_uid: Some(sop_inst.clone()),
+    };
+    let cmd_wire = encode_dimse_command(&cmd);
+    assert_eq!(parse_dimse_command(&cmd_wire).unwrap(), cmd);
+
+    let payload = tc.draw(gs::binary().min_size(4).max_size(256));
+    let pdv_wire = encode_p_data_pdv(1, false, true, &payload).unwrap();
+    let pdvs = decode_p_data_pdvs(&pdv_wire).unwrap();
+    assert_eq!(pdvs.len(), 1);
+    assert_eq!(pdvs[0].data, payload);
+
+    let part10 = build_part10_from_dimse_dataset(sop_class, &sop_inst, ts_uid, &payload);
+    let (out_cls, out_inst, out_ts, out_ds) = extract_dimse_dataset_from_part10(&part10).unwrap();
+    assert_eq!(out_cls, sop_class);
+    assert_eq!(out_inst, sop_inst);
+    assert_eq!(out_ts, ts_uid);
+    assert_eq!(out_ds, payload);
+
+    // Arbitrary truncated/fuzzed bytes must never panic
+    let noise = tc.draw(gs::binary().max_size(128));
+    let _ = parse_associate_rq(&noise);
+    let _ = parse_associate_ac(&noise);
+    let _ = decode_p_data_pdvs(&noise);
+    let _ = parse_dimse_command(&noise);
+    let _ = extract_dimse_dataset_from_part10(&noise);
+}
+
+#[hegel::test(test_cases = 30)]
+fn pbt_qido_wildcard_and_date_range_invariants(tc: TestCase) {
+    let val = tc.draw(gs::from_regex(r"[A-Za-z0-9^._ -]{1,32}"));
+    assert!(match_dicom_wildcard("*", &val, true, false));
+    assert!(match_dicom_wildcard(&val, &val, false, false));
+    assert!(match_dicom_wildcard(&val.to_ascii_lowercase(), &val.to_ascii_uppercase(), true, false));
+    let sub = &val[..val.len().min(3)];
+    assert!(match_dicom_wildcard(sub, &val, true, true));
+
+    // Adversarial backtracking pattern completes in linear time
+    let long_a = "a".repeat(64);
+    assert!(!match_dicom_wildcard("a*a*a*a*a*b", &long_a, false, false));
+
+    let d1 = "20261101";
+    let d2 = "20261130";
+    assert!(match_dicom_date_range(&format!("{d1}-{d2}"), "20261115"));
+    assert!(match_dicom_date_range(&format!("-{d2}"), "20200101"));
+    assert!(match_dicom_date_range(&format!("{d1}-"), "20300101"));
+    assert!(!match_dicom_date_range(&format!("{d1}-{d2}"), "20250101"));
+    // Reversed range returns false cleanly without panicking
+    assert!(!match_dicom_date_range(&format!("{d2}-{d1}"), "20261115"));
+
+    let u1 = tc.draw(gs::from_regex(r"1\.2\.826\.[1-9][0-9]{1,5}"));
+    let u2 = tc.draw(gs::from_regex(r"1\.2\.840\.[1-9][0-9]{1,5}"));
+    assert!(match_uid_list(&format!("{u1}\\{u2}"), &u2));
+    assert!(match_uid_list(&format!("{u1}\\{u2}"), &u1));
 }

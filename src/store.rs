@@ -278,6 +278,28 @@ pub struct StudySummary {
     pub series: Vec<SeriesSummary>,
 }
 
+/// Instance-level summary aggregated across frames with zero pixel blob reads.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstanceSummary {
+    pub study_instance_uid: String,
+    pub series_instance_uid: String,
+    pub sop_instance_uid: String,
+    pub sop_class_uid: String,
+    pub instance_number: i32,
+    pub number_of_frames: i32,
+    pub rows: i32,
+    pub columns: i32,
+    pub transfer_syntax_uid: String,
+    pub modality: String,
+    pub series_number: i32,
+    pub series_description: String,
+    pub patient_id: String,
+    pub patient_name: String,
+    pub accession_number: String,
+    pub study_date: String,
+    pub study_description: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FrameDescriptor {
     pub sop_instance_uid: String,
@@ -869,7 +891,7 @@ impl DicomLanceStore {
         Ok(hits)
     }
 
-    fn group_studies(series_rows: Vec<SeriesSummary>) -> Vec<StudySummary> {
+    pub fn group_studies(series_rows: Vec<SeriesSummary>) -> Vec<StudySummary> {
         let mut by_study: BTreeMap<String, Vec<SeriesSummary>> = BTreeMap::new();
         for s in series_rows {
             by_study
@@ -952,6 +974,212 @@ impl DicomLanceStore {
         Ok(Self::extract_series_rows(&batches, None, false)
             .into_iter()
             .next())
+    }
+
+    /// Scans `dicom_series.lance` rows with optional exact UID/modality/patient_id pushdown.
+    pub async fn query_series_rows(
+        &self,
+        study_uid: Option<&str>,
+        modality: Option<&str>,
+        patient_id: Option<&str>,
+    ) -> Result<Vec<SeriesSummary>, StoreError> {
+        let Some(dataset) = self.get_series_dataset().await? else {
+            return Ok(Vec::new());
+        };
+        if dataset.count_rows(None).await? == 0 {
+            return Ok(Vec::new());
+        }
+
+        let mut clauses = Vec::new();
+        if let Some(st) = study_uid.map(str::trim).filter(|s| !s.is_empty()) {
+            let safe = validate_sql_literal(st, "study_instance_uid")?;
+            clauses.push(format!("study_instance_uid = '{safe}'"));
+        }
+        if let Some(m) = modality
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "ALL")
+        {
+            let safe = validate_sql_literal(m, "modality")?;
+            clauses.push(format!("modality = '{safe}'"));
+        }
+        if let Some(pid) = patient_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let safe = validate_sql_literal(pid, "patient_id")?;
+            clauses.push(format!("patient_id = '{safe}'"));
+        }
+
+        let mut scanner = dataset.scan();
+        scanner.project(SERIES_PROJECTION)?;
+        if !clauses.is_empty() {
+            scanner.filter(&clauses.join(" AND "))?;
+            scanner.prefilter(true);
+        }
+        let batches: Vec<RecordBatch> = scanner.try_into_stream().await?.try_collect().await?;
+        let mut rows = Self::extract_series_rows(&batches, None, false);
+        rows.sort_by(|a, b| {
+            a.study_instance_uid
+                .cmp(&b.study_instance_uid)
+                .then_with(|| a.series_number.cmp(&b.series_number))
+                .then_with(|| a.series_instance_uid.cmp(&b.series_instance_uid))
+        });
+        Ok(rows)
+    }
+
+    /// Queries DICOM instances across `dicom_frames.lance` with zero pixel blob I/O.
+    pub async fn query_instances(
+        &self,
+        study_uid: Option<&str>,
+        series_uid: Option<&str>,
+        sop_uid: Option<&str>,
+        sop_class_uid: Option<&str>,
+        instance_number: Option<i32>,
+    ) -> Result<Vec<InstanceSummary>, StoreError> {
+        let Some(frames_ds) = self.get_frames_dataset().await? else {
+            return Ok(Vec::new());
+        };
+        if frames_ds.count_rows(None).await? == 0 {
+            return Ok(Vec::new());
+        }
+
+        let mut clauses = Vec::new();
+        if let Some(st) = study_uid.map(str::trim).filter(|s| !s.is_empty()) {
+            let safe = validate_sql_literal(st, "study_instance_uid")?;
+            clauses.push(format!("study_instance_uid = '{safe}'"));
+        }
+        if let Some(sr) = series_uid.map(str::trim).filter(|s| !s.is_empty()) {
+            let safe = validate_sql_literal(sr, "series_instance_uid")?;
+            clauses.push(format!("series_instance_uid = '{safe}'"));
+        }
+        if let Some(sp) = sop_uid.map(str::trim).filter(|s| !s.is_empty()) {
+            let safe = validate_sql_literal(sp, "sop_instance_uid")?;
+            clauses.push(format!("sop_instance_uid = '{safe}'"));
+        }
+        if let Some(sc) = sop_class_uid.map(str::trim).filter(|s| !s.is_empty()) {
+            let safe = validate_sql_literal(sc, "sop_class_uid")?;
+            clauses.push(format!("sop_class_uid = '{safe}'"));
+        }
+        if let Some(inst) = instance_number {
+            clauses.push(format!("instance_number = {inst}"));
+        }
+
+        let mut scanner = frames_ds.scan();
+        scanner.project(&[
+            "study_instance_uid",
+            "series_instance_uid",
+            "sop_instance_uid",
+            "sop_class_uid",
+            "instance_number",
+            "rows",
+            "columns",
+            "transfer_syntax_uid",
+        ])?;
+        if !clauses.is_empty() {
+            scanner.filter(&clauses.join(" AND "))?;
+            scanner.prefilter(true);
+        }
+
+        let batches: Vec<RecordBatch> = scanner.try_into_stream().await?.try_collect().await?;
+        let mut grouped: BTreeMap<(String, String, String), InstanceSummary> = BTreeMap::new();
+        let mut seen_studies: HashSet<String> = HashSet::new();
+
+        for batch in batches {
+            let studies = batch["study_instance_uid"].as_string::<i32>();
+            let series = batch["series_instance_uid"].as_string::<i32>();
+            let sops = batch["sop_instance_uid"].as_string::<i32>();
+            let classes = batch["sop_class_uid"].as_string::<i32>();
+            let inst_nums = batch["instance_number"].as_primitive::<Int32Type>();
+            let rows_col = batch["rows"].as_primitive::<Int32Type>();
+            let cols_col = batch["columns"].as_primitive::<Int32Type>();
+            let tses = batch["transfer_syntax_uid"].as_string::<i32>();
+
+            for i in 0..batch.num_rows() {
+                let st = studies.value(i).to_string();
+                let sr = series.value(i).to_string();
+                let sp = sops.value(i).to_string();
+                seen_studies.insert(st.clone());
+
+                let key = (st.clone(), sr.clone(), sp.clone());
+                grouped
+                    .entry(key)
+                    .and_modify(|existing| {
+                        existing.number_of_frames += 1;
+                    })
+                    .or_insert_with(|| InstanceSummary {
+                        study_instance_uid: st,
+                        series_instance_uid: sr,
+                        sop_instance_uid: sp,
+                        sop_class_uid: classes.value(i).to_string(),
+                        instance_number: inst_nums.value(i),
+                        number_of_frames: 1,
+                        rows: rows_col.value(i),
+                        columns: cols_col.value(i),
+                        transfer_syntax_uid: tses.value(i).to_string(),
+                        modality: String::new(),
+                        series_number: 0,
+                        series_description: String::new(),
+                        patient_id: String::new(),
+                        patient_name: String::new(),
+                        accession_number: String::new(),
+                        study_date: String::new(),
+                        study_description: String::new(),
+                    });
+            }
+        }
+
+        if grouped.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut series_lookup: HashMap<(String, String), SeriesSummary> = HashMap::new();
+        if let Some(series_ds) = self.get_series_dataset().await? {
+            let in_list = seen_studies
+                .iter()
+                .filter_map(|uid| validate_sql_literal(uid, "study_instance_uid").ok())
+                .map(|safe| format!("'{safe}'"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let mut s_scan = series_ds.scan();
+            s_scan.project(SERIES_PROJECTION)?;
+            if !in_list.is_empty() {
+                s_scan.filter(&format!("study_instance_uid IN ({in_list})"))?;
+            }
+            let s_batches: Vec<RecordBatch> = s_scan.try_into_stream().await?.try_collect().await?;
+            for row in Self::extract_series_rows(&s_batches, None, false) {
+                series_lookup.insert(
+                    (row.study_instance_uid.clone(), row.series_instance_uid.clone()),
+                    row,
+                );
+            }
+        }
+
+        let mut out: Vec<InstanceSummary> = grouped
+            .into_values()
+            .map(|mut inst| {
+                if let Some(ser) = series_lookup.get(&(
+                    inst.study_instance_uid.clone(),
+                    inst.series_instance_uid.clone(),
+                )) {
+                    inst.modality = ser.modality.clone();
+                    inst.series_number = ser.series_number;
+                    inst.series_description = ser.series_description.clone();
+                    inst.patient_id = ser.patient_id.clone();
+                    inst.patient_name = ser.patient_name.clone();
+                    inst.accession_number = ser.accession_number.clone();
+                    inst.study_date = ser.study_date.clone();
+                    inst.study_description = ser.study_description.clone();
+                }
+                inst
+            })
+            .collect();
+
+        out.sort_by(|a, b| {
+            a.study_instance_uid
+                .cmp(&b.study_instance_uid)
+                .then_with(|| a.series_number.cmp(&b.series_number))
+                .then_with(|| a.instance_number.cmp(&b.instance_number))
+                .then_with(|| a.sop_instance_uid.cmp(&b.sop_instance_uid))
+        });
+
+        Ok(out)
     }
 
     pub async fn search_series_with_mode(

@@ -47,6 +47,8 @@ flowchart LR
 - **Enhanced Multi-Frame CT/MR (`src/dicom_ingest.rs`, `web/src/cornerstone/seriesMapping.ts`)**: Extracts Shared (`5200,9229`) and Per-Frame (`5200,9230`) Functional Groups (`PlanePositionSequence`, `PlaneOrientationSequence`, `PixelMeasuresSequence`, `FrameVOILUTSequence`, `PixelValueTransformationSequence`) for per-frame 3D normal slice sorting, `spacing_z_mm` calculation, and Cornerstone3D per-frame metadata projection.
 - **DICOM SEG Storage & 2D/3D MPR Overlay (`src/seg.rs`, `src/phantom.rs`, `web/src/cornerstone/`)**: Unpacks 1-bit packed (`BitsAllocated=1`) binary segmentations into 8-bit Lance Blob V2 frames, decodes `SegmentSequence` labels and `RecommendedDisplayCIELabValue` colors to sRGB, exposes `GET /api/studies/{study}/series/{series}/segmentations`, seeds a 16-frame **RUL Spiculated Nodule DICOM SEG** phantom (`4` series / `128` frames total), excludes `SEG` planes from CT/MR slice KNN, and renders affine-aligned translucent lesion masks in both **2D Stack** and **3D MPR** (Axial / Sagittal / Coronal) with per-segment visibility toggles, a `10%–100%` opacity slider, and **"Center SEG"** camera alignment.
 - **Measurement -> DICOM SR (`TID 1500`) Round-Trip (`src/sr.rs`, `src/api.rs`, `web/src/cornerstone/measurements.ts`)**: Serializes Cornerstone3D `Length`, `Bidirectional` (RECIST), and `EllipticalROI` (Area / Mean HU / SD) annotations and clinician notes into DICOM Part-10 `ComprehensiveSRStorage` (`TID 1500`) via `POST /api/studies/{study}/series/{series}/measurements/sr`, stores the new SR series via **STOW-RS** (`POST /dicomweb/studies`, or direct store ingest when server `--deidentify` is active), and indexes it immediately for Hybrid BM25 + Vector search.
+- **DIMSE `C-ECHO` / `C-STORE` SCP Listener (`src/dimse.rs`, `src/main.rs`)**: Optional pure-Rust asynchronous DICOM Upper Layer (`PS3.8`) + `DIMSE-C` (`PS3.7`) TCP server enabled via `--dimse-port` (`DIMSE_PORT`, e.g. `11112`), `--dimse-host` (`DIMSE_HOST`), `--dimse-ae-title` (`DIMSE_AE_TITLE`, default `DICOMLANCE`), and `--dimse-strict-ae` (`DIMSE_STRICT_AE`). Accepts standard verification and storage SOP classes across uncompressed and compressed transfer syntaxes, wraps incoming datasets into Part-10 objects, applies configured PS3.15 de-identification, and commits every acknowledged `C-STORE` directly into Lance v2.2.
+- **Full PS3.18 QIDO-RS Hierarchy (`src/qido.rs`, `src/store.rs`, `src/api.rs`)**: Serves `GET /dicomweb/studies`, `/dicomweb/series`, `/dicomweb/studies/{study}/series`, `/dicomweb/instances`, `/dicomweb/studies/{study}/instances`, and `/dicomweb/studies/{study}/series/{series}/instances` with DICOM tag (`00100010`, `0020000D`, ...) and keyword (`PatientName`, `StudyDate`, `ModalitiesInStudy`, `SOPClassUID`, `InstanceNumber`, ...) filters, `*`/`?` wildcards, `YYYYMMDD` date ranges, UID lists (`1.2.3\1.2.4`), `fuzzymatching=true`, `includefield=all|<tag>`, and `limit`/`offset` pagination with zero pixel blob reads.
 
 ## Production Hardening & Storage Lifecycle
 
@@ -119,6 +121,16 @@ curl -i -H "Range: bytes=0-1023" \
 curl -sf -H "Accept: image/png" \
   "http://127.0.0.1:8090/dicomweb/studies/1.2.826.0.1.3680043.10.5432.1001/series/1.2.826.0.1.3680043.10.5432.1001.1/rendered?window=-600,1500&viewport=512,512" \
   -o /tmp/chest_ct.png
+
+# Full PS3.18 QIDO-RS queries across studies, series, and instances
+curl -s "http://127.0.0.1:8090/dicomweb/studies?PatientName=Rivera*&ModalitiesInStudy=CT" | jq
+curl -s "http://127.0.0.1:8090/dicomweb/series?Modality=SEG&includefield=00100010" | jq
+curl -s "http://127.0.0.1:8090/dicomweb/studies/1.2.826.0.1.3680043.10.5432.1001/instances?InstanceNumber=23&includefield=all" | jq
+
+# Optional DIMSE SCP listener (compatible with DCMTK echoscu / storescu & scanners)
+cargo run --release -- --port 8090 --dimse-port 11112 --dimse-ae-title DICOMLANCE --data-dir ./data
+echoscu -aec DICOMLANCE 127.0.0.1 11112
+storescu -aec DICOMLANCE 127.0.0.1 11112 /path/to/study/*.dcm
 ```
 
 ## Benchmarks & Head-to-Head Comparisons

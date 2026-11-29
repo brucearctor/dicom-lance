@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use dicom_lance::api::{parse_cors_origins, ServerConfig};
 use dicom_lance::deid::DeidConfig;
+use dicom_lance::dimse::{serve_dimse_scp, validate_ae_title, DimseConfig};
 use dicom_lance::embedding::HttpEmbedder;
 use dicom_lance::store::DicomLanceStore;
 use tracing_subscriber::EnvFilter;
@@ -75,6 +76,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok()
         .filter(|s| !s.trim().is_empty());
     let mut allow_dir_ingest_override = parse_bool_env("ALLOW_DIRECTORY_INGEST");
+    let mut dimse_host: Option<IpAddr> = std::env::var("DIMSE_HOST")
+        .ok()
+        .and_then(|v| v.parse().ok());
+    let mut dimse_port: Option<u16> = std::env::var("DIMSE_PORT")
+        .ok()
+        .and_then(|v| v.parse().ok());
+    let mut dimse_ae_title = std::env::var("DIMSE_AE_TITLE")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "DICOMLANCE".to_string());
+    let mut dimse_strict_ae = parse_bool_env("DIMSE_STRICT_AE").unwrap_or(false);
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -147,6 +160,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--disable-directory-ingest" => {
                 allow_dir_ingest_override = Some(false);
             }
+            "--dimse-port" => {
+                if let Some(v) = args.next() {
+                    dimse_port = Some(v.parse()?);
+                }
+            }
+            "--dimse-host" => {
+                if let Some(v) = args.next() {
+                    dimse_host = Some(v.parse()?);
+                }
+            }
+            "--dimse-ae-title" => {
+                if let Some(v) = args.next() {
+                    let trimmed = v.trim().to_string();
+                    if !trimmed.is_empty() {
+                        dimse_ae_title = trimmed;
+                    }
+                }
+            }
+            "--dimse-strict-ae" => {
+                dimse_strict_ae = true;
+            }
             _ => {}
         }
     }
@@ -178,24 +212,53 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )));
     }
 
+    let validated_ae = if dimse_port.is_some() {
+        Some(validate_ae_title(&dimse_ae_title)?)
+    } else {
+        None
+    };
+
     let server_config = ServerConfig {
         api_token,
         cors_origins,
         allow_directory_ingest,
-        deid,
+        deid: deid.clone(),
+        dimse_ae_title: validated_ae.clone(),
+        dimse_port,
     };
     tracing::info!(
         auth_enabled = server_config.api_token.is_some(),
         cors_allowlist_count = server_config.cors_origins.len(),
         allow_directory_ingest = server_config.allow_directory_ingest,
         deidentify_enabled = server_config.deid.enabled,
-        "security configuration initialized"
+        dimse_port = ?server_config.dimse_port,
+        dimse_ae_title = ?server_config.dimse_ae_title,
+        "security and interop configuration initialized"
     );
+
+    let store_arc = Arc::new(store);
+    if let (Some(d_port), Some(ae)) = (dimse_port, validated_ae) {
+        let d_addr = SocketAddr::new(dimse_host.unwrap_or(host), d_port);
+        let d_listener = tokio::net::TcpListener::bind(d_addr).await?;
+        let d_store = Arc::clone(&store_arc);
+        let d_cfg = DimseConfig {
+            ae_title: ae.clone(),
+            strict_ae_title: dimse_strict_ae,
+            deid,
+            ..DimseConfig::default()
+        };
+        tracing::info!(addr = %d_addr, ae_title = %ae, strict_ae = dimse_strict_ae, "DIMSE C-ECHO/C-STORE SCP listening");
+        tokio::spawn(async move {
+            if let Err(err) = serve_dimse_scp(d_listener, d_store, d_cfg).await {
+                tracing::error!(%err, "DIMSE SCP stopped with error");
+            }
+        });
+    }
 
     let addr = SocketAddr::new(host, port);
     dicom_lance::api::serve_with_config(
         addr,
-        Arc::new(store),
+        store_arc,
         Some(static_dir),
         seed_on_start,
         server_config,

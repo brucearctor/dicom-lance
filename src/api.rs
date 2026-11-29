@@ -30,6 +30,10 @@ use crate::codecs::{
 use crate::deid::DeidConfig;
 use crate::dicom_ingest::{parse_dicom_instances, parse_dicom_instances_with_deid, IngestError};
 use crate::phantom::{generate_phantom_dicom_files, PhantomError};
+use crate::qido::{
+    filter_instances, filter_series, filter_studies, format_instance_qido_json,
+    format_series_qido_json, format_study_qido_json, QidoQuery,
+};
 use crate::render::{
     negotiate_rendered_accept, parse_iccprofile_param, parse_quality_param, parse_viewport_param,
     parse_window_param, render_frame_image, RenderFrameInput, RenderOptions,
@@ -49,6 +53,8 @@ pub struct ServerConfig {
     pub cors_origins: Vec<String>,
     pub allow_directory_ingest: bool,
     pub deid: DeidConfig,
+    pub dimse_ae_title: Option<String>,
+    pub dimse_port: Option<u16>,
 }
 
 impl Default for ServerConfig {
@@ -58,6 +64,8 @@ impl Default for ServerConfig {
             cors_origins: Vec::new(),
             allow_directory_ingest: true,
             deid: DeidConfig::default(),
+            dimse_ae_title: None,
+            dimse_port: None,
         }
     }
 }
@@ -272,6 +280,9 @@ pub struct ApiStatsResponse {
     pub deidentify_enabled: bool,
     pub auth_enabled: bool,
     pub allow_directory_ingest: bool,
+    pub dimse_enabled: bool,
+    pub dimse_ae_title: Option<String>,
+    pub dimse_port: Option<u16>,
 }
 
 pub fn build_router(store: Arc<DicomLanceStore>, static_dir: Option<PathBuf>) -> Router {
@@ -322,7 +333,17 @@ pub fn build_router_with_config(
         .route("/api/ingest/upload", post(ingest_upload))
         .route("/api/ingest/directory", post(ingest_directory))
         .route("/dicomweb/studies", get(qido_studies).post(stow_studies))
-        .route("/dicomweb/studies/{study}/series", get(qido_series))
+        .route("/dicomweb/series", get(qido_all_series))
+        .route("/dicomweb/studies/{study}/series", get(qido_study_series))
+        .route("/dicomweb/instances", get(qido_all_instances))
+        .route(
+            "/dicomweb/studies/{study}/instances",
+            get(qido_study_instances),
+        )
+        .route(
+            "/dicomweb/studies/{study}/series/{series}/instances",
+            get(qido_series_instances),
+        )
         .route(
             "/dicomweb/studies/{study}/series/{series}/metadata",
             get(wado_series_metadata),
@@ -406,6 +427,9 @@ fn build_api_stats_response(stats: StoreStats, cfg: &ServerConfig) -> ApiStatsRe
         deidentify_enabled: cfg.deid.enabled,
         auth_enabled: cfg.api_token.as_deref().is_some_and(|t| !t.is_empty()),
         allow_directory_ingest: cfg.allow_directory_ingest,
+        dimse_enabled: cfg.dimse_port.is_some(),
+        dimse_ae_title: cfg.dimse_ae_title.clone(),
+        dimse_port: cfg.dimse_port,
     }
 }
 
@@ -892,33 +916,42 @@ async fn stow_studies(
 
 async fn qido_studies(
     State(state): State<AppState>,
-    Query(params): Query<SearchParams>,
+    Query(pairs): Query<Vec<(String, String)>>,
 ) -> Result<Response, ApiError> {
-    let studies = state
-        .store
-        .search_series_with_mode(
-            params.q.as_deref(),
-            params.modality.as_deref(),
-            params.patient_id.as_deref(),
-            params.limit.unwrap_or(50),
-            params.mode.unwrap_or_default(),
-        )
-        .await?;
+    let q = QidoQuery::from_pairs(pairs).map_err(ApiError::BadRequest)?;
+    let exact_mod = q.exact_modality_filter();
+    let exact_pid = q
+        .patient_id
+        .as_deref()
+        .filter(|p| !p.contains('*') && !p.contains('?') && !q.fuzzy_matching);
 
-    let items: Vec<serde_json::Value> = studies
-        .into_iter()
-        .map(|s| {
-            serde_json::json!({
-                "0020000D": { "vr": "UI", "Value": [s.study_instance_uid] },
-                "00100020": { "vr": "LO", "Value": [s.patient_id] },
-                "00100010": { "vr": "PN", "Value": [{ "Alphabetic": s.patient_name }] },
-                "00080050": { "vr": "SH", "Value": [s.accession_number] },
-                "00080020": { "vr": "DA", "Value": [s.study_date] },
-                "00081030": { "vr": "LO", "Value": [s.study_description] },
-                "00080061": { "vr": "CS", "Value": s.modalities },
-                "00201206": { "vr": "IS", "Value": [s.series.len()] },
-            })
-        })
+    let studies = if q.q.is_some() || q.mode.is_some() {
+        state
+            .store
+            .search_series_with_mode(
+                q.q.as_deref(),
+                exact_mod,
+                exact_pid,
+                (q.limit + q.offset).max(200),
+                q.mode.unwrap_or_default(),
+            )
+            .await?
+    } else {
+        let rows = state
+            .store
+            .query_series_rows(
+                QidoQuery::single_exact_uid(q.study_instance_uid.as_deref()),
+                exact_mod,
+                exact_pid,
+            )
+            .await?;
+        DicomLanceStore::group_studies(rows)
+    };
+
+    let filtered = filter_studies(studies, &q);
+    let items: Vec<serde_json::Value> = filtered
+        .iter()
+        .map(|s| format_study_qido_json(s, &q.include_fields))
         .collect();
 
     Response::builder()
@@ -928,30 +961,31 @@ async fn qido_studies(
         .map_err(|e| ApiError::BadRequest(e.to_string()))
 }
 
-async fn qido_series(
-    State(state): State<AppState>,
-    AxumPath(study): AxumPath<String>,
+async fn handle_qido_series(
+    state: &AppState,
+    study_override: Option<String>,
+    pairs: Vec<(String, String)>,
 ) -> Result<Response, ApiError> {
-    let studies = state.store.search_series(None, None, None, 200).await?;
-    let series_list = studies
-        .into_iter()
-        .find(|s| s.study_instance_uid == study)
-        .map(|s| s.series)
-        .unwrap_or_default();
-
-    let items: Vec<serde_json::Value> = series_list
-        .into_iter()
-        .map(|ser| {
-            serde_json::json!({
-                "0020000D": { "vr": "UI", "Value": [ser.study_instance_uid] },
-                "0020000E": { "vr": "UI", "Value": [ser.series_instance_uid] },
-                "00080060": { "vr": "CS", "Value": [ser.modality] },
-                "00200011": { "vr": "IS", "Value": [ser.series_number] },
-                "0008103E": { "vr": "LO", "Value": [ser.series_description] },
-                "00180015": { "vr": "CS", "Value": [ser.body_part_examined] },
-                "00201209": { "vr": "IS", "Value": [ser.instance_count] },
-            })
-        })
+    let mut q = QidoQuery::from_pairs(pairs).map_err(ApiError::BadRequest)?;
+    if let Some(st) = study_override {
+        q.study_instance_uid = Some(st);
+    }
+    let exact_pid = q
+        .patient_id
+        .as_deref()
+        .filter(|p| !p.contains('*') && !p.contains('?') && !q.fuzzy_matching);
+    let rows = state
+        .store
+        .query_series_rows(
+            QidoQuery::single_exact_uid(q.study_instance_uid.as_deref()),
+            q.exact_modality_filter(),
+            exact_pid,
+        )
+        .await?;
+    let filtered = filter_series(rows, &q);
+    let items: Vec<serde_json::Value> = filtered
+        .iter()
+        .map(|ser| format_series_qido_json(ser, &q.include_fields))
         .collect();
 
     Response::builder()
@@ -959,6 +993,80 @@ async fn qido_series(
         .header(CONTENT_TYPE, "application/dicom+json")
         .body(Body::from(serde_json::to_vec(&items).unwrap_or_default()))
         .map_err(|e| ApiError::BadRequest(e.to_string()))
+}
+
+async fn qido_all_series(
+    State(state): State<AppState>,
+    Query(pairs): Query<Vec<(String, String)>>,
+) -> Result<Response, ApiError> {
+    handle_qido_series(&state, None, pairs).await
+}
+
+async fn qido_study_series(
+    State(state): State<AppState>,
+    AxumPath(study): AxumPath<String>,
+    Query(pairs): Query<Vec<(String, String)>>,
+) -> Result<Response, ApiError> {
+    handle_qido_series(&state, Some(study), pairs).await
+}
+
+async fn handle_qido_instances(
+    state: &AppState,
+    study_override: Option<String>,
+    series_override: Option<String>,
+    pairs: Vec<(String, String)>,
+) -> Result<Response, ApiError> {
+    let mut q = QidoQuery::from_pairs(pairs).map_err(ApiError::BadRequest)?;
+    if let Some(st) = study_override {
+        q.study_instance_uid = Some(st);
+    }
+    if let Some(sr) = series_override {
+        q.series_instance_uid = Some(sr);
+    }
+    let rows = state
+        .store
+        .query_instances(
+            QidoQuery::single_exact_uid(q.study_instance_uid.as_deref()),
+            QidoQuery::single_exact_uid(q.series_instance_uid.as_deref()),
+            QidoQuery::single_exact_uid(q.sop_instance_uid.as_deref()),
+            QidoQuery::single_exact_uid(q.sop_class_uid.as_deref()),
+            q.instance_number,
+        )
+        .await?;
+    let filtered = filter_instances(rows, &q);
+    let items: Vec<serde_json::Value> = filtered
+        .iter()
+        .map(|inst| format_instance_qido_json(inst, &q.include_fields))
+        .collect();
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "application/dicom+json")
+        .body(Body::from(serde_json::to_vec(&items).unwrap_or_default()))
+        .map_err(|e| ApiError::BadRequest(e.to_string()))
+}
+
+async fn qido_all_instances(
+    State(state): State<AppState>,
+    Query(pairs): Query<Vec<(String, String)>>,
+) -> Result<Response, ApiError> {
+    handle_qido_instances(&state, None, None, pairs).await
+}
+
+async fn qido_study_instances(
+    State(state): State<AppState>,
+    AxumPath(study): AxumPath<String>,
+    Query(pairs): Query<Vec<(String, String)>>,
+) -> Result<Response, ApiError> {
+    handle_qido_instances(&state, Some(study), None, pairs).await
+}
+
+async fn qido_series_instances(
+    State(state): State<AppState>,
+    AxumPath((study, series)): AxumPath<(String, String)>,
+    Query(pairs): Query<Vec<(String, String)>>,
+) -> Result<Response, ApiError> {
+    handle_qido_instances(&state, Some(study), Some(series), pairs).await
 }
 
 async fn wado_series_metadata(

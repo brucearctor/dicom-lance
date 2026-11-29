@@ -18,6 +18,7 @@ use dicom_lance::codecs::{
 };
 use dicom_lance::deid::DeidConfig;
 use dicom_lance::dicom_ingest::IngestedSeries;
+use dicom_lance::dimse::{send_c_echo, send_c_store_part10_batch, serve_dimse_scp, DimseConfig, DimseError};
 use dicom_lance::embedding::{Embedder, HttpEmbedder};
 use dicom_lance::phantom::{
     generate_phantom_dicom_files, CT_DIM, CT_SEG_FRAMES, CT_SEG_SERIES_UID, CT_SERIES_UID,
@@ -1677,6 +1678,7 @@ async fn bearer_auth_cors_allowlist_and_directory_ingest_guard() {
             cors_origins: vec!["https://viewer.example.org".to_string()],
             allow_directory_ingest: false,
             deid: DeidConfig::default(),
+            ..Default::default()
         },
     );
 
@@ -2721,4 +2723,302 @@ async fn incremental_multi_batch_ingest_optimizes_indexes_and_preserves_knn() {
         .await
         .unwrap();
     assert_eq!(hits.len(), 5);
+}
+
+#[tokio::test]
+async fn dimse_c_echo_c_store_deid_and_strict_ae_end_to_end() {
+    // 1. Start DIMSE SCP on ephemeral TCP port
+    let tmp = TempDir::new().unwrap();
+    let store = Arc::new(DicomLanceStore::new(tmp.path()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let scp_addr = listener.local_addr().unwrap();
+    let scp_task = tokio::spawn(serve_dimse_scp(listener, store.clone(), DimseConfig::default()));
+
+    // C-ECHO verification
+    let echo_status = send_c_echo(scp_addr, "MODALITY_SCU", "DICOMLANCE").await.unwrap();
+    assert_eq!(echo_status, 0);
+
+    // Generate full CT + SR + 16-frame SEG + MR phantom .dcm files and push via C-STORE
+    let dcm_dir = tmp.path().join("dimse_phantoms");
+    let paths = generate_phantom_dicom_files(&dcm_dir).unwrap();
+    let mut raw_files = Vec::with_capacity(paths.len() + 1);
+    for p in &paths {
+        raw_files.push(std::fs::read(p).unwrap());
+    }
+
+    // Also build a compressed RLELossless CT slice pushed over DIMSE C-STORE
+    let rle_sop = "1.2.826.0.1.3680043.10.5432.7701.1.1";
+    let rle_study = "1.2.826.0.1.3680043.10.5432.7701";
+    let rle_series = "1.2.826.0.1.3680043.10.5432.7701.1";
+    let mut rle_pixels = Vec::with_capacity(32 * 32 * 2);
+    for i in 0..(32 * 32) {
+        let val = ((1024 + (i % 64)) as u16).to_le_bytes();
+        rle_pixels.extend_from_slice(&val);
+    }
+    let encoded_rle = encode_rle_lossless_frame(&rle_pixels, 32, 32, 1, 16).unwrap();
+    let mut rle_obj = InMemDicomObject::new_empty();
+    rle_obj.put_element(DataElement::new(tags::STUDY_INSTANCE_UID, VR::UI, PrimitiveValue::from(rle_study)));
+    rle_obj.put_element(DataElement::new(tags::SERIES_INSTANCE_UID, VR::UI, PrimitiveValue::from(rle_series)));
+    rle_obj.put_element(DataElement::new(tags::SOP_INSTANCE_UID, VR::UI, PrimitiveValue::from(rle_sop)));
+    rle_obj.put_element(DataElement::new(tags::SOP_CLASS_UID, VR::UI, PrimitiveValue::from(uids::CT_IMAGE_STORAGE)));
+    rle_obj.put_element(DataElement::new(tags::PATIENT_ID, VR::LO, PrimitiveValue::from("DIMSE-RLE")));
+    rle_obj.put_element(DataElement::new(tags::PATIENT_NAME, VR::PN, PrimitiveValue::from("Dimse^Compressed")));
+    rle_obj.put_element(DataElement::new(tags::MODALITY, VR::CS, PrimitiveValue::from("CT")));
+    rle_obj.put_element(DataElement::new(tags::SERIES_NUMBER, VR::IS, PrimitiveValue::from("1")));
+    rle_obj.put_element(DataElement::new(tags::INSTANCE_NUMBER, VR::IS, PrimitiveValue::from("1")));
+    rle_obj.put_element(DataElement::new(tags::ROWS, VR::US, PrimitiveValue::from(32u16)));
+    rle_obj.put_element(DataElement::new(tags::COLUMNS, VR::US, PrimitiveValue::from(32u16)));
+    rle_obj.put_element(DataElement::new(tags::SAMPLES_PER_PIXEL, VR::US, PrimitiveValue::from(1u16)));
+    rle_obj.put_element(DataElement::new(tags::PHOTOMETRIC_INTERPRETATION, VR::CS, PrimitiveValue::from("MONOCHROME2")));
+    rle_obj.put_element(DataElement::new(tags::BITS_ALLOCATED, VR::US, PrimitiveValue::from(16u16)));
+    rle_obj.put_element(DataElement::new(tags::BITS_STORED, VR::US, PrimitiveValue::from(12u16)));
+    rle_obj.put_element(DataElement::new(tags::HIGH_BIT, VR::US, PrimitiveValue::from(11u16)));
+    rle_obj.put_element(DataElement::new(tags::PIXEL_REPRESENTATION, VR::US, PrimitiveValue::from(0u16)));
+    rle_obj.put_element(DataElement::new_with_len(
+        tags::PIXEL_DATA,
+        VR::OB,
+        Length::UNDEFINED,
+        PixelFragmentSequence::new(vec![], vec![encoded_rle]),
+    ));
+    let rle_file = rle_obj
+        .with_meta(
+            FileMetaTableBuilder::new()
+                .transfer_syntax(uids::RLE_LOSSLESS)
+                .media_storage_sop_class_uid(uids::CT_IMAGE_STORAGE)
+                .media_storage_sop_instance_uid(rle_sop),
+        )
+        .unwrap();
+    let mut rle_bytes = Vec::new();
+    rle_file.write_all(&mut rle_bytes).unwrap();
+    raw_files.push(rle_bytes);
+
+    let refs: Vec<&[u8]> = raw_files.iter().map(Vec::as_slice).collect();
+    let statuses = send_c_store_part10_batch(scp_addr, "CT_SCANNER", "DICOMLANCE", &refs)
+        .await
+        .unwrap();
+    assert_eq!(statuses.len(), raw_files.len());
+    assert!(statuses.iter().all(|&s| s == 0), "expected all 0x0000 statuses, got {statuses:?}");
+
+    // Verify immediate queryability via HTTP Hybrid Search & pixel-exact WADO-RS
+    let app = build_router(store.clone(), None);
+    let search_hits = store
+        .search_series_with_mode(Some("spiculated nodule"), None, None, 10, SearchMode::Hybrid)
+        .await
+        .unwrap();
+    assert_eq!(search_hits[0].study_instance_uid, CT_STUDY_UID);
+
+    let wado_rle = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/dicomweb/studies/{rle_study}/series/{rle_series}/instances/{rle_sop}/frames/1"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wado_rle.status(), StatusCode::OK);
+    let rle_body = wado_rle.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(extract_multipart_part(&rle_body, "dicom-lance-boundary"), rle_pixels);
+
+    scp_task.abort();
+
+    // 2. Strict AE Title rejection + PS3.15 De-identification during DIMSE C-STORE
+    let tmp_strict = TempDir::new().unwrap();
+    let strict_store = Arc::new(DicomLanceStore::new(tmp_strict.path()));
+    let strict_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let strict_addr = strict_listener.local_addr().unwrap();
+    let strict_cfg = DimseConfig {
+        ae_title: "STRICT_PACS".to_string(),
+        strict_ae_title: true,
+        deid: DeidConfig {
+            enabled: true,
+            salt: "dimse-salt-test".to_string(),
+            ..DeidConfig::default()
+        },
+        ..DimseConfig::default()
+    };
+    let strict_task = tokio::spawn(serve_dimse_scp(strict_listener, strict_store.clone(), strict_cfg));
+
+    let rejected = send_c_echo(strict_addr, "SCU", "WRONG_AE").await;
+    assert!(matches!(
+        rejected,
+        Err(DimseError::Rejected { result: 1, reason: 7, .. })
+    ));
+
+    let single_dcm = [raw_files[0].as_slice()];
+    let ok_deid = send_c_store_part10_batch(strict_addr, "SCU", "STRICT_PACS", &single_dcm)
+        .await
+        .unwrap();
+    assert_eq!(ok_deid, vec![0]);
+
+    let anon_studies = strict_store.search_series(None, None, None, 10).await.unwrap();
+    assert_eq!(anon_studies.len(), 1);
+    assert_ne!(anon_studies[0].study_instance_uid, CT_STUDY_UID);
+    assert_ne!(anon_studies[0].patient_name, "Rivera^Elena");
+
+    strict_task.abort();
+}
+
+#[tokio::test]
+async fn qido_rs_full_hierarchy_filters_pagination_and_tags() {
+    let tmp = TempDir::new().unwrap();
+    let store = Arc::new(DicomLanceStore::new(tmp.path()));
+    seed_phantoms_into_store(&store).await.unwrap();
+
+    let cfg = ServerConfig {
+        dimse_ae_title: Some("DICOMLANCE".to_string()),
+        dimse_port: Some(11112),
+        ..ServerConfig::default()
+    };
+    let app = build_router_with_config(store.clone(), None, cfg);
+
+    // /api/stats exposes DIMSE telemetry
+    let stats_res = app
+        .clone()
+        .oneshot(Request::builder().uri("/api/stats").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(stats_res.status(), StatusCode::OK);
+    let stats_json: serde_json::Value =
+        serde_json::from_slice(&stats_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(stats_json["dimse_enabled"], true);
+    assert_eq!(stats_json["dimse_ae_title"], "DICOMLANCE");
+    assert_eq!(stats_json["dimse_port"], 11112);
+
+    // 1. /dicomweb/studies with tag + keyword wildcards, ModalitiesInStudy, StudyDate range & limit/offset
+    let st_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/dicomweb/studies?PatientName=rivera*&StudyDate=20200101-20301231&ModalitiesInStudy=CT")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_res.status(), StatusCode::OK);
+    let st_items: Vec<serde_json::Value> =
+        serde_json::from_slice(&st_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(st_items.len(), 1);
+    assert_eq!(st_items[0]["0020000D"]["Value"][0], CT_STUDY_UID);
+    assert_eq!(
+        st_items[0]["00081190"]["Value"][0],
+        format!("/dicomweb/studies/{CT_STUDY_UID}")
+    );
+
+    let paged_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/dicomweb/studies?limit=1&offset=1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let paged: Vec<serde_json::Value> =
+        serde_json::from_slice(&paged_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(paged.len(), 1);
+
+    // 2. /dicomweb/series across all studies with Modality=SEG & BodyPartExamined
+    let seg_series_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/dicomweb/series?Modality=SEG&BodyPartExamined=CHEST&includefield=00100010")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(seg_series_res.status(), StatusCode::OK);
+    let seg_series: Vec<serde_json::Value> = serde_json::from_slice(
+        &seg_series_res.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(seg_series.len(), 1);
+    assert_eq!(seg_series[0]["0020000E"]["Value"][0], CT_SEG_SERIES_UID);
+    assert_eq!(seg_series[0]["00100010"]["Value"][0]["Alphabetic"], "Rivera^Elena");
+
+    // 3. /dicomweb/studies/{study}/series?00080060=SR
+    let sr_series_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/dicomweb/studies/{CT_STUDY_UID}/series?00080060=SR"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sr_series_res.status(), StatusCode::OK);
+    let sr_series: Vec<serde_json::Value> = serde_json::from_slice(
+        &sr_series_res.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(sr_series.len(), 1);
+    assert_eq!(sr_series[0]["00080060"]["Value"][0], "SR");
+
+    // 4. /dicomweb/instances & study/series instance queries: InstanceNumber, SOPClassUID, multi-frame SEG aggregation
+    let slice23_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/dicomweb/studies/{CT_STUDY_UID}/series/{CT_SERIES_UID}/instances?InstanceNumber=23&includefield=all"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(slice23_res.status(), StatusCode::OK);
+    let slice23: Vec<serde_json::Value> = serde_json::from_slice(
+        &slice23_res.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(slice23.len(), 1);
+    assert_eq!(slice23[0]["00080018"]["Value"][0], format!("{CT_SERIES_UID}.23"));
+    assert_eq!(slice23[0]["00280008"]["Value"][0], 1);
+    assert_eq!(slice23[0]["00080060"]["Value"][0], "CT");
+    assert_eq!(slice23[0]["00100010"]["Value"][0]["Alphabetic"], "Rivera^Elena");
+
+    let seg_inst_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/dicomweb/instances?SOPClassUID={SEGMENTATION_STORAGE_UID}"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(seg_inst_res.status(), StatusCode::OK);
+    let seg_insts: Vec<serde_json::Value> = serde_json::from_slice(
+        &seg_inst_res.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(seg_insts.len(), 1);
+    assert_eq!(seg_insts[0]["00280008"]["Value"][0], CT_SEG_FRAMES);
+
+    let mr_inst_res = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/dicomweb/studies/{MR_STUDY_UID}/instances?limit=5&offset=2"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mr_inst_res.status(), StatusCode::OK);
+    let mr_insts: Vec<serde_json::Value> = serde_json::from_slice(
+        &mr_inst_res.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(mr_insts.len(), 5);
 }

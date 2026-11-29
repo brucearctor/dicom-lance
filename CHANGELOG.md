@@ -7,6 +7,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Added
+- **Async DIMSE `C-ECHO` / `C-STORE` SCP & SCU Helpers (`src/dimse.rs`, `src/main.rs`, `src/api.rs`)**:
+  - Implemented pure-Rust PS3.8 Upper Layer PDU + PS3.7 `DIMSE-C` codecs (`A-ASSOCIATE-RQ`/`AC`/`RJ`, `P-DATA-TF` multi-PDU streaming, `A-RELEASE`, `A-ABORT`), Group `0000` command encoding/decoding, and PS3.10 `build_part10_from_dimse_dataset` / `extract_dimse_dataset_from_part10` wrappers.
+  - Added `--dimse-port` (`DIMSE_PORT`), `--dimse-host` (`DIMSE_HOST`), `--dimse-ae-title` (`DIMSE_AE_TITLE`), and `--dimse-strict-ae` (`DIMSE_STRICT_AE`) CLI/env options, bounded concurrent associations, PS3.15 de-identification during `C-STORE`, `/api/stats` DIMSE telemetry, and `send_c_echo` / `send_c_store_part10_batch` SCU helpers.
+- **Full PS3.18 QIDO-RS Hierarchy (`src/qido.rs`, `src/store.rs`, `src/api.rs`)**:
+  - Added zero-pixel-I/O `query_series_rows` and `query_instances` store methods (deduplicating multi-frame SOP instances with `NumberOfFrames`) plus `/dicomweb/series`, `/dicomweb/instances`, and `/dicomweb/studies/{study}/instances` routes alongside enhanced `/dicomweb/studies` and `/dicomweb/studies/{study}/series`.
+  - Added DICOM tag & keyword query parsing (`PatientName`, `StudyDate` ranges, `ModalitiesInStudy`, `SOPClassUID`, `InstanceNumber`, UID lists), iterative linear-time wildcard/fuzzy matching, `includefield`, and `limit`/`offset` pagination.
 - **Streaming Multi-Frame WADO-RS Responses (`src/api.rs`, `src/store.rs`, `src/codecs.rs`)**:
   - Added `resolve_frame_handles` and `read_resolved_frame_chunk` in `DicomLanceStore` plus `validate_wado_transcode_params` and zero-copy `transcode_frame_bytes_for_wado` in `src/codecs.rs`.
   - Refactored `/dicomweb/.../frames/{frames}` (`wado_instance_frames`) to stream `multipart/related` chunks incrementally via `Body::from_stream` (`WADO_STREAM_CHUNK_FRAMES = 8`) while preserving upfront `404`/`406` validation and byte-identical multipart output.
@@ -17,7 +23,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - Extended `dicom-lance-bench` with `--compare-flat-files`, `--chunk-studies`, and `--multiframe-batch` (`2.07 ms` p50 TTFB on `16 MiB` `512x512` 32-frame streaming vs `3.99 ms` buffered baseline; `525.1x` fewer files at `10,240` frames and `3.5x–3.9x` faster `/frames-manifest` metadata scans).
   - Added `dicom_lance_embed.bench` (`--frames 2048 --dim 512`) comparing zero-copy `pylance` `take_blobs` (`17.18 ms` p50 batch / `1,855 fps`, `9` files) against SQLite WAL + flat `.raw` files (`13.43 ms` p50 warm-cache, `2,049` files).
 - **Tests**:
-  - Added Rust integration and unit tests for streaming multi-frame WADO-RS (`ExplicitVRLittleEndian`, `RLELossless`, `DeflatedImageFrame`, duplicate ordering, upfront `404`), `OptimizeOptions::append()` incremental ingest + KNN recall, IVF scaling helpers, flat-file comparison smoke check, and Python DataLoader benchmark smoke test.
+  - Added Hegel PBT properties and end-to-end integration tests for DIMSE `C-ECHO` / `C-STORE` (uncompressed, `RLELossless`, `strict_ae_title` rejection, and PS3.15 de-identification), full PS3.18 QIDO-RS filtering/pagination/wildcard invariants, streaming multi-frame WADO-RS (`ExplicitVRLittleEndian`, `RLELossless`, `DeflatedImageFrame`, duplicate ordering, upfront `404`), `OptimizeOptions::append()` incremental ingest + KNN recall, IVF scaling helpers, flat-file comparison smoke check, and Python DataLoader benchmark smoke test.
 
 ## [0.4.0] - 2026-11-27
 
