@@ -3883,3 +3883,143 @@ async fn lakehouse_time_travel_versions_and_cohort_export_end_to_end() {
         .unwrap();
     assert_eq!(missing_ver.status(), StatusCode::NOT_FOUND);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reembed_in_place_preserves_blob_v2_and_supports_study_scoping() {
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(DicomLanceStore::new(dir.path()));
+    seed_phantoms_into_store(&store).await.unwrap();
+
+    let nodule_sop = format!("{CT_SERIES_UID}.23");
+    let before_blob = store
+        .read_frame_blobs(CT_STUDY_UID, CT_SERIES_UID, &nodule_sop, &[1], None)
+        .await
+        .unwrap();
+    let before_stats = store.get_stats().await.unwrap();
+    assert_eq!(before_stats.blob_v2_kind_sample.as_deref(), Some("Packed"));
+
+    let metrics = Arc::new(AppMetrics::new());
+    let app = build_router_with_metrics(
+        Arc::clone(&store),
+        None,
+        ServerConfig::default(),
+        Arc::clone(&metrics),
+    );
+
+    // 1. Study-scoped re-embedding updates only CT study (CT + SR + SEG = 3 series, 80 frames)
+    let scoped_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/maintenance/reembed")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(
+                    "{{\"study_uid\":\"{CT_STUDY_UID}\",\"batch_size\":16}}"
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(scoped_res.status(), StatusCode::OK);
+    let scoped_json: serde_json::Value = serde_json::from_slice(
+        &scoped_res
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(scoped_json["embedder"], "local-multimodal-768");
+    assert_eq!(scoped_json["study_uid"], CT_STUDY_UID);
+    assert_eq!(scoped_json["series_reembedded"], 3);
+    assert_eq!(scoped_json["frames_reembedded"], CT_SLICES + CT_SEG_FRAMES);
+    assert!(
+        scoped_json["series_version"].as_u64().unwrap()
+            > before_stats.series_dataset.version
+    );
+    assert!(
+        scoped_json["frames_version"].as_u64().unwrap()
+            > before_stats.frames_dataset.version
+    );
+
+    // 2. Full catalog re-embedding (4 series, 128 frames) & byte-exact pixel Blob V2 preservation
+    let full_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/maintenance/reembed")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(full_res.status(), StatusCode::OK);
+    let full_json: serde_json::Value = serde_json::from_slice(
+        &full_res.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(full_json["series_reembedded"], 4);
+    assert_eq!(
+        full_json["frames_reembedded"],
+        CT_SLICES + CT_SEG_FRAMES + MR_SLICES
+    );
+
+    let after_stats = store.get_stats().await.unwrap();
+    assert_eq!(after_stats.blob_v2_kind_sample.as_deref(), Some("Packed"));
+    let after_blob = store
+        .read_frame_blobs(CT_STUDY_UID, CT_SERIES_UID, &nodule_sop, &[1], None)
+        .await
+        .unwrap();
+    assert_eq!(after_blob[0].bytes, before_blob[0].bytes);
+
+    let sim_hits = store
+        .find_similar_frames(CT_STUDY_UID, CT_SERIES_UID, &nodule_sop, 1, 5, false)
+        .await
+        .unwrap();
+    assert_eq!(sim_hits.len(), 5);
+    let search_hits = store
+        .search_series_with_mode(Some("spiculated"), None, None, 10, SearchMode::Hybrid)
+        .await
+        .unwrap();
+    assert!(!search_hits.is_empty());
+
+    // 3. Metrics & unknown study 404 check
+    let metrics_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(metrics_res.status(), StatusCode::OK);
+    let prom_body = String::from_utf8(
+        metrics_res
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(prom_body.contains("dicom_lance_reembeds_total 2"));
+
+    let missing_res = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/maintenance/reembed")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{\"study_uid\":\"1.2.3.99999\"}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_res.status(), StatusCode::NOT_FOUND);
+}

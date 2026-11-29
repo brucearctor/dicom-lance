@@ -26,6 +26,7 @@ dev = [
 
 [project.scripts]
 dicom-lance-embed = "dicom_lance_embed.cli:main"
+dicom-lance-export-onnx = "dicom_lance_embed.onnx_export:main"
 
 [build-system]
 requires = ["hatchling"]

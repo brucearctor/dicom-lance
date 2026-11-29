@@ -37,6 +37,7 @@ pub fn classify_http_route(path: &str) -> &'static str {
         "/api/export/frames" => "/api/export/frames",
         "/api/search" => "/api/search",
         "/api/maintenance/compact" => "/api/maintenance/compact",
+        "/api/maintenance/reembed" => "/api/maintenance/reembed",
         "/api/ingest/seed-phantoms" => "/api/ingest/seed-phantoms",
         "/api/ingest/upload" => "/api/ingest/upload",
         "/api/ingest/directory" => "/api/ingest/directory",
@@ -152,6 +153,7 @@ pub struct AppMetrics {
     wado_part10_bytes_total: AtomicU64,
     studies_deleted_total: AtomicU64,
     compactions_total: AtomicU64,
+    reembeds_total: AtomicU64,
     dimse_assoc_accepted_total: AtomicU64,
     dimse_assoc_rejected_total: AtomicU64,
     dimse_assoc_active: AtomicI64,
@@ -178,6 +180,7 @@ impl AppMetrics {
             wado_part10_bytes_total: AtomicU64::new(0),
             studies_deleted_total: AtomicU64::new(0),
             compactions_total: AtomicU64::new(0),
+            reembeds_total: AtomicU64::new(0),
             dimse_assoc_accepted_total: AtomicU64::new(0),
             dimse_assoc_rejected_total: AtomicU64::new(0),
             dimse_assoc_active: AtomicI64::new(0),
@@ -228,6 +231,10 @@ impl AppMetrics {
 
     pub fn record_compaction(&self) {
         self.compactions_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_reembed(&self) {
+        self.reembeds_total.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn record_dimse_rejected(&self) {
@@ -385,6 +392,17 @@ impl AppMetrics {
             out,
             "dicom_lance_compactions_total {}",
             self.compactions_total.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP dicom_lance_reembeds_total Total in-place Lance embedding recomputation runs."
+        );
+        let _ = writeln!(out, "# TYPE dicom_lance_reembeds_total counter");
+        let _ = writeln!(
+            out,
+            "dicom_lance_reembeds_total {}",
+            self.reembeds_total.load(Ordering::Relaxed)
         );
 
         let _ = writeln!(
@@ -608,5 +626,24 @@ pub fn audit_cohort_export(table: &str, format: &str, version: u64, rows: usize)
         version = version,
         rows = rows,
         "served cohort metadata export"
+    );
+}
+
+pub fn audit_reembed(
+    embedder: &str,
+    study_uid: Option<&str>,
+    series: usize,
+    frames: usize,
+    duration_ms: u64,
+) {
+    tracing::info!(
+        target: "audit",
+        event = "lance_reembed",
+        embedder = %embedder,
+        study_instance_uid = study_uid.unwrap_or("*"),
+        series = series,
+        frames = frames,
+        duration_ms = duration_ms,
+        "completed in-place Lance re-embedding without pixel blob rewrite"
     );
 }

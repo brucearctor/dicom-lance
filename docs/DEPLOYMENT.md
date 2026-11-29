@@ -87,11 +87,11 @@ curl -sf -X POST -H "Authorization: Bearer $API_TOKEN" \
 
 - **Metrics Covered**:
   - HTTP request counts & latency histogram (`dicom_lance_http_requests_total` with UID-free normalized route labels, `dicom_lance_http_request_duration_seconds_*`)
-  - Security & lifecycle counters (`dicom_lance_auth_failures_total`, `dicom_lance_ingested_series_total`, `dicom_lance_ingested_frames_total`, `dicom_lance_wado_streamed_bytes_total`, `dicom_lance_studies_deleted_total`, `dicom_lance_compactions_total`)
+  - Security & lifecycle counters (`dicom_lance_auth_failures_total`, `dicom_lance_ingested_series_total`, `dicom_lance_ingested_frames_total`, `dicom_lance_wado_streamed_bytes_total`, `dicom_lance_studies_deleted_total`, `dicom_lance_compactions_total`, `dicom_lance_reembeds_total`)
   - DIMSE SCP telemetry (`dicom_lance_dimse_associations_total`, `dicom_lance_dimse_associations_active`, `dicom_lance_dimse_commands_total`, `dicom_lance_dimse_c_get_instances_sent_total`)
   - Live Lance v2.2 gauges (`dicom_lance_dataset_rows`, `dicom_lance_dataset_fragments`, `dicom_lance_dataset_version`, `dicom_lance_dataset_cache_hits_total`)
 - **Authentication**: When `API_TOKEN` is set, `/metrics` requires `Authorization: Bearer <token>`. Configure Prometheus with `authorization: { type: Bearer, credentials_file: ... }`.
-- **Structured Audit Logs**: Security and lifecycle events (`auth_failure`, `directory_ingest_blocked`, `ingest`, `study_deleted`, `lance_compaction`, `dimse_association`, `dimse_command`) emit to the `tracing` target `"audit"` without logging PHI or raw tokens (`RUST_LOG=info,audit=info`).
+- **Structured Audit Logs**: Security and lifecycle events (`auth_failure`, `directory_ingest_blocked`, `ingest`, `study_deleted`, `lance_compaction`, `lance_reembed`, `dimse_association`, `dimse_command`) emit to the `tracing` target `"audit"` without logging PHI or raw tokens (`RUST_LOG=info,audit=info`).
 
 ---
 

@@ -37,7 +37,8 @@ use crate::export::{
 };
 use crate::metrics::{
     audit_auth_failure, audit_cohort_export, audit_compaction, audit_directory_ingest_blocked,
-    audit_ingest, audit_study_deleted, classify_http_route, AppMetrics, PROMETHEUS_CONTENT_TYPE,
+    audit_ingest, audit_reembed, audit_study_deleted, classify_http_route, AppMetrics,
+    PROMETHEUS_CONTENT_TYPE,
 };
 use crate::part10::{
     encode_reconstructed_part10, negotiate_wado_instance_accept, Part10TransferSyntax,
@@ -53,8 +54,8 @@ use crate::render::{
 };
 use crate::sr::{build_tid1500_measurement_sr, MeasurementSrRequest};
 use crate::store::{
-    DicomLanceStore, IngestReport, MaintenanceOptions, RenderedFrameBlob, ResolvedFrameHandle,
-    ResolvedInstanceHandle, SearchMode, StoreError, StoreStats, StudySummary,
+    DicomLanceStore, IngestReport, MaintenanceOptions, ReembedOptions, RenderedFrameBlob,
+    ResolvedFrameHandle, ResolvedInstanceHandle, SearchMode, StoreError, StoreStats, StudySummary,
 };
 
 const WADO_BOUNDARY: &str = "dicom-lance-boundary";
@@ -304,6 +305,12 @@ pub struct MaintenanceRequest {
     pub materialize_deletions_threshold: Option<f32>,
 }
 
+#[derive(Debug, Deserialize, Default)]
+pub struct ReembedRequest {
+    pub study_uid: Option<String>,
+    pub batch_size: Option<usize>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct ApiStatsResponse {
     #[serde(flatten)]
@@ -354,6 +361,7 @@ pub fn build_router_with_metrics(
         .route("/api/search", get(search_get).post(search_post))
         .route("/api/studies/{study}", delete(delete_study))
         .route("/api/maintenance/compact", post(compact_datasets))
+        .route("/api/maintenance/reembed", post(reembed_datasets))
         .route(
             "/api/studies/{study}/series/{series}/frames-manifest",
             get(get_frames_manifest),
@@ -680,6 +688,28 @@ async fn compact_datasets(
         report.series.version,
         report.frames.version,
         report.series.bytes_removed + report.frames.bytes_removed,
+    );
+    Ok(Json(report))
+}
+
+async fn reembed_datasets(
+    State(state): State<AppState>,
+    body: Option<Json<ReembedRequest>>,
+) -> Result<impl IntoResponse, ApiError> {
+    let defaults = ReembedOptions::default();
+    let req = body.map(|Json(v)| v).unwrap_or_default();
+    let opts = ReembedOptions {
+        study_uid: req.study_uid,
+        batch_size: req.batch_size.unwrap_or(defaults.batch_size).clamp(1, 256),
+    };
+    let report = state.store.reembed_datasets(&opts).await?;
+    state.metrics.record_reembed();
+    audit_reembed(
+        &report.embedder,
+        report.study_uid.as_deref(),
+        report.series_reembedded,
+        report.frames_reembedded,
+        report.duration_ms,
     );
     Ok(Json(report))
 }

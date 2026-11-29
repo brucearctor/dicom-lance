@@ -7,6 +7,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Added
+- **Live In-Place Lance Re-Embedding API & CPU ONNX Export CLI (`src/store.rs`, `src/api.rs`, `src/metrics.rs`, `examples/pylance-embeddings/`)**:
+  - Added `DicomLanceStore::reembed_datasets` and `POST /api/maintenance/reembed` supporting full-catalog or per-study (`study_uid`) embedding recomputation via `drop_columns` + `add_columns(BatchUDF)` without rewriting `BlobKind::Packed` `pixel_frame_blob` sidecars, rebuilding vector/FTS indexes and updating live cached handles atomically.
+  - Added `dicom_lance_reembeds_total` Prometheus counter and structured `"audit"` event `"lance_reembed"` in `src/metrics.rs`.
+  - Added CPU-only `dicom-lance-export-onnx` CLI (`onnx_export.py`) in `dicom-lance-embed` to export OpenCLIP / BioMedCLIP vision & text ONNX graphs and `tokenizer.json` (with optional INT8 quantization) for `--features onnx` + `/api/maintenance/reembed`.
 - **Optional CPU ONNX Runtime Vision & Multimodal Embedder (`--features onnx`, `src/onnx_embed.rs`, `src/main.rs`)**:
   - Added optional `--features onnx` powered by `ort 2.0.0-rc.15` (`load-dynamic`, `ORT_DYLIB_PATH` / `--onnx-dylib`) and `tokenizers 0.22` (`fancy-regex`, zero C++ regex dependencies) with zero compile-time/runtime footprint on default builds.
   - Supports CPU-only vision models (`--onnx-vision-model` / `ONNX_VISION_MODEL`, e.g., BioMedCLIP, SigLIP, DINOv2) via DICOM VOI windowing + `MONOCHROME1` inversion + bilinear NCHW RGB preprocessing (`clip` / `imagenet` / `zero-one` presets), exact cosine-preserving padding (`<= 768-d`) and deterministic Rademacher projection (`> 768-d`), and optional multimodal text encoding (`--onnx-text-model` + `--onnx-tokenizer`).

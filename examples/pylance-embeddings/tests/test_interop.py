@@ -424,3 +424,43 @@ def test_time_travel_and_cohort_manifest_interop(tmp_path: Path) -> None:
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=5)
+
+
+def test_onnx_export_cli_parser_and_optional_dep_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import builtins
+
+    from dicom_lance_embed.onnx_export import (
+        DEFAULT_BIOMEDCLIP_MODEL,
+        build_export_parser,
+        export_biomedclip_to_onnx,
+    )
+
+    parser = build_export_parser()
+    args = parser.parse_args([])
+    assert args.model == DEFAULT_BIOMEDCLIP_MODEL
+    assert args.image_size == 224
+    assert args.opset == 17
+    assert args.quantize_int8 is False
+
+    custom = parser.parse_args(
+        ["--output-dir", str(tmp_path), "--image-size", "256", "--opset", "18", "--quantize-int8"]
+    )
+    assert custom.image_size == 256
+    assert custom.opset == 18
+    assert custom.quantize_int8 is True
+
+    with pytest.raises(ValueError, match="image_size"):
+        export_biomedclip_to_onnx(DEFAULT_BIOMEDCLIP_MODEL, tmp_path, image_size=4)
+    with pytest.raises(ValueError, match="opset"):
+        export_biomedclip_to_onnx(DEFAULT_BIOMEDCLIP_MODEL, tmp_path, opset=12)
+
+    orig_import = builtins.__import__
+
+    def _missing_torch(name: str, *a: object, **kw: object) -> object:
+        if name in ("torch", "open_clip"):
+            raise ImportError(f"simulated missing {name}")
+        return orig_import(name, *a, **kw)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(builtins, "__import__", _missing_torch)
+    with pytest.raises(ImportError, match="uv sync --extra biomedclip"):
+        export_biomedclip_to_onnx(DEFAULT_BIOMEDCLIP_MODEL, tmp_path)

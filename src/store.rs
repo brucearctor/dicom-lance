@@ -4,14 +4,19 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use arrow_array::builder::{FixedSizeListBuilder, Float32Builder};
 use arrow_array::cast::AsArray;
-use arrow_array::types::{Float32Type, Float64Type, Int32Type, UInt64Type};
+use arrow_array::types::{Float32Type, Float64Type, Int32Type, Int64Type, UInt64Type};
 use arrow_array::{Array, Float32Array, RecordBatch, RecordBatchIterator};
+use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use futures::TryStreamExt;
 use lance::dataset::builder::DatasetBuilder;
 use lance::dataset::cleanup::CleanupPolicyBuilder;
 use lance::dataset::optimize::{compact_files, CompactionOptions};
-use lance::dataset::{MergeInsertBuilder, WhenMatched, WhenNotMatched, WriteMode, WriteParams};
+use lance::dataset::{
+    BatchUDF, MergeInsertBuilder, NewColumnTransform, WhenMatched, WhenNotMatched, WriteMode,
+    WriteParams,
+};
 use lance::index::vector::VectorIndexParams;
 use lance::index::DatasetIndexExt;
 use lance::Dataset;
@@ -28,7 +33,9 @@ use tokio::sync::{Mutex, RwLock};
 use crate::dicom_ingest::IngestedSeries;
 use crate::embedding::{rrf_fuse, EmbedError, Embedder, LocalMultimodalEmbedder};
 use crate::part10::InstanceReconstructionInput;
-use crate::schema::{build_frames_batch, build_series_batch, SchemaError};
+use crate::schema::{
+    build_frames_batch, build_series_batch, FrameRecord, SchemaError, SeriesRecord, EMBEDDING_DIM,
+};
 use crate::seg::{parse_segmentation_from_dicom_json, SegmentationMetadata, SEGMENTATION_STORAGE_UID};
 
 const SERIES_TABLE: &str = "dicom_series.lance";
@@ -519,6 +526,34 @@ pub struct DatasetMaintenanceStats {
 pub struct MaintenanceReport {
     pub series: DatasetMaintenanceStats,
     pub frames: DatasetMaintenanceStats,
+}
+
+/// Options for live in-place Lance embedding recomputation without rewriting `Blob V2` sidecars.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReembedOptions {
+    pub study_uid: Option<String>,
+    pub batch_size: usize,
+}
+
+impl Default for ReembedOptions {
+    fn default() -> Self {
+        Self {
+            study_uid: None,
+            batch_size: 32,
+        }
+    }
+}
+
+/// Summary of an in-place embedding recomputation (`POST /api/maintenance/reembed`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReembedReport {
+    pub embedder: String,
+    pub study_uid: Option<String>,
+    pub series_reembedded: usize,
+    pub frames_reembedded: usize,
+    pub series_version: u64,
+    pub frames_version: u64,
+    pub duration_ms: u64,
 }
 
 pub fn validate_sql_literal(value: &str, field: &str) -> Result<String, StoreError> {
@@ -2942,6 +2977,493 @@ impl DicomLanceStore {
             .maintain_dataset(&self.frames_uri(), &self.frames_cache, false, opts)
             .await?;
         Ok(MaintenanceReport { series, frames })
+    }
+
+    async fn replace_embedding_column(
+        ds: &mut Dataset,
+        column_name: &str,
+        anchor_column: &str,
+        embeddings_by_rowid: Arc<HashMap<u64, Vec<f32>>>,
+    ) -> Result<(), StoreError> {
+        if ds.schema().field(column_name).is_some() {
+            ds.drop_columns(&[column_name]).await?;
+        }
+        let field = ArrowField::new(
+            column_name,
+            DataType::FixedSizeList(
+                Arc::new(ArrowField::new("item", DataType::Float32, true)),
+                EMBEDDING_DIM,
+            ),
+            true,
+        );
+        let output_schema = Arc::new(ArrowSchema::new(vec![field]));
+        let lookup = Arc::clone(&embeddings_by_rowid);
+        let mapper_schema = Arc::clone(&output_schema);
+        let udf = BatchUDF {
+            mapper: Box::new(move |batch: &RecordBatch| {
+                let row_ids = batch[ROW_ID].as_primitive::<UInt64Type>();
+                let mut builder = FixedSizeListBuilder::new(Float32Builder::new(), EMBEDDING_DIM);
+                for idx in 0..row_ids.len() {
+                    let rid = row_ids.value(idx);
+                    if let Some(vec) = lookup.get(&rid) {
+                        if vec.len() == EMBEDDING_DIM as usize {
+                            for &val in vec {
+                                builder.values().append_value(val);
+                            }
+                            builder.append(true);
+                        } else {
+                            for _ in 0..EMBEDDING_DIM {
+                                builder.values().append_null();
+                            }
+                            builder.append(false);
+                        }
+                    } else {
+                        for _ in 0..EMBEDDING_DIM {
+                            builder.values().append_null();
+                        }
+                        builder.append(false);
+                    }
+                }
+                let arr: Arc<dyn Array> = Arc::new(builder.finish());
+                RecordBatch::try_new(Arc::clone(&mapper_schema), vec![arr])
+                    .map_err(lance::Error::from)
+            }),
+            output_schema,
+            result_checkpoint: None,
+        };
+        ds.add_columns(
+            NewColumnTransform::BatchUDF(udf),
+            Some(vec![anchor_column.to_string(), ROW_ID.to_string()]),
+            None,
+        )
+        .await?;
+        Ok(())
+    }
+
+    fn extract_fixed_f32_row(col: Option<&Arc<dyn Array>>, row_idx: usize) -> Option<Vec<f32>> {
+        let arr = col?.as_fixed_size_list_opt()?;
+        if !arr.is_valid(row_idx) {
+            return None;
+        }
+        let inner = arr.value(row_idx);
+        let f32s = inner.as_primitive_opt::<Float32Type>()?;
+        Some(f32s.values().to_vec())
+    }
+
+    fn extract_iop_row(col: Option<&Arc<dyn Array>>, row_idx: usize) -> [f64; 6] {
+        let mut out = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let Some(fsl) = col.and_then(|c| c.as_fixed_size_list_opt()) else {
+            return out;
+        };
+        if !fsl.is_valid(row_idx) {
+            return out;
+        }
+        let inner = fsl.value(row_idx);
+        if let Some(vals) = inner.as_primitive_opt::<Float64Type>() {
+            for (dst, &src) in out.iter_mut().zip(vals.values().iter()) {
+                *dst = src;
+            }
+        }
+        out
+    }
+
+    /// Recomputes `frame_embedding` and `series_embedding` in place using the active `Embedder`
+    /// without rewriting out-of-line `Blob V2` (`pixel_frame_blob`) sidecar files.
+    pub async fn reembed_datasets(
+        &self,
+        opts: &ReembedOptions,
+    ) -> Result<ReembedReport, StoreError> {
+        let started = std::time::Instant::now();
+        let target_study = match opts.study_uid.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        {
+            Some(raw) => Some(validate_sql_literal(raw, "study_instance_uid")?),
+            None => None,
+        };
+        let batch_size = opts.batch_size.clamp(1, 256);
+
+        let _guard = self.write_lock.lock().await;
+
+        let Some(mut series_ds) = self.open_opt(&self.series_uri()).await? else {
+            if let Some(st) = target_study {
+                return Err(StoreError::NotFound(format!("study not found: {st}")));
+            }
+            return Ok(ReembedReport {
+                embedder: self.embedder.name().to_string(),
+                study_uid: None,
+                series_reembedded: 0,
+                frames_reembedded: 0,
+                series_version: 0,
+                frames_version: 0,
+                duration_ms: started.elapsed().as_millis() as u64,
+            });
+        };
+
+        let series_rows_total = series_ds.count_rows(None).await?;
+        if series_rows_total == 0 {
+            if let Some(st) = target_study {
+                return Err(StoreError::NotFound(format!("study not found: {st}")));
+            }
+            return Ok(ReembedReport {
+                embedder: self.embedder.name().to_string(),
+                study_uid: None,
+                series_reembedded: 0,
+                frames_reembedded: 0,
+                series_version: series_ds.version().version,
+                frames_version: 0,
+                duration_ms: started.elapsed().as_millis() as u64,
+            });
+        }
+
+        let has_series_emb = series_ds.schema().field("series_embedding").is_some();
+        let mut s_proj = vec![
+            "study_instance_uid",
+            "series_instance_uid",
+            "patient_id",
+            "patient_name",
+            "accession_number",
+            "study_date",
+            "study_description",
+            "modality",
+            "body_part_examined",
+            "series_number",
+            "series_description",
+            "instance_count",
+            "frame_count",
+            "rows",
+            "columns",
+            "spacing_x_mm",
+            "spacing_y_mm",
+            "spacing_z_mm",
+            "window_center_default",
+            "window_width_default",
+            "is_volumetric",
+            "sr_text",
+            "searchable_text",
+            "updated_at_micros",
+        ];
+        if has_series_emb {
+            s_proj.push("series_embedding");
+        }
+        let mut s_scan = series_ds.scan();
+        s_scan.with_row_id();
+        s_scan.project(&s_proj)?;
+        let s_batches: Vec<RecordBatch> = s_scan.try_into_stream().await?.try_collect().await?;
+
+        let mut series_entries: Vec<(u64, SeriesRecord, Option<Vec<f32>>)> = Vec::new();
+        let mut series_text_map: HashMap<(String, String), String> = HashMap::new();
+        let mut target_series_count = 0usize;
+
+        for batch in &s_batches {
+            let rids = batch[ROW_ID].as_primitive::<UInt64Type>();
+            let studies = batch["study_instance_uid"].as_string::<i32>();
+            let series_uids = batch["series_instance_uid"].as_string::<i32>();
+            let patient_ids = batch["patient_id"].as_string::<i32>();
+            let patient_names = batch["patient_name"].as_string::<i32>();
+            let accessions = batch["accession_number"].as_string::<i32>();
+            let study_dates = batch["study_date"].as_string::<i32>();
+            let study_descs = batch["study_description"].as_string::<i32>();
+            let modalities = batch["modality"].as_string::<i32>();
+            let body_parts = batch["body_part_examined"].as_string::<i32>();
+            let series_nums = batch["series_number"].as_primitive::<Int32Type>();
+            let series_descs = batch["series_description"].as_string::<i32>();
+            let inst_counts = batch["instance_count"].as_primitive::<Int32Type>();
+            let frame_counts = batch["frame_count"].as_primitive::<Int32Type>();
+            let rows_col = batch["rows"].as_primitive::<Int32Type>();
+            let cols_col = batch["columns"].as_primitive::<Int32Type>();
+            let sp_xs = batch["spacing_x_mm"].as_primitive::<Float64Type>();
+            let sp_ys = batch["spacing_y_mm"].as_primitive::<Float64Type>();
+            let sp_zs = batch["spacing_z_mm"].as_primitive::<Float64Type>();
+            let wcs = batch["window_center_default"].as_primitive::<Float64Type>();
+            let wws = batch["window_width_default"].as_primitive::<Float64Type>();
+            let is_vols = batch["is_volumetric"].as_boolean();
+            let sr_texts = batch["sr_text"].as_string::<i32>();
+            let search_texts = batch["searchable_text"].as_string::<i32>();
+            let updated_ats = batch["updated_at_micros"].as_primitive::<Int64Type>();
+            let emb_col = batch.column_by_name("series_embedding");
+
+            for i in 0..batch.num_rows() {
+                let st = studies.value(i).to_string();
+                let sr = series_uids.value(i).to_string();
+                let searchable = search_texts.value(i).to_string();
+                if target_study.as_deref().is_none_or(|t| t == st) {
+                    target_series_count += 1;
+                }
+                series_text_map.insert((st.clone(), sr.clone()), searchable.clone());
+                let existing_emb = Self::extract_fixed_f32_row(emb_col, i);
+                let rec = SeriesRecord {
+                    study_instance_uid: st,
+                    series_instance_uid: sr,
+                    patient_id: patient_ids.value(i).to_string(),
+                    patient_name: patient_names.value(i).to_string(),
+                    accession_number: accessions.value(i).to_string(),
+                    study_date: study_dates.value(i).to_string(),
+                    study_description: study_descs.value(i).to_string(),
+                    modality: modalities.value(i).to_string(),
+                    body_part_examined: body_parts.value(i).to_string(),
+                    series_number: series_nums.value(i),
+                    series_description: series_descs.value(i).to_string(),
+                    instance_count: inst_counts.value(i),
+                    frame_count: frame_counts.value(i),
+                    rows: rows_col.value(i),
+                    columns: cols_col.value(i),
+                    spacing_x_mm: sp_xs.value(i),
+                    spacing_y_mm: sp_ys.value(i),
+                    spacing_z_mm: sp_zs.value(i),
+                    window_center_default: wcs.value(i),
+                    window_width_default: wws.value(i),
+                    is_volumetric: is_vols.value(i),
+                    sr_text: sr_texts.value(i).to_string(),
+                    searchable_text: searchable,
+                    series_embedding: None,
+                    thumbnail_png: None,
+                    updated_at_micros: updated_ats.value(i),
+                };
+                series_entries.push((rids.value(i), rec, existing_emb));
+            }
+        }
+
+        if let Some(st) = target_study.as_deref() {
+            if target_series_count == 0 {
+                return Err(StoreError::NotFound(format!("study not found: {st}")));
+            }
+        }
+
+        let mut frames_reembedded = 0usize;
+        let mut frames_version = 0u64;
+        let mut sampled_frames_by_series: HashMap<(String, String), Vec<FrameRecord>> =
+            HashMap::new();
+
+        if let Some(frames_ds) = self.open_opt(&self.frames_uri()).await? {
+            if frames_ds.count_rows(None).await? > 0 {
+                let has_frame_emb = frames_ds.schema().field("frame_embedding").is_some();
+                let mut f_proj = vec![
+                    "study_instance_uid",
+                    "series_instance_uid",
+                    "sop_instance_uid",
+                    "sop_class_uid",
+                    "instance_number",
+                    "frame_number",
+                    "slice_sort_index",
+                    "rows",
+                    "columns",
+                    "samples_per_pixel",
+                    "bits_allocated",
+                    "bits_stored",
+                    "high_bit",
+                    "pixel_representation",
+                    "photometric_interpretation",
+                    "transfer_syntax_uid",
+                    "rescale_slope",
+                    "rescale_intercept",
+                    "window_center",
+                    "window_width",
+                    "slice_location",
+                    "slice_thickness",
+                    "pixel_spacing_row_mm",
+                    "pixel_spacing_col_mm",
+                    "ipp_x",
+                    "ipp_y",
+                    "ipp_z",
+                    "iop",
+                ];
+                if has_frame_emb {
+                    f_proj.push("frame_embedding");
+                }
+                let mut f_scan = frames_ds.scan();
+                f_scan.with_row_id();
+                f_scan.project(&f_proj)?;
+                let f_batches: Vec<RecordBatch> =
+                    f_scan.try_into_stream().await?.try_collect().await?;
+
+                let mut frame_vecs_by_rowid: HashMap<u64, Vec<f32>> = HashMap::new();
+                let mut target_frames: Vec<(u64, FrameRecord)> = Vec::new();
+                let mut target_counts_by_series: HashMap<(String, String), usize> = HashMap::new();
+
+                for batch in &f_batches {
+                    let rids = batch[ROW_ID].as_primitive::<UInt64Type>();
+                    let studies = batch["study_instance_uid"].as_string::<i32>();
+                    let series_uids = batch["series_instance_uid"].as_string::<i32>();
+                    let sops = batch["sop_instance_uid"].as_string::<i32>();
+                    let sop_classes = batch["sop_class_uid"].as_string::<i32>();
+                    let inst_nums = batch["instance_number"].as_primitive::<Int32Type>();
+                    let fnums = batch["frame_number"].as_primitive::<Int32Type>();
+                    let sort_idxs = batch["slice_sort_index"].as_primitive::<Int32Type>();
+                    let rows_col = batch["rows"].as_primitive::<Int32Type>();
+                    let cols_col = batch["columns"].as_primitive::<Int32Type>();
+                    let spps = batch["samples_per_pixel"].as_primitive::<Int32Type>();
+                    let bits_allocs = batch["bits_allocated"].as_primitive::<Int32Type>();
+                    let bits_storeds = batch["bits_stored"].as_primitive::<Int32Type>();
+                    let high_bits = batch["high_bit"].as_primitive::<Int32Type>();
+                    let pix_reps = batch["pixel_representation"].as_primitive::<Int32Type>();
+                    let photos = batch["photometric_interpretation"].as_string::<i32>();
+                    let ts_uids = batch["transfer_syntax_uid"].as_string::<i32>();
+                    let slopes = batch["rescale_slope"].as_primitive::<Float64Type>();
+                    let intercepts = batch["rescale_intercept"].as_primitive::<Float64Type>();
+                    let wcs = batch["window_center"].as_primitive::<Float64Type>();
+                    let wws = batch["window_width"].as_primitive::<Float64Type>();
+                    let slocs = batch["slice_location"].as_primitive::<Float64Type>();
+                    let sthicks = batch["slice_thickness"].as_primitive::<Float64Type>();
+                    let sp_rows = batch["pixel_spacing_row_mm"].as_primitive::<Float64Type>();
+                    let sp_cols = batch["pixel_spacing_col_mm"].as_primitive::<Float64Type>();
+                    let ipp_xs = batch["ipp_x"].as_primitive::<Float64Type>();
+                    let ipp_ys = batch["ipp_y"].as_primitive::<Float64Type>();
+                    let ipp_zs = batch["ipp_z"].as_primitive::<Float64Type>();
+                    let iop_col = batch.column_by_name("iop");
+                    let emb_col = batch.column_by_name("frame_embedding");
+
+                    for i in 0..batch.num_rows() {
+                        let rid = rids.value(i);
+                        let st = studies.value(i).to_string();
+                        if target_study.as_deref().is_some_and(|t| t != st) {
+                            if let Some(existing) = Self::extract_fixed_f32_row(emb_col, i) {
+                                frame_vecs_by_rowid.insert(rid, existing);
+                            }
+                            continue;
+                        }
+                        let sr = series_uids.value(i).to_string();
+                        *target_counts_by_series
+                            .entry((st.clone(), sr.clone()))
+                            .or_insert(0) += 1;
+                        let rec = FrameRecord {
+                            study_instance_uid: st,
+                            series_instance_uid: sr,
+                            sop_instance_uid: sops.value(i).to_string(),
+                            sop_class_uid: sop_classes.value(i).to_string(),
+                            instance_number: inst_nums.value(i),
+                            frame_number: fnums.value(i),
+                            slice_sort_index: sort_idxs.value(i),
+                            rows: rows_col.value(i),
+                            columns: cols_col.value(i),
+                            samples_per_pixel: spps.value(i),
+                            bits_allocated: bits_allocs.value(i),
+                            bits_stored: bits_storeds.value(i),
+                            high_bit: high_bits.value(i),
+                            pixel_representation: pix_reps.value(i),
+                            photometric_interpretation: photos.value(i).to_string(),
+                            transfer_syntax_uid: ts_uids.value(i).to_string(),
+                            rescale_slope: slopes.value(i),
+                            rescale_intercept: intercepts.value(i),
+                            window_center: wcs.value(i),
+                            window_width: wws.value(i),
+                            slice_location: slocs.value(i),
+                            slice_thickness: sthicks.value(i),
+                            pixel_spacing_row_mm: sp_rows.value(i),
+                            pixel_spacing_col_mm: sp_cols.value(i),
+                            ipp_x: ipp_xs.value(i),
+                            ipp_y: ipp_ys.value(i),
+                            ipp_z: ipp_zs.value(i),
+                            iop: Self::extract_iop_row(iop_col, i),
+                            dicom_json_header: String::new(),
+                            frame_embedding: None,
+                            pixel_bytes: Vec::new(),
+                        };
+                        target_frames.push((rid, rec));
+                    }
+                }
+
+                let frames_arc = Arc::new(frames_ds);
+                let mut seen_by_series: HashMap<(String, String), usize> = HashMap::new();
+                for chunk in target_frames.chunks_mut(batch_size) {
+                    let row_ids: Vec<u64> = chunk.iter().map(|(rid, _)| *rid).collect();
+                    let blobs = frames_arc.take_blobs(&row_ids, "pixel_frame_blob").await?;
+                    for ((rid, frame), blob_opt) in chunk.iter_mut().zip(blobs) {
+                        if let Some(blob) = blob_opt {
+                            frame.pixel_bytes = blob.read().await?.to_vec();
+                        }
+                        let key = (
+                            frame.study_instance_uid.clone(),
+                            frame.series_instance_uid.clone(),
+                        );
+                        let series_text =
+                            series_text_map.get(&key).map(String::as_str).unwrap_or("");
+                        let vec = self.embedder.embed_frame(frame, series_text).await?;
+                        frame_vecs_by_rowid.insert(*rid, vec);
+                        frames_reembedded += 1;
+
+                        let total_in_series =
+                            target_counts_by_series.get(&key).copied().unwrap_or(1);
+                        let idx_in_series = *seen_by_series
+                            .entry(key.clone())
+                            .and_modify(|c| *c += 1)
+                            .or_insert(0);
+                        let step = (total_in_series / 8).max(1);
+                        let bucket = sampled_frames_by_series.entry(key).or_default();
+                        if bucket.len() < 8 && idx_in_series.is_multiple_of(step) {
+                            bucket.push(frame.clone());
+                        } else {
+                            frame.pixel_bytes.clear();
+                            frame.pixel_bytes.shrink_to(0);
+                        }
+                    }
+                }
+                let mut frames_ds = Arc::try_unwrap(frames_arc).map_err(|_| {
+                    StoreError::Io(std::io::Error::other(
+                        "unexpected outstanding reference to frames dataset",
+                    ))
+                })?;
+
+                if frames_reembedded > 0 {
+                    Self::replace_embedding_column(
+                        &mut frames_ds,
+                        "frame_embedding",
+                        "sop_instance_uid",
+                        Arc::new(frame_vecs_by_rowid),
+                    )
+                    .await?;
+                    Self::ensure_frames_indexes(&mut frames_ds, true).await?;
+                }
+                frames_version = frames_ds.version().version;
+                *self.frames_cache.write().await = Some(Arc::new(frames_ds));
+            }
+        }
+
+        let mut series_vecs_by_rowid: HashMap<u64, Vec<f32>> = HashMap::new();
+        let mut series_reembedded = 0usize;
+        for (rid, rec, existing_emb) in &series_entries {
+            if target_study
+                .as_deref()
+                .is_some_and(|t| t != rec.study_instance_uid)
+            {
+                if let Some(existing) = existing_emb {
+                    series_vecs_by_rowid.insert(*rid, existing.clone());
+                }
+                continue;
+            }
+            let key = (
+                rec.study_instance_uid.clone(),
+                rec.series_instance_uid.clone(),
+            );
+            let sampled = sampled_frames_by_series
+                .get(&key)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let vec = self.embedder.embed_series(rec, sampled).await?;
+            series_vecs_by_rowid.insert(*rid, vec);
+            series_reembedded += 1;
+        }
+
+        if series_reembedded > 0 {
+            Self::replace_embedding_column(
+                &mut series_ds,
+                "series_embedding",
+                "series_instance_uid",
+                Arc::new(series_vecs_by_rowid),
+            )
+            .await?;
+            Self::ensure_series_indexes(&mut series_ds, true).await?;
+        }
+        let series_version = series_ds.version().version;
+        *self.series_cache.write().await = Some(Arc::new(series_ds));
+
+        Ok(ReembedReport {
+            embedder: self.embedder.name().to_string(),
+            study_uid: target_study,
+            series_reembedded,
+            frames_reembedded,
+            series_version,
+            frames_version,
+            duration_ms: started.elapsed().as_millis() as u64,
+        })
     }
 }
 

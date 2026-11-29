@@ -31,6 +31,11 @@ uv run python -m dicom_lance_embed.bench --frames 2048 --dim 512 --batch-size 32
    ```bash
    uv sync --extra biomedclip
    uv run dicom-lance-embed --backend biomedclip --device cpu --data-dir ../../data --reload-url http://127.0.0.1:8090
+
+   # Or export BioMedCLIP vision/text ONNX + tokenizer once for pure-Rust `dicom-lance --features onnx`,
+   # then migrate an existing store in-place without rewriting Blob V2 pixels via:
+   # curl -sf -X POST http://127.0.0.1:8090/api/maintenance/reembed | jq
+   uv run dicom-lance-export-onnx --output-dir ../../models/biomedclip-onnx --quantize-int8
    ```
 
 ## How It Works

@@ -3,12 +3,13 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use dicom_lance::api::seed_phantoms_into_store;
 use dicom_lance::dicom_ingest::parse_dicom_instances;
 use dicom_lance::embedding::Embedder;
 use dicom_lance::onnx_embed::{OnnxEmbedder, OnnxEmbedderConfig};
 use dicom_lance::phantom::generate_phantom_dicom_files;
 use dicom_lance::schema::EMBEDDING_DIM;
-use dicom_lance::store::{DicomLanceStore, SearchMode};
+use dicom_lance::store::{DicomLanceStore, ReembedOptions, SearchMode};
 
 fn encode_varint(mut v: u64, out: &mut Vec<u8>) {
     loop {
@@ -446,4 +447,74 @@ async fn onnx_runtime_vision_and_multimodal_store_end_to_end() {
     assert!(vec_hits_m
         .iter()
         .all(|s| s.max_score.unwrap_or(0.0).is_finite()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn onnx_reembed_migrates_existing_local_store_in_place() {
+    if !has_loadable_ort_library() {
+        if std::env::var("ORT_REQUIRE_RUNTIME").as_deref() == Ok("1") {
+            panic!("ORT_REQUIRE_RUNTIME=1 is set but no loadable libonnxruntime shared library was found");
+        }
+        eprintln!("skipping live ONNX re-embed test (set ORT_DYLIB_PATH or install libonnxruntime)");
+        return;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store_path = tmp.path().join("migrated_store");
+
+    // 1. Ingest with default local-multimodal-768 embedder
+    {
+        let initial_store = DicomLanceStore::new(&store_path);
+        seed_phantoms_into_store(&initial_store).await.unwrap();
+        assert_eq!(initial_store.embedder_name(), "local-multimodal-768");
+    }
+
+    // 2. Reopen same storage root with CPU ONNX multimodal embedder and re-embed in place
+    let vision_onnx = build_synthetic_vision_onnx(EMBEDDING_DIM as usize);
+    let text_onnx = build_synthetic_text_onnx(32, EMBEDDING_DIM as usize);
+    let tok_json = minimal_wordpiece_tokenizer_json();
+    let cfg = OnnxEmbedderConfig {
+        image_size: 64,
+        max_tokens: 32,
+        intra_threads: 2,
+        ..Default::default()
+    };
+    let onnx_embedder = Arc::new(
+        OnnxEmbedder::from_memory(cfg, &vision_onnx, Some(&text_onnx), Some(&tok_json)).unwrap(),
+    );
+
+    let migrated_store = DicomLanceStore::new(&store_path).with_embedder(onnx_embedder);
+    let before_stats = migrated_store.get_stats().await.unwrap();
+    let report = migrated_store
+        .reembed_datasets(&ReembedOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(report.embedder, "onnx-multimodal");
+    assert_eq!(report.series_reembedded, 4);
+    assert_eq!(report.frames_reembedded, 128);
+    assert!(report.series_version > before_stats.series_dataset.version);
+    assert!(report.frames_version > before_stats.frames_dataset.version);
+
+    let after_stats = migrated_store.get_stats().await.unwrap();
+    assert_eq!(after_stats.embedder, "onnx-multimodal");
+    assert_eq!(after_stats.blob_v2_kind_sample.as_deref(), Some("Packed"));
+
+    let sim_hits = migrated_store
+        .find_similar_frames(
+            "1.2.826.0.1.3680043.10.5432.1001",
+            "1.2.826.0.1.3680043.10.5432.1001.1",
+            "1.2.826.0.1.3680043.10.5432.1001.1.23",
+            1,
+            5,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(sim_hits.len(), 5);
+
+    let vec_hits = migrated_store
+        .search_series_with_mode(Some("spiculated nodule"), None, None, 10, SearchMode::Vector)
+        .await
+        .unwrap();
+    assert!(!vec_hits.is_empty());
 }
