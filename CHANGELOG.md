@@ -4,9 +4,11 @@ All notable changes to `dicom-lance` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.7.0] - 2026-11-29
 
 ### Added
+- **Viewer Maintenance & Embedder Telemetry Modal (`web/src/`)**:
+  - Added active `Embedder:` telemetry pill in the topbar alongside `POST /api/maintenance/reembed` and `POST /api/maintenance/compact` controls inside an accessible native `<dialog closedby="any">` **Maintenance** modal (`reembedDatasets`, `compactDatasets`, scope radios, batch size / version retention forms) preserving Zero Browser Storage and WCAG 2.2 AA `target-size`.
 - **Live In-Place Lance Re-Embedding API & CPU ONNX Export CLI (`src/store.rs`, `src/api.rs`, `src/metrics.rs`, `examples/pylance-embeddings/`)**:
   - Added `DicomLanceStore::reembed_datasets` and `POST /api/maintenance/reembed` supporting full-catalog or per-study (`study_uid`) embedding recomputation via `drop_columns` + `add_columns(BatchUDF)` without rewriting `BlobKind::Packed` `pixel_frame_blob` sidecars, rebuilding vector/FTS indexes and updating live cached handles atomically.
   - Added `dicom_lance_reembeds_total` Prometheus counter and structured `"audit"` event `"lance_reembed"` in `src/metrics.rs`.

@@ -135,6 +135,7 @@ test.describe('DICOM on Lance Workstation (Hermetic Tier-2 E2E)', () => {
         contentType: 'application/json',
         body: JSON.stringify({
           data_dir: '/tmp/mock',
+          embedder: 'local-multimodal-768',
           blob_v2_kind_sample: 'Packed',
           blob_v2_inline_threshold_bytes: 4096,
           series_dataset: {
@@ -387,6 +388,33 @@ test.describe('DICOM on Lance Workstation (Hermetic Tier-2 E2E)', () => {
         body: '{"study_instance_uid":"1.2.826.0.1.3680043.10.5432.1001"}\n',
       }),
     );
+
+    await page.route('**/api/maintenance/reembed', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          embedder: 'local-multimodal-768',
+          study_uid: null,
+          series_reembedded: 2,
+          frames_reembedded: 1,
+          series_version: 3,
+          frames_version: 3,
+          duration_ms: 15,
+        }),
+      }),
+    );
+
+    await page.route('**/api/maintenance/compact', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          series: { exists: true, version: 3, row_count: 2, fragment_count: 1, fragments_removed: 0, fragments_added: 0, files_removed: 0, files_added: 0, old_versions_removed: 1, bytes_removed: 1024, data_files_removed: 0, deletion_files_removed: 0, index_files_removed: 0 },
+          frames: { exists: true, version: 3, row_count: 1, fragment_count: 1, fragments_removed: 0, fragments_added: 0, files_removed: 0, files_added: 0, old_versions_removed: 1, bytes_removed: 2048, data_files_removed: 0, deletion_files_removed: 0, index_files_removed: 0 },
+        }),
+      }),
+    );
   });
 
   test('renders telemetry, search, SR view, upload modal, Zero Browser Storage, and WCAG 2.2 AA', async ({
@@ -397,6 +425,7 @@ test.describe('DICOM on Lance Workstation (Hermetic Tier-2 E2E)', () => {
 
     await expect(page.getByRole('heading', { name: 'DICOM on Lance v2.2' })).toBeVisible();
     await expect(page.getByText('Blob V2: Packed')).toBeVisible();
+    await expect(page.getByText('Embedder: local-multimodal-768')).toBeVisible();
     await expect(page.getByText('Rivera^Elena')).toBeVisible();
 
     // Open Similar Slices panel while CT series is active
@@ -521,6 +550,25 @@ test.describe('DICOM on Lance Workstation (Hermetic Tier-2 E2E)', () => {
     await expect(exportDialog).toBeHidden();
     await expect(
       page.getByText('Exported frames cohort (dicom-lance-frames-v1.ndjson, Lance v1).'),
+    ).toBeVisible();
+
+    // Lance Maintenance & Re-Embedding modal + WCAG 2.2 AA check
+    await page.getByRole('button', { name: 'Maintenance' }).click();
+    const maintDialog = page.getByRole('dialog', {
+      name: /Lance Maintenance & Embeddings/i,
+    });
+    await expect(maintDialog).toBeVisible();
+
+    const maintA11y = await new AxeBuilder({ page })
+      .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'])
+      .options({ rules: { 'target-size': { enabled: true } } })
+      .analyze();
+    expect(maintA11y.violations).toEqual([]);
+
+    await maintDialog.getByRole('button', { name: 'Re-embed Vectors' }).click();
+    await expect(maintDialog).toBeHidden();
+    await expect(
+      page.getByText(/Re-embedded 2 series \(1 frames\) with local-multimodal-768/),
     ).toBeVisible();
 
     // Two-step study deletion flow + WCAG 2.2 AA check during Delete Confirm state

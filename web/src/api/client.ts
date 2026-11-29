@@ -190,6 +190,21 @@ export interface MaintenanceReport {
   frames: DatasetMaintenanceStats;
 }
 
+export interface ReembedOptions {
+  study_uid?: string | null;
+  batch_size?: number;
+}
+
+export interface ReembedReport {
+  embedder: string;
+  study_uid: string | null;
+  series_reembedded: number;
+  frames_reembedded: number;
+  series_version: number;
+  frames_version: number;
+  duration_ms: number;
+}
+
 export interface MeasurementSrInput {
   tool: 'Length' | 'Bidirectional' | 'EllipticalROI';
   label: string;
@@ -415,6 +430,19 @@ export async function compactDatasets(opts?: {
     throw new Error(`Compaction failed (${res.status}): ${body}`);
   }
   return (await res.json()) as MaintenanceReport;
+}
+
+export async function reembedDatasets(opts?: ReembedOptions): Promise<ReembedReport> {
+  const res = await apiFetch('/api/maintenance/reembed', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(opts ?? {}),
+  });
+  if (!res.ok) {
+    const body = await res.text();
+    throw new Error(`Re-embedding failed (${res.status}): ${body}`);
+  }
+  return (await res.json()) as ReembedReport;
 }
 
 export function buildCohortExportUrl(opts: CohortExportOptions): string {

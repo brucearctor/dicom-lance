@@ -53,6 +53,7 @@ test.describe('Live Rust + Lance v2.2 + Cornerstone3D WebGL2 E2E', () => {
     // 1. Live Lance v2.2 telemetry & seeded phantom studies
     await expect(page.getByText('Lance 2.2')).toBeVisible();
     await expect(page.getByText('Blob V2: Packed')).toBeVisible();
+    await expect(page.getByText('Embedder: local-multimodal-768')).toBeVisible();
     await expect(page.getByText('Rivera^Elena')).toBeVisible();
     await expect(page.getByText('Chen^Marcus')).toBeVisible();
 
@@ -231,6 +232,18 @@ test.describe('Live Rust + Lance v2.2 + Cornerstone3D WebGL2 E2E', () => {
     await expect(page.getByText(/Exported series cohort \(.*Lance v/)).toBeVisible({
       timeout: 10_000,
     });
+
+    // 7. Live Lance Maintenance in-place re-embedding without Blob V2 rewrite
+    await page.getByRole('button', { name: 'Maintenance' }).click();
+    const maintDialog = page.getByRole('dialog', {
+      name: /Lance Maintenance & Embeddings/i,
+    });
+    await expect(maintDialog).toBeVisible();
+    await maintDialog.getByRole('button', { name: 'Re-embed Vectors' }).click();
+    await expect(maintDialog).toBeHidden({ timeout: 25_000 });
+    await expect(
+      page.getByText(/Re-embedded 5 series \(128 frames\) with local-multimodal-768/),
+    ).toBeVisible({ timeout: 25_000 });
 
     // Zero Browser Storage & Zero console/runtime errors
     const storageCounts = await page.evaluate(() => ({

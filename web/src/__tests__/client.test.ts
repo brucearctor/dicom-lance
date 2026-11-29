@@ -15,6 +15,7 @@ import {
   getAuthToken,
   getPresetsForModality,
   parseContentDispositionFilename,
+  reembedDatasets,
   type SegmentationMetadata,
   setAuthToken,
   stowDicomParts,
@@ -658,6 +659,36 @@ describe('DICOM Lance API helpers', () => {
     expect(dl.blob.size).toBe('{"study_instance_uid":"1.2.3"}\n'.length);
     expect(fetchMock.mock.calls[1][0]).toBe('/api/export/frames?format=ndjson&version=3');
     expect(new Headers(fetchMock.mock.calls[1][1].headers).get('Authorization')).toBe(
+      'Bearer secret-tok',
+    );
+  });
+
+  it('triggers in-place Lance re-embedding with optional study scope and Bearer auth', async () => {
+    setAuthToken('secret-tok');
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          embedder: 'onnx-multimodal',
+          study_uid: '1.2.3.4',
+          series_reembedded: 3,
+          frames_reembedded: 80,
+          series_version: 5,
+          frames_version: 7,
+          duration_ms: 42,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const report = await reembedDatasets({ study_uid: '1.2.3.4', batch_size: 16 });
+    expect(report.embedder).toBe('onnx-multimodal');
+    expect(report.series_reembedded).toBe(3);
+    expect(report.frames_reembedded).toBe(80);
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/maintenance/reembed');
+    expect(fetchMock.mock.calls[0][1].method).toBe('POST');
+    expect(fetchMock.mock.calls[0][1].body).toBe('{"study_uid":"1.2.3.4","batch_size":16}');
+    expect(new Headers(fetchMock.mock.calls[0][1].headers).get('Authorization')).toBe(
       'Bearer secret-tok',
     );
   });

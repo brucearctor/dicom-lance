@@ -4,6 +4,7 @@ import {
   ApiUnauthorizedError,
   type CohortExportFormat,
   type CohortScope,
+  compactDatasets,
   type DatasetVersionsReport,
   deleteStudy,
   downloadCohortExport,
@@ -11,6 +12,7 @@ import {
   fetchStats,
   getAuthToken,
   ingestDirectory,
+  reembedDatasets,
   type SearchMode,
   searchStudies,
   seedPhantoms,
@@ -109,6 +111,13 @@ export function App() {
   const [exportStudyUid, setExportStudyUid] = useState('');
   const [exportLimit, setExportLimit] = useState('');
 
+  const maintDialogRef = useRef<HTMLDialogElement | null>(null);
+  const [reembedScope, setReembedScope] = useState<'all' | 'study'>('all');
+  const [reembedStudyUid, setReembedStudyUid] = useState('');
+  const [reembedBatchSize, setReembedBatchSize] = useState('32');
+  const [compactRetainVersions, setCompactRetainVersions] = useState('1');
+  const [compactDeleteUnverified, setCompactDeleteUnverified] = useState(false);
+
   const handleApiError = useCallback((err: unknown, fallback: string) => {
     if (err instanceof ApiUnauthorizedError) {
       setAuthToken(null);
@@ -169,9 +178,11 @@ export function App() {
   // Progressive fallback for browsers without native <dialog closedby="any">
   useEffect(() => {
     if ('closedBy' in HTMLDialogElement.prototype) return;
-    const dialogs = [uploadDialogRef.current, exportDialogRef.current].filter(
-      (d): d is HTMLDialogElement => d !== null,
-    );
+    const dialogs = [
+      uploadDialogRef.current,
+      exportDialogRef.current,
+      maintDialogRef.current,
+    ].filter((d): d is HTMLDialogElement => d !== null);
     if (dialogs.length === 0) return;
 
     const cleanups = dialogs.map((dialog) => {
@@ -350,6 +361,71 @@ export function App() {
     }
   };
 
+  const openMaintenanceDialog = () => {
+    if (!reembedStudyUid && studies.length > 0) {
+      setReembedStudyUid(studies[0].study_instance_uid);
+    }
+    const dialog = maintDialogRef.current;
+    if (dialog && !dialog.open) {
+      dialog.showModal();
+    }
+  };
+
+  const handleMaintDialogClose = () => {
+    const dialog = maintDialogRef.current;
+    if (dialog) {
+      dialog.returnValue = '';
+    }
+  };
+
+  const handleReembedSubmit = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    setBusy(true);
+    try {
+      const parsedBatch = Number.parseInt(reembedBatchSize.trim(), 10);
+      const batchSize =
+        Number.isFinite(parsedBatch) && parsedBatch >= 1 ? Math.min(256, parsedBatch) : 32;
+      const targetStudy = reembedScope === 'study' ? reembedStudyUid.trim() || null : null;
+      const report = await reembedDatasets({
+        ...(targetStudy ? { study_uid: targetStudy } : {}),
+        batch_size: batchSize,
+      });
+      await refreshData(query, modality, searchMode);
+      maintDialogRef.current?.close();
+      setStatusMessage(
+        `Re-embedded ${report.series_reembedded} series (${report.frames_reembedded} frames) with ${report.embedder} in ${report.duration_ms} ms.`,
+      );
+    } catch (err) {
+      handleApiError(err, 'Re-embedding failed');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCompactSubmit = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    setBusy(true);
+    try {
+      const parsedRetain = Number.parseInt(compactRetainVersions.trim(), 10);
+      const retainVersions =
+        Number.isFinite(parsedRetain) && parsedRetain >= 1 ? parsedRetain : 1;
+      const report = await compactDatasets({
+        retain_versions: retainVersions,
+        delete_unverified: compactDeleteUnverified,
+      });
+      await refreshData(query, modality, searchMode);
+      maintDialogRef.current?.close();
+      const totalReclaimed = report.series.bytes_removed + report.frames.bytes_removed;
+      setStatusMessage(
+        `Compacted Lance datasets (series v${report.series.version}, frames v${report.frames.version}, ${totalReclaimed} bytes reclaimed).`,
+      );
+    } catch (err) {
+      handleApiError(err, 'Compaction failed');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleExportSubmit = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     setBusy(true);
@@ -451,6 +527,7 @@ export function App() {
             <span className="pill">
               Frames: {stats?.frames_dataset.row_count ?? 0}
             </span>
+            {stats?.embedder && <span className="pill">Embedder: {stats.embedder}</span>}
             {stats?.dimse_enabled && stats?.dimse_port && (
               <span className="pill">DIMSE :{stats.dimse_port}</span>
             )}
@@ -481,6 +558,9 @@ export function App() {
             onClick={() => void openExportDialog()}
           >
             Export Cohort
+          </button>
+          <button type="button" className="btn" disabled={authRequired} onClick={openMaintenanceDialog}>
+            Maintenance
           </button>
         </div>
       </header>
@@ -954,6 +1034,175 @@ export function App() {
             </button>
             <button type="submit" className="btn btn-primary" disabled={busy}>
               Download Cohort
+            </button>
+          </div>
+        </form>
+      </dialog>
+
+      <dialog
+        ref={maintDialogRef}
+        className="upload-dialog maintenance-dialog"
+        aria-labelledby="maint-dialog-title"
+        onClose={handleMaintDialogClose}
+        {...({ closedby: 'any' } as Record<string, string>)}
+      >
+        <h2 id="maint-dialog-title">Lance Maintenance &amp; Embeddings</h2>
+
+        <dl className="maint-stats-grid" aria-label="Lance Maintenance Summary">
+          <div className="maint-stat-cell">
+            <dt>Active Embedder</dt>
+            <dd>{stats?.embedder ?? 'local-multimodal-768'}</dd>
+          </div>
+          <div className="maint-stat-cell">
+            <dt>Series Dataset</dt>
+            <dd>
+              v{stats?.series_dataset.version ?? 0} · {stats?.series_dataset.row_count ?? 0} rows
+            </dd>
+          </div>
+          <div className="maint-stat-cell">
+            <dt>Frames Dataset</dt>
+            <dd>
+              v{stats?.frames_dataset.version ?? 0} · {stats?.frames_dataset.row_count ?? 0} rows
+            </dd>
+          </div>
+        </dl>
+
+        <form
+          className="dialog-form maint-section"
+          action="/api/maintenance/reembed"
+          method="POST"
+          aria-labelledby="maint-reembed-heading"
+          onSubmit={(e) => void handleReembedSubmit(e)}
+        >
+          <h3 id="maint-reembed-heading" className="maint-section-title">
+            In-Place Re-Embedding (Zero Blob Rewrite)
+          </h3>
+
+          <fieldset className="radio-fieldset">
+            <legend>Re-embed scope</legend>
+            <div className="radio-row">
+              <span className="radio-option">
+                <input
+                  id="reembed-scope-all"
+                  name="reembed_scope"
+                  type="radio"
+                  value="all"
+                  className="radio-input"
+                  checked={reembedScope === 'all'}
+                  autoFocus
+                  onChange={() => setReembedScope('all')}
+                />
+                <label htmlFor="reembed-scope-all">All studies</label>
+              </span>
+              <span className="radio-option">
+                <input
+                  id="reembed-scope-study"
+                  name="reembed_scope"
+                  type="radio"
+                  value="study"
+                  className="radio-input"
+                  checked={reembedScope === 'study'}
+                  onChange={() => {
+                    setReembedScope('study');
+                    if (!reembedStudyUid && studies.length > 0) {
+                      setReembedStudyUid(studies[0].study_instance_uid);
+                    }
+                  }}
+                />
+                <label htmlFor="reembed-scope-study">Single study</label>
+              </span>
+            </div>
+          </fieldset>
+
+          {reembedScope === 'study' && (
+            <div className="field-group">
+              <label htmlFor="maint-study-select">Target study</label>
+              <select
+                id="maint-study-select"
+                name="study_uid"
+                className="text-input"
+                value={reembedStudyUid}
+                onChange={(e) => setReembedStudyUid(e.target.value)}
+              >
+                {studies.map((st) => (
+                  <option key={st.study_instance_uid} value={st.study_instance_uid}>
+                    {st.patient_name} — {st.study_description || st.study_instance_uid}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          <div className="field-group">
+            <label htmlFor="maint-batch-size">Frame batch size (1–256)</label>
+            <input
+              id="maint-batch-size"
+              name="batch_size"
+              type="text"
+              inputMode="numeric"
+              pattern="[0-9]*"
+              className="text-input"
+              value={reembedBatchSize}
+              onChange={(e) => setReembedBatchSize(e.target.value)}
+            />
+          </div>
+
+          <div className="dialog-actions">
+            <button type="submit" className="btn btn-primary" disabled={busy}>
+              Re-embed Vectors
+            </button>
+          </div>
+        </form>
+
+        <form
+          className="dialog-form maint-section"
+          action="/api/maintenance/compact"
+          method="POST"
+          aria-labelledby="maint-compact-heading"
+          onSubmit={(e) => void handleCompactSubmit(e)}
+        >
+          <h3 id="maint-compact-heading" className="maint-section-title">
+            Compaction &amp; Version Cleanup
+          </h3>
+
+          <div className="field-group">
+            <label htmlFor="maint-retain-versions">Retain latest versions</label>
+            <input
+              id="maint-retain-versions"
+              name="retain_versions"
+              type="text"
+              inputMode="numeric"
+              pattern="[0-9]*"
+              className="text-input"
+              value={compactRetainVersions}
+              onChange={(e) => setCompactRetainVersions(e.target.value)}
+            />
+          </div>
+
+          <div className="checkbox-row">
+            <input
+              id="maint-delete-unverified"
+              name="delete_unverified"
+              type="checkbox"
+              className="deid-checkbox"
+              checked={compactDeleteUnverified}
+              onChange={(e) => setCompactDeleteUnverified(e.target.checked)}
+            />
+            <label htmlFor="maint-delete-unverified">
+              Prune unverified superseded blobs immediately
+            </label>
+          </div>
+
+          <div className="dialog-actions">
+            <button
+              type="button"
+              className="btn"
+              onClick={() => maintDialogRef.current?.close()}
+            >
+              Close
+            </button>
+            <button type="submit" className="btn" disabled={busy}>
+              Compact Storage
             </button>
           </div>
         </form>

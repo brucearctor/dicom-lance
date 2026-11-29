@@ -8,7 +8,7 @@
 
 ## 1. Docker Compose (Single-Host)
 
-Start the server with the published image (`ghcr.io/brucearctor/dicom-lance:0.5.0`) and a persistent named Docker volume mounted at `/data`:
+Start the server with the published image (`ghcr.io/brucearctor/dicom-lance:0.7.0`) and a persistent named Docker volume mounted at `/data`:
 
 ```bash
 docker compose up -d
@@ -111,5 +111,5 @@ curl -sf -X POST -H "Authorization: Bearer $API_TOKEN" \
 - **Native ARM64 Containers**: Published GHCR images target `linux/amd64`. On Apple Silicon or AWS Graviton hosts, build natively with zero emulation overhead:
 
 ```bash
-docker build -t dicom-lance:0.5.0 .
+docker build -t dicom-lance:0.7.0 .
 ```

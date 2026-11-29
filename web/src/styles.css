@@ -922,6 +922,50 @@ select.text-input {
   cursor: pointer;
 }
 
+.maint-stats-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 0.5rem;
+  margin: 0 0 0.9rem;
+}
+
+.maint-stat-cell {
+  margin: 0;
+  padding: 0.45rem 0.6rem;
+  border-radius: 0.4rem;
+  border: 1px solid var(--border-color);
+  background-color: var(--bg-elevated);
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+}
+
+.maint-stat-cell dt {
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: var(--text-muted);
+}
+
+.maint-stat-cell dd {
+  margin: 0;
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--text-primary);
+  word-break: break-word;
+}
+
+.maint-section {
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--border-color);
+}
+
+.maint-section-title {
+  margin: 0;
+  font-size: 0.95rem;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
 .toolbar-separator {
   width: 1px;
   align-self: stretch;
