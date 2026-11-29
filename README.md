@@ -128,15 +128,24 @@ curl -sf -H "Accept: image/png" \
   "http://127.0.0.1:8090/dicomweb/studies/1.2.826.0.1.3680043.10.5432.1001/series/1.2.826.0.1.3680043.10.5432.1001.1/rendered?window=-600,1500&viewport=512,512" \
   -o /tmp/chest_ct.png
 
+# WADO-RS Part-10 Retrieve (Study / Series / Instance)
+curl -sf -H "Accept: application/dicom; transfer-syntax=1.2.840.10008.1.2.1" \
+  "http://127.0.0.1:8090/dicomweb/studies/1.2.826.0.1.3680043.10.5432.1001/series/1.2.826.0.1.3680043.10.5432.1001.1/instances/1.2.826.0.1.3680043.10.5432.1001.1.23" \
+  -o /tmp/slice23.dcm
+curl -sf "http://127.0.0.1:8090/dicomweb/studies/1.2.826.0.1.3680043.10.5432.1001/series/1.2.826.0.1.3680043.10.5432.1001.1" \
+  -o /tmp/series_part10.multipart
+
 # Full PS3.18 QIDO-RS queries across studies, series, and instances
 curl -s "http://127.0.0.1:8090/dicomweb/studies?PatientName=Rivera*&ModalitiesInStudy=CT" | jq
 curl -s "http://127.0.0.1:8090/dicomweb/series?Modality=SEG&includefield=00100010" | jq
 curl -s "http://127.0.0.1:8090/dicomweb/studies/1.2.826.0.1.3680043.10.5432.1001/instances?InstanceNumber=23&includefield=all" | jq
 
-# Optional DIMSE SCP listener (compatible with DCMTK echoscu / storescu & scanners)
+# Optional bidirectional DIMSE SCP listener (C-ECHO / C-STORE / C-FIND / C-GET)
 cargo run --release -- --port 8090 --dimse-port 11112 --dimse-ae-title DICOMLANCE --data-dir ./data
 echoscu -aec DICOMLANCE 127.0.0.1 11112
 storescu -aec DICOMLANCE 127.0.0.1 11112 /path/to/study/*.dcm
+findscu -S -aec DICOMLANCE 127.0.0.1 11112 -k QueryRetrieveLevel=STUDY -k PatientName="Rivera*"
+getscu -S -aec DICOMLANCE 127.0.0.1 11112 -k QueryRetrieveLevel=SERIES -k SeriesInstanceUID=1.2.826.0.1.3680043.10.5432.2001.1
 ```
 
 ## Benchmarks & Head-to-Head Comparisons

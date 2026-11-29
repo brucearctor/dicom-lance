@@ -1,22 +1,29 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Cursor;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use dicom_core::{DataElement, PrimitiveValue, Tag, VR};
 use dicom_dictionary_std::tags;
-use dicom_object::from_reader;
+use dicom_object::{from_reader, FileMetaTableBuilder, InMemDicomObject};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 
 use crate::deid::DeidConfig;
 use crate::dicom_ingest::parse_dicom_instances_with_deid;
-use crate::store::DicomLanceStore;
+use crate::part10::{encode_reconstructed_dimse_dataset, Part10TransferSyntax};
+use crate::qido::{filter_instances, filter_series, filter_studies, IncludeFields, QidoQuery};
+use crate::store::{DicomLanceStore, ResolvedInstanceHandle};
 
 pub const APPLICATION_CONTEXT_UID: &str = "1.2.840.10008.3.1.1.1";
 pub const VERIFICATION_SOP_CLASS_UID: &str = "1.2.840.10008.1.1";
+pub const PATIENT_ROOT_QR_FIND_UID: &str = "1.2.840.10008.5.1.4.1.2.1.1";
+pub const STUDY_ROOT_QR_FIND_UID: &str = "1.2.840.10008.5.1.4.1.2.2.1";
+pub const PATIENT_ROOT_QR_GET_UID: &str = "1.2.840.10008.5.1.4.1.2.1.3";
+pub const STUDY_ROOT_QR_GET_UID: &str = "1.2.840.10008.5.1.4.1.2.2.3";
 pub const IMPL_CLASS_UID: &str = "1.2.826.0.1.3680043.10.5432.0.5";
 pub const IMPL_VERSION_NAME: &str = "DICOMLANCE050";
 
@@ -30,12 +37,21 @@ pub const PDU_ABORT: u8 = 0x07;
 
 pub const CMD_C_STORE_RQ: u16 = 0x0001;
 pub const CMD_C_STORE_RSP: u16 = 0x8001;
+pub const CMD_C_GET_RQ: u16 = 0x0010;
+pub const CMD_C_GET_RSP: u16 = 0x8010;
+pub const CMD_C_FIND_RQ: u16 = 0x0020;
+pub const CMD_C_FIND_RSP: u16 = 0x8020;
 pub const CMD_C_ECHO_RQ: u16 = 0x0030;
 pub const CMD_C_ECHO_RSP: u16 = 0x8030;
+pub const CMD_C_CANCEL_RQ: u16 = 0x0FFF;
 
 pub const DIMSE_NO_DATASET: u16 = 0x0101;
 pub const DIMSE_DATASET_PRESENT: u16 = 0x0000;
 pub const DIMSE_STATUS_SUCCESS: u16 = 0x0000;
+pub const DIMSE_STATUS_PENDING: u16 = 0xFF00;
+pub const DIMSE_STATUS_CANCEL: u16 = 0xFE00;
+pub const DIMSE_STATUS_WARNING_SUBOPS_FAILURES: u16 = 0xB000;
+pub const DIMSE_STATUS_INVALID_ATTRIBUTE: u16 = 0xA900;
 pub const DIMSE_STATUS_PROCESSING_FAILURE: u16 = 0xC000;
 pub const DIMSE_STATUS_REFUSED_UNSUPPORTED: u16 = 0x0122;
 
@@ -126,6 +142,13 @@ pub struct AcceptedContext {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoleSelection {
+    pub sop_class_uid: String,
+    pub scu_role: u8,
+    pub scp_role: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AssociateRq {
     pub protocol_version: u16,
     pub called_ae: String,
@@ -135,6 +158,7 @@ pub struct AssociateRq {
     pub max_pdu_length: u32,
     pub impl_class_uid: Option<String>,
     pub impl_version_name: Option<String>,
+    pub role_selections: Vec<RoleSelection>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -147,6 +171,7 @@ pub struct AssociateAc {
     pub max_pdu_length: u32,
     pub impl_class_uid: Option<String>,
     pub impl_version_name: Option<String>,
+    pub role_selections: Vec<RoleSelection>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -167,6 +192,10 @@ pub struct DimseCommand {
     pub data_set_type: u16,
     pub status: Option<u16>,
     pub affected_sop_instance_uid: Option<String>,
+    pub number_of_remaining_subops: Option<u16>,
+    pub number_of_completed_subops: Option<u16>,
+    pub number_of_failed_subops: Option<u16>,
+    pub number_of_warning_subops: Option<u16>,
 }
 
 /// Validates a DICOM AE Title (`1..=16` printable ASCII characters, trimmed).
@@ -233,9 +262,17 @@ fn write_be_item(out: &mut Vec<u8>, item_type: u8, payload: &[u8]) -> Result<(),
     Ok(())
 }
 
-/// Returns true for Verification (`C-ECHO`) and standard DICOM Storage SOP classes.
+/// Returns true for Verification (`C-ECHO`), Storage (`C-STORE`/`C-GET`), and Q/R (`C-FIND`/`C-GET`) SOP classes.
 pub fn is_supported_abstract_syntax(uid: &str) -> bool {
-    uid == VERIFICATION_SOP_CLASS_UID || uid.starts_with("1.2.840.10008.5.1.4.1.1.")
+    uid == VERIFICATION_SOP_CLASS_UID
+        || uid.starts_with("1.2.840.10008.5.1.4.1.1.")
+        || matches!(
+            uid,
+            PATIENT_ROOT_QR_FIND_UID
+                | STUDY_ROOT_QR_FIND_UID
+                | PATIENT_ROOT_QR_GET_UID
+                | STUDY_ROOT_QR_GET_UID
+        )
 }
 
 /// Selects accepted abstract and transfer syntaxes from an `A-ASSOCIATE-RQ` presentation context list.
@@ -300,6 +337,43 @@ pub async fn write_pdu<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
+fn parse_role_selection_subitem(body: &[u8]) -> Result<RoleSelection, DimseError> {
+    if body.len() < 4 {
+        return Err(DimseError::Protocol(
+            "truncated SCP/SCU role selection sub-item".to_string(),
+        ));
+    }
+    let uid_len = u16::from_be_bytes([body[0], body[1]]) as usize;
+    if 2 + uid_len + 2 > body.len() {
+        return Err(DimseError::Protocol(
+            "invalid UID length in SCP/SCU role selection sub-item".to_string(),
+        ));
+    }
+    let sop_class_uid = decode_uid_trimmed(&body[2..2 + uid_len]);
+    let scu_role = body[2 + uid_len];
+    let scp_role = body[2 + uid_len + 1];
+    Ok(RoleSelection {
+        sop_class_uid,
+        scu_role,
+        scp_role,
+    })
+}
+
+fn encode_role_selection_subitem(
+    ui_buf: &mut Vec<u8>,
+    rs: &RoleSelection,
+) -> Result<(), DimseError> {
+    let uid_bytes = rs.sop_class_uid.as_bytes();
+    let uid_len = u16::try_from(uid_bytes.len())
+        .map_err(|_| DimseError::Protocol("role selection UID exceeds u16 length".to_string()))?;
+    let mut body = Vec::with_capacity(4 + uid_bytes.len());
+    body.extend_from_slice(&uid_len.to_be_bytes());
+    body.extend_from_slice(uid_bytes);
+    body.push(rs.scu_role);
+    body.push(rs.scp_role);
+    write_be_item(ui_buf, 0x54, &body)
+}
+
 pub fn parse_associate_rq(payload: &[u8]) -> Result<AssociateRq, DimseError> {
     if payload.len() < 68 {
         return Err(DimseError::Protocol(format!(
@@ -316,6 +390,7 @@ pub fn parse_associate_rq(payload: &[u8]) -> Result<AssociateRq, DimseError> {
     let mut max_pdu_length = 16_384u32;
     let mut impl_class_uid = None;
     let mut impl_version_name = None;
+    let mut role_selections = Vec::new();
 
     let mut pos = 68usize;
     while pos + 4 <= payload.len() {
@@ -386,6 +461,7 @@ pub fn parse_associate_rq(payload: &[u8]) -> Result<AssociateRq, DimseError> {
                                 u32::from_be_bytes([sub_val[0], sub_val[1], sub_val[2], sub_val[3]]);
                         }
                         0x52 => impl_class_uid = Some(decode_uid_trimmed(sub_val)),
+                        0x54 => role_selections.push(parse_role_selection_subitem(sub_val)?),
                         0x55 => impl_version_name = Some(decode_uid_trimmed(sub_val)),
                         _ => {}
                     }
@@ -404,6 +480,7 @@ pub fn parse_associate_rq(payload: &[u8]) -> Result<AssociateRq, DimseError> {
         max_pdu_length,
         impl_class_uid,
         impl_version_name,
+        role_selections,
     })
 }
 
@@ -436,6 +513,9 @@ pub fn encode_associate_rq(rq: &AssociateRq) -> Result<Vec<u8>, DimseError> {
     write_be_item(&mut ui_buf, 0x51, &rq.max_pdu_length.to_be_bytes())?;
     if let Some(uid) = &rq.impl_class_uid {
         write_be_item(&mut ui_buf, 0x52, uid.as_bytes())?;
+    }
+    for rs in &rq.role_selections {
+        encode_role_selection_subitem(&mut ui_buf, rs)?;
     }
     if let Some(ver) = &rq.impl_version_name {
         write_be_item(&mut ui_buf, 0x55, ver.as_bytes())?;
@@ -473,6 +553,9 @@ pub fn encode_associate_ac(ac: &AssociateAc) -> Result<Vec<u8>, DimseError> {
     if let Some(uid) = &ac.impl_class_uid {
         write_be_item(&mut ui_buf, 0x52, uid.as_bytes())?;
     }
+    for rs in &ac.role_selections {
+        encode_role_selection_subitem(&mut ui_buf, rs)?;
+    }
     if let Some(ver) = &ac.impl_version_name {
         write_be_item(&mut ui_buf, 0x55, ver.as_bytes())?;
     }
@@ -496,6 +579,7 @@ pub fn parse_associate_ac(payload: &[u8]) -> Result<AssociateAc, DimseError> {
     let mut max_pdu_length = 16_384u32;
     let mut impl_class_uid = None;
     let mut impl_version_name = None;
+    let mut role_selections = Vec::new();
 
     let mut pos = 68usize;
     while pos + 4 <= payload.len() {
@@ -562,6 +646,7 @@ pub fn parse_associate_ac(payload: &[u8]) -> Result<AssociateAc, DimseError> {
                                 u32::from_be_bytes([sub_val[0], sub_val[1], sub_val[2], sub_val[3]]);
                         }
                         0x52 => impl_class_uid = Some(decode_uid_trimmed(sub_val)),
+                        0x54 => role_selections.push(parse_role_selection_subitem(sub_val)?),
                         0x55 => impl_version_name = Some(decode_uid_trimmed(sub_val)),
                         _ => {}
                     }
@@ -580,6 +665,7 @@ pub fn parse_associate_ac(payload: &[u8]) -> Result<AssociateAc, DimseError> {
         max_pdu_length,
         impl_class_uid,
         impl_version_name,
+        role_selections,
     })
 }
 
@@ -676,6 +762,10 @@ pub fn parse_dimse_command(bytes: &[u8]) -> Result<DimseCommand, DimseError> {
     let mut data_set_type = DIMSE_NO_DATASET;
     let mut status = None;
     let mut affected_sop_instance_uid = None;
+    let mut number_of_remaining_subops = None;
+    let mut number_of_completed_subops = None;
+    let mut number_of_failed_subops = None;
+    let mut number_of_warning_subops = None;
 
     let mut pos = 0usize;
     while pos + 8 <= bytes.len() {
@@ -714,6 +804,10 @@ pub fn parse_dimse_command(bytes: &[u8]) -> Result<DimseCommand, DimseError> {
             }
             0x0900 => status = read_u16(),
             0x1000 => affected_sop_instance_uid = Some(decode_uid_trimmed(val)),
+            0x1020 => number_of_remaining_subops = read_u16(),
+            0x1021 => number_of_completed_subops = read_u16(),
+            0x1022 => number_of_failed_subops = read_u16(),
+            0x1023 => number_of_warning_subops = read_u16(),
             _ => {}
         }
     }
@@ -732,6 +826,10 @@ pub fn parse_dimse_command(bytes: &[u8]) -> Result<DimseCommand, DimseError> {
         data_set_type,
         status,
         affected_sop_instance_uid,
+        number_of_remaining_subops,
+        number_of_completed_subops,
+        number_of_failed_subops,
+        number_of_warning_subops,
     })
 }
 
@@ -762,6 +860,18 @@ pub fn encode_dimse_command(cmd: &DimseCommand) -> Vec<u8> {
     }
     if let Some(ref sop_inst) = cmd.affected_sop_instance_uid {
         push_cmd_elem(&mut body, 0x1000, &pad_even_uid(sop_inst));
+    }
+    if let Some(rem) = cmd.number_of_remaining_subops {
+        push_cmd_elem(&mut body, 0x1020, &rem.to_le_bytes());
+    }
+    if let Some(comp) = cmd.number_of_completed_subops {
+        push_cmd_elem(&mut body, 0x1021, &comp.to_le_bytes());
+    }
+    if let Some(fail) = cmd.number_of_failed_subops {
+        push_cmd_elem(&mut body, 0x1022, &fail.to_le_bytes());
+    }
+    if let Some(warn) = cmd.number_of_warning_subops {
+        push_cmd_elem(&mut body, 0x1023, &warn.to_le_bytes());
     }
 
     let mut out = Vec::with_capacity(12 + body.len());
@@ -977,6 +1087,785 @@ async fn read_dimse_message(
     }
 }
 
+fn dimse_tag_str(obj: &InMemDicomObject, tag: Tag) -> Option<String> {
+    let elem = obj.element_opt(tag).ok().flatten()?;
+    let raw = elem.to_str().ok()?;
+    let trimmed = raw.trim().trim_end_matches('\0').trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn dimse_tag_i32(obj: &InMemDicomObject, tag: Tag) -> Option<i32> {
+    let elem = obj.element_opt(tag).ok().flatten()?;
+    if let Ok(v) = elem.to_int::<i32>() {
+        return Some(v);
+    }
+    elem.to_str()
+        .ok()
+        .and_then(|s| s.split('\\').next().and_then(|p| p.trim().parse::<i32>().ok()))
+}
+
+fn put_dimse_str(obj: &mut InMemDicomObject, tag: Tag, vr: VR, value: &str) {
+    if !value.is_empty() {
+        obj.put_element(DataElement::new(tag, vr, PrimitiveValue::from(value)));
+    }
+}
+
+fn put_dimse_is(obj: &mut InMemDicomObject, tag: Tag, value: i32) {
+    obj.put_element(DataElement::new(
+        tag,
+        VR::IS,
+        PrimitiveValue::from(value.to_string()),
+    ));
+}
+
+fn encode_dimse_object_bytes(
+    obj: InMemDicomObject,
+    sop_class_uid: &str,
+    ts_uid: &str,
+) -> Result<Vec<u8>, DimseError> {
+    let file_obj = obj
+        .with_meta(
+            FileMetaTableBuilder::new()
+                .transfer_syntax(ts_uid)
+                .media_storage_sop_class_uid(sop_class_uid)
+                .media_storage_sop_instance_uid("1.2.826.0.1.3680043.10.5432.0.2"),
+        )
+        .map_err(|e| DimseError::Protocol(format!("failed attaching DIMSE meta: {e}")))?;
+    let mut out = Vec::new();
+    file_obj
+        .write_dataset(&mut out)
+        .map_err(|e| DimseError::Protocol(format!("failed serializing DIMSE dataset: {e}")))?;
+    Ok(out)
+}
+
+fn decode_dimse_object_bytes(
+    sop_class_uid: &str,
+    ts_uid: &str,
+    ds_bytes: &[u8],
+) -> Result<InMemDicomObject, DimseError> {
+    let part10 = build_part10_from_dimse_dataset(
+        sop_class_uid,
+        "1.2.826.0.1.3680043.10.5432.0.1",
+        ts_uid,
+        ds_bytes,
+    );
+    let obj = from_reader(Cursor::new(part10))
+        .map_err(|e| DimseError::Protocol(format!("failed decoding DIMSE dataset: {e}")))?;
+    Ok(obj.into_inner())
+}
+
+fn qido_query_from_dimse_dataset(ds: &InMemDicomObject) -> Result<QidoQuery, DimseError> {
+    let mut pairs = Vec::new();
+    let mappings: [(Tag, &str); 15] = [
+        (tags::STUDY_INSTANCE_UID, "0020000D"),
+        (tags::SERIES_INSTANCE_UID, "0020000E"),
+        (tags::SOP_INSTANCE_UID, "00080018"),
+        (tags::SOP_CLASS_UID, "00080016"),
+        (tags::PATIENT_ID, "00100020"),
+        (tags::PATIENT_NAME, "00100010"),
+        (tags::ACCESSION_NUMBER, "00080050"),
+        (tags::STUDY_DATE, "00080020"),
+        (tags::STUDY_DESCRIPTION, "00081030"),
+        (tags::MODALITIES_IN_STUDY, "00080061"),
+        (tags::MODALITY, "00080060"),
+        (tags::SERIES_NUMBER, "00200011"),
+        (tags::SERIES_DESCRIPTION, "0008103E"),
+        (tags::BODY_PART_EXAMINED, "00180015"),
+        (tags::INSTANCE_NUMBER, "00200013"),
+    ];
+    for (tag, key) in mappings {
+        if let Some(val) = dimse_tag_str(ds, tag) {
+            if val != "*" {
+                pairs.push((key.to_string(), val));
+            }
+        }
+    }
+    if let Some(series_num) = dimse_tag_i32(ds, tags::SERIES_NUMBER) {
+        pairs.push(("00200011".to_string(), series_num.to_string()));
+    }
+    if let Some(inst_num) = dimse_tag_i32(ds, tags::INSTANCE_NUMBER) {
+        pairs.push(("00200013".to_string(), inst_num.to_string()));
+    }
+    let mut q = QidoQuery::from_pairs(pairs).map_err(DimseError::Protocol)?;
+    q.limit = 10_000;
+    q.include_fields = IncludeFields {
+        all: true,
+        tags: Default::default(),
+    };
+    Ok(q)
+}
+
+fn select_storage_pc_for_instance(
+    pc_contexts: &HashMap<u8, (String, String)>,
+    sop_class_uid: &str,
+) -> Option<(u8, Part10TransferSyntax)> {
+    let pref_rank = |syntax: Part10TransferSyntax| -> u8 {
+        match syntax {
+            Part10TransferSyntax::ExplicitVrLittleEndian => 0,
+            Part10TransferSyntax::ImplicitVrLittleEndian => 1,
+            Part10TransferSyntax::DeflatedExplicitVrLittleEndian => 2,
+            Part10TransferSyntax::RleLossless => 3,
+        }
+    };
+    pc_contexts
+        .iter()
+        .filter_map(|(&pc_id, (abs_uid, ts_uid))| {
+            if abs_uid != sop_class_uid {
+                return None;
+            }
+            let syntax = Part10TransferSyntax::from_uid(ts_uid)?;
+            Some((pref_rank(syntax), pc_id, syntax))
+        })
+        .min_by_key(|&(rank, pc_id, _)| (rank, pc_id))
+        .map(|(_, pc_id, syntax)| (pc_id, syntax))
+}
+
+async fn send_c_find_rsp(
+    stream: &mut TcpStream,
+    pc_id: u8,
+    sop_class: &str,
+    msg_id: Option<u16>,
+    status: u16,
+    dataset_bytes: Option<&[u8]>,
+    peer_max_pdu: u32,
+) -> Result<(), DimseError> {
+    let rsp = DimseCommand {
+        affected_sop_class_uid: sop_class.to_string(),
+        command_field: CMD_C_FIND_RSP,
+        message_id: None,
+        message_id_being_responded_to: msg_id,
+        priority: None,
+        data_set_type: if dataset_bytes.is_some() {
+            DIMSE_DATASET_PRESENT
+        } else {
+            DIMSE_NO_DATASET
+        },
+        status: Some(status),
+        affected_sop_instance_uid: None,
+        number_of_remaining_subops: None,
+        number_of_completed_subops: None,
+        number_of_failed_subops: None,
+        number_of_warning_subops: None,
+    };
+    write_pdata_message(stream, pc_id, true, &encode_dimse_command(&rsp), peer_max_pdu).await?;
+    if let Some(ds) = dataset_bytes {
+        write_pdata_message(stream, pc_id, false, ds, peer_max_pdu).await?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_c_get_rsp(
+    stream: &mut TcpStream,
+    pc_id: u8,
+    sop_class: &str,
+    msg_id: Option<u16>,
+    status: u16,
+    remaining: u16,
+    completed: u16,
+    failed: u16,
+    warning: u16,
+    peer_max_pdu: u32,
+) -> Result<(), DimseError> {
+    let rsp = DimseCommand {
+        affected_sop_class_uid: sop_class.to_string(),
+        command_field: CMD_C_GET_RSP,
+        message_id: None,
+        message_id_being_responded_to: msg_id,
+        priority: None,
+        data_set_type: DIMSE_NO_DATASET,
+        status: Some(status),
+        affected_sop_instance_uid: None,
+        number_of_remaining_subops: Some(remaining),
+        number_of_completed_subops: Some(completed),
+        number_of_failed_subops: Some(failed),
+        number_of_warning_subops: Some(warning),
+    };
+    write_pdata_message(stream, pc_id, true, &encode_dimse_command(&rsp), peer_max_pdu).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_c_find(
+    stream: &mut TcpStream,
+    pc_id: u8,
+    cmd: &DimseCommand,
+    ts_uid: &str,
+    ds_bytes: &[u8],
+    local_ae: &str,
+    store: &Arc<DicomLanceStore>,
+    peer_max_pdu: u32,
+) -> Result<(), DimseError> {
+    let query_ds = match decode_dimse_object_bytes(&cmd.affected_sop_class_uid, ts_uid, ds_bytes) {
+        Ok(ds) => ds,
+        Err(err) => {
+            tracing::warn!(%err, "failed parsing C-FIND query dataset");
+            return send_c_find_rsp(
+                stream,
+                pc_id,
+                &cmd.affected_sop_class_uid,
+                cmd.message_id,
+                DIMSE_STATUS_INVALID_ATTRIBUTE,
+                None,
+                peer_max_pdu,
+            )
+            .await;
+        }
+    };
+
+    let level = dimse_tag_str(&query_ds, tags::QUERY_RETRIEVE_LEVEL)
+        .map(|s| s.to_ascii_uppercase())
+        .unwrap_or_default();
+    let level_valid = matches!(level.as_str(), "STUDY" | "SERIES" | "IMAGE")
+        || (level == "PATIENT" && cmd.affected_sop_class_uid == PATIENT_ROOT_QR_FIND_UID);
+    if !level_valid {
+        return send_c_find_rsp(
+            stream,
+            pc_id,
+            &cmd.affected_sop_class_uid,
+            cmd.message_id,
+            DIMSE_STATUS_INVALID_ATTRIBUTE,
+            None,
+            peer_max_pdu,
+        )
+        .await;
+    }
+
+    let q = match qido_query_from_dimse_dataset(&query_ds) {
+        Ok(q) => q,
+        Err(_) => {
+            return send_c_find_rsp(
+                stream,
+                pc_id,
+                &cmd.affected_sop_class_uid,
+                cmd.message_id,
+                DIMSE_STATUS_INVALID_ATTRIBUTE,
+                None,
+                peer_max_pdu,
+            )
+            .await;
+        }
+    };
+
+    let exact_pid = q
+        .patient_id
+        .as_deref()
+        .filter(|p| !p.contains('*') && !p.contains('?') && !q.fuzzy_matching);
+
+    let mut matches: Vec<InMemDicomObject> = Vec::new();
+    match level.as_str() {
+        "PATIENT" => {
+            let rows = store
+                .query_series_rows(
+                    QidoQuery::single_exact_uid(q.study_instance_uid.as_deref()),
+                    q.exact_modality_filter(),
+                    exact_pid,
+                )
+                .await
+                .map_err(|e| DimseError::Protocol(e.to_string()))?;
+            let studies = filter_studies(DicomLanceStore::group_studies(rows), &q);
+            let mut by_patient: BTreeMap<String, (String, usize)> = BTreeMap::new();
+            for st in studies {
+                by_patient
+                    .entry(st.patient_id)
+                    .and_modify(|e| e.1 += 1)
+                    .or_insert((st.patient_name, 1));
+            }
+            for (pid, (pname, study_cnt)) in by_patient {
+                let mut obj = InMemDicomObject::new_empty();
+                put_dimse_str(&mut obj, tags::QUERY_RETRIEVE_LEVEL, VR::CS, "PATIENT");
+                put_dimse_str(&mut obj, tags::RETRIEVE_AE_TITLE, VR::AE, local_ae);
+                put_dimse_str(&mut obj, tags::PATIENT_ID, VR::LO, &pid);
+                put_dimse_str(&mut obj, tags::PATIENT_NAME, VR::PN, &pname);
+                put_dimse_is(
+                    &mut obj,
+                    tags::NUMBER_OF_PATIENT_RELATED_STUDIES,
+                    study_cnt as i32,
+                );
+                matches.push(obj);
+            }
+        }
+        "STUDY" => {
+            let rows = store
+                .query_series_rows(
+                    QidoQuery::single_exact_uid(q.study_instance_uid.as_deref()),
+                    q.exact_modality_filter(),
+                    exact_pid,
+                )
+                .await
+                .map_err(|e| DimseError::Protocol(e.to_string()))?;
+            let studies = filter_studies(DicomLanceStore::group_studies(rows), &q);
+            for st in studies {
+                let instance_total: i32 = st.series.iter().map(|sr| sr.instance_count.max(0)).sum();
+                let mut obj = InMemDicomObject::new_empty();
+                put_dimse_str(&mut obj, tags::QUERY_RETRIEVE_LEVEL, VR::CS, "STUDY");
+                put_dimse_str(&mut obj, tags::RETRIEVE_AE_TITLE, VR::AE, local_ae);
+                put_dimse_str(
+                    &mut obj,
+                    tags::STUDY_INSTANCE_UID,
+                    VR::UI,
+                    &st.study_instance_uid,
+                );
+                put_dimse_str(&mut obj, tags::PATIENT_ID, VR::LO, &st.patient_id);
+                put_dimse_str(&mut obj, tags::PATIENT_NAME, VR::PN, &st.patient_name);
+                put_dimse_str(&mut obj, tags::ACCESSION_NUMBER, VR::SH, &st.accession_number);
+                put_dimse_str(&mut obj, tags::STUDY_DATE, VR::DA, &st.study_date);
+                put_dimse_str(
+                    &mut obj,
+                    tags::STUDY_DESCRIPTION,
+                    VR::LO,
+                    &st.study_description,
+                );
+                if !st.modalities.is_empty() {
+                    obj.put_element(DataElement::new(
+                        tags::MODALITIES_IN_STUDY,
+                        VR::CS,
+                        PrimitiveValue::from(st.modalities.join("\\")),
+                    ));
+                }
+                put_dimse_is(
+                    &mut obj,
+                    tags::NUMBER_OF_STUDY_RELATED_SERIES,
+                    st.series.len() as i32,
+                );
+                put_dimse_is(
+                    &mut obj,
+                    tags::NUMBER_OF_STUDY_RELATED_INSTANCES,
+                    instance_total,
+                );
+                matches.push(obj);
+            }
+        }
+        "SERIES" => {
+            let rows = store
+                .query_series_rows(
+                    QidoQuery::single_exact_uid(q.study_instance_uid.as_deref()),
+                    q.exact_modality_filter(),
+                    exact_pid,
+                )
+                .await
+                .map_err(|e| DimseError::Protocol(e.to_string()))?;
+            for ser in filter_series(rows, &q) {
+                let mut obj = InMemDicomObject::new_empty();
+                put_dimse_str(&mut obj, tags::QUERY_RETRIEVE_LEVEL, VR::CS, "SERIES");
+                put_dimse_str(&mut obj, tags::RETRIEVE_AE_TITLE, VR::AE, local_ae);
+                put_dimse_str(
+                    &mut obj,
+                    tags::STUDY_INSTANCE_UID,
+                    VR::UI,
+                    &ser.study_instance_uid,
+                );
+                put_dimse_str(
+                    &mut obj,
+                    tags::SERIES_INSTANCE_UID,
+                    VR::UI,
+                    &ser.series_instance_uid,
+                );
+                put_dimse_str(&mut obj, tags::MODALITY, VR::CS, &ser.modality);
+                put_dimse_is(&mut obj, tags::SERIES_NUMBER, ser.series_number);
+                put_dimse_str(
+                    &mut obj,
+                    tags::SERIES_DESCRIPTION,
+                    VR::LO,
+                    &ser.series_description,
+                );
+                put_dimse_str(
+                    &mut obj,
+                    tags::BODY_PART_EXAMINED,
+                    VR::CS,
+                    &ser.body_part_examined,
+                );
+                put_dimse_is(
+                    &mut obj,
+                    tags::NUMBER_OF_SERIES_RELATED_INSTANCES,
+                    ser.instance_count,
+                );
+                put_dimse_str(&mut obj, tags::PATIENT_ID, VR::LO, &ser.patient_id);
+                put_dimse_str(&mut obj, tags::PATIENT_NAME, VR::PN, &ser.patient_name);
+                put_dimse_str(&mut obj, tags::STUDY_DATE, VR::DA, &ser.study_date);
+                matches.push(obj);
+            }
+        }
+        "IMAGE" => {
+            let rows = store
+                .query_instances(
+                    QidoQuery::single_exact_uid(q.study_instance_uid.as_deref()),
+                    QidoQuery::single_exact_uid(q.series_instance_uid.as_deref()),
+                    QidoQuery::single_exact_uid(q.sop_instance_uid.as_deref()),
+                    QidoQuery::single_exact_uid(q.sop_class_uid.as_deref()),
+                    q.instance_number,
+                )
+                .await
+                .map_err(|e| DimseError::Protocol(e.to_string()))?;
+            for inst in filter_instances(rows, &q) {
+                let mut obj = InMemDicomObject::new_empty();
+                put_dimse_str(&mut obj, tags::QUERY_RETRIEVE_LEVEL, VR::CS, "IMAGE");
+                put_dimse_str(&mut obj, tags::RETRIEVE_AE_TITLE, VR::AE, local_ae);
+                put_dimse_str(
+                    &mut obj,
+                    tags::STUDY_INSTANCE_UID,
+                    VR::UI,
+                    &inst.study_instance_uid,
+                );
+                put_dimse_str(
+                    &mut obj,
+                    tags::SERIES_INSTANCE_UID,
+                    VR::UI,
+                    &inst.series_instance_uid,
+                );
+                put_dimse_str(
+                    &mut obj,
+                    tags::SOP_INSTANCE_UID,
+                    VR::UI,
+                    &inst.sop_instance_uid,
+                );
+                put_dimse_str(
+                    &mut obj,
+                    tags::SOP_CLASS_UID,
+                    VR::UI,
+                    &inst.sop_class_uid,
+                );
+                put_dimse_is(&mut obj, tags::INSTANCE_NUMBER, inst.instance_number);
+                put_dimse_is(&mut obj, tags::NUMBER_OF_FRAMES, inst.number_of_frames);
+                obj.put_element(DataElement::new(
+                    tags::ROWS,
+                    VR::US,
+                    PrimitiveValue::from(inst.rows.max(0) as u16),
+                ));
+                obj.put_element(DataElement::new(
+                    tags::COLUMNS,
+                    VR::US,
+                    PrimitiveValue::from(inst.columns.max(0) as u16),
+                ));
+                put_dimse_str(&mut obj, tags::MODALITY, VR::CS, &inst.modality);
+                put_dimse_is(&mut obj, tags::SERIES_NUMBER, inst.series_number);
+                put_dimse_str(&mut obj, tags::PATIENT_ID, VR::LO, &inst.patient_id);
+                put_dimse_str(&mut obj, tags::PATIENT_NAME, VR::PN, &inst.patient_name);
+                matches.push(obj);
+            }
+        }
+        _ => {}
+    }
+
+    for obj in matches {
+        let rsp_ds = encode_dimse_object_bytes(obj, &cmd.affected_sop_class_uid, ts_uid)?;
+        send_c_find_rsp(
+            stream,
+            pc_id,
+            &cmd.affected_sop_class_uid,
+            cmd.message_id,
+            DIMSE_STATUS_PENDING,
+            Some(&rsp_ds),
+            peer_max_pdu,
+        )
+        .await?;
+    }
+
+    send_c_find_rsp(
+        stream,
+        pc_id,
+        &cmd.affected_sop_class_uid,
+        cmd.message_id,
+        DIMSE_STATUS_SUCCESS,
+        None,
+        peer_max_pdu,
+    )
+    .await
+}
+
+fn split_uid_list(raw: Option<String>) -> Vec<String> {
+    raw.unwrap_or_default()
+        .split('\\')
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "*")
+        .map(str::to_string)
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_c_get(
+    stream: &mut TcpStream,
+    pc_id: u8,
+    cmd: &DimseCommand,
+    ts_uid: &str,
+    ds_bytes: &[u8],
+    pc_contexts: &HashMap<u8, (String, String)>,
+    store: &Arc<DicomLanceStore>,
+    config: &DimseConfig,
+    peer_max_pdu: u32,
+) -> Result<(), DimseError> {
+    let query_ds = match decode_dimse_object_bytes(&cmd.affected_sop_class_uid, ts_uid, ds_bytes) {
+        Ok(ds) => ds,
+        Err(err) => {
+            tracing::warn!(%err, "failed parsing C-GET identifier dataset");
+            return send_c_get_rsp(
+                stream,
+                pc_id,
+                &cmd.affected_sop_class_uid,
+                cmd.message_id,
+                DIMSE_STATUS_INVALID_ATTRIBUTE,
+                0,
+                0,
+                0,
+                0,
+                peer_max_pdu,
+            )
+            .await;
+        }
+    };
+
+    let level = dimse_tag_str(&query_ds, tags::QUERY_RETRIEVE_LEVEL)
+        .map(|s| s.to_ascii_uppercase())
+        .unwrap_or_default();
+    if !matches!(level.as_str(), "STUDY" | "SERIES" | "IMAGE") {
+        return send_c_get_rsp(
+            stream,
+            pc_id,
+            &cmd.affected_sop_class_uid,
+            cmd.message_id,
+            DIMSE_STATUS_INVALID_ATTRIBUTE,
+            0,
+            0,
+            0,
+            0,
+            peer_max_pdu,
+        )
+        .await;
+    }
+
+    let mut study_uids = split_uid_list(dimse_tag_str(&query_ds, tags::STUDY_INSTANCE_UID));
+    let series_uids = split_uid_list(dimse_tag_str(&query_ds, tags::SERIES_INSTANCE_UID));
+    let sop_uids = split_uid_list(dimse_tag_str(&query_ds, tags::SOP_INSTANCE_UID));
+
+    if study_uids.is_empty() && series_uids.is_empty() && sop_uids.is_empty() {
+        return send_c_get_rsp(
+            stream,
+            pc_id,
+            &cmd.affected_sop_class_uid,
+            cmd.message_id,
+            DIMSE_STATUS_INVALID_ATTRIBUTE,
+            0,
+            0,
+            0,
+            0,
+            peer_max_pdu,
+        )
+        .await;
+    }
+
+    if study_uids.is_empty() {
+        let instances = store
+            .query_instances(
+                None,
+                (series_uids.len() == 1).then(|| series_uids[0].as_str()),
+                (sop_uids.len() == 1).then(|| sop_uids[0].as_str()),
+                None,
+                None,
+            )
+            .await
+            .map_err(|e| DimseError::Protocol(e.to_string()))?;
+        let mut seen = HashMap::new();
+        for inst in instances {
+            if !series_uids.is_empty() && !series_uids.iter().any(|s| s == &inst.series_instance_uid)
+            {
+                continue;
+            }
+            if !sop_uids.is_empty() && !sop_uids.iter().any(|s| s == &inst.sop_instance_uid) {
+                continue;
+            }
+            if seen.insert(inst.study_instance_uid.clone(), ()).is_none() {
+                study_uids.push(inst.study_instance_uid);
+            }
+        }
+    }
+
+    let series_opt = (series_uids.len() == 1).then(|| series_uids[0].as_str());
+    let sop_opt = (sop_uids.len() == 1).then(|| sop_uids[0].as_str());
+
+    let mut resolved_batches: Vec<(Arc<lance::Dataset>, ResolvedInstanceHandle)> = Vec::new();
+    for st_uid in &study_uids {
+        match store
+            .resolve_instance_handles(st_uid, series_opt, sop_opt)
+            .await
+        {
+            Ok((ds, handles)) => {
+                for h in handles {
+                    if !series_uids.is_empty()
+                        && !series_uids.iter().any(|s| s == &h.series_instance_uid)
+                    {
+                        continue;
+                    }
+                    if !sop_uids.is_empty() && !sop_uids.iter().any(|s| s == &h.sop_instance_uid) {
+                        continue;
+                    }
+                    resolved_batches.push((Arc::clone(&ds), h));
+                }
+            }
+            Err(crate::store::StoreError::NotFound(_)) => {}
+            Err(err) => return Err(DimseError::Protocol(err.to_string())),
+        }
+    }
+
+    let total = resolved_batches.len();
+    if total == 0 {
+        return send_c_get_rsp(
+            stream,
+            pc_id,
+            &cmd.affected_sop_class_uid,
+            cmd.message_id,
+            DIMSE_STATUS_SUCCESS,
+            0,
+            0,
+            0,
+            0,
+            peer_max_pdu,
+        )
+        .await;
+    }
+
+    let mut completed: u16 = 0;
+    let mut failed: u16 = 0;
+    let mut warning: u16 = 0;
+    let mut cancelled = false;
+
+    for (idx, (dataset, handle)) in resolved_batches.iter().enumerate() {
+        if cancelled {
+            break;
+        }
+        let Some((store_pc_id, syntax)) =
+            select_storage_pc_for_instance(pc_contexts, &handle.sop_class_uid)
+        else {
+            tracing::warn!(
+                sop_class = %handle.sop_class_uid,
+                sop_instance = %handle.sop_instance_uid,
+                "no accepted storage presentation context for C-GET sub-operation"
+            );
+            failed = failed.saturating_add(1);
+            let remaining = total.saturating_sub(idx + 1).min(u16::MAX as usize) as u16;
+            if remaining > 0 {
+                send_c_get_rsp(
+                    stream,
+                    pc_id,
+                    &cmd.affected_sop_class_uid,
+                    cmd.message_id,
+                    DIMSE_STATUS_PENDING,
+                    remaining,
+                    completed,
+                    failed,
+                    warning,
+                    peer_max_pdu,
+                )
+                .await?;
+            }
+            continue;
+        };
+
+        let encoded = match DicomLanceStore::read_resolved_instance(dataset, handle).await {
+            Ok(input) => {
+                tokio::task::spawn_blocking(move || encode_reconstructed_dimse_dataset(&input, syntax))
+                    .await
+                    .map_err(|e| DimseError::Protocol(e.to_string()))?
+                    .map_err(DimseError::Protocol)
+            }
+            Err(err) => Err(DimseError::Protocol(err.to_string())),
+        };
+
+        match encoded {
+            Ok(ds_payload) => {
+                let sub_msg_id = ((idx % (u16::MAX as usize)) + 1) as u16;
+                let sub_cmd = DimseCommand {
+                    affected_sop_class_uid: handle.sop_class_uid.clone(),
+                    command_field: CMD_C_STORE_RQ,
+                    message_id: Some(sub_msg_id),
+                    message_id_being_responded_to: None,
+                    priority: Some(0),
+                    data_set_type: DIMSE_DATASET_PRESENT,
+                    status: None,
+                    affected_sop_instance_uid: Some(handle.sop_instance_uid.clone()),
+                    number_of_remaining_subops: None,
+                    number_of_completed_subops: None,
+                    number_of_failed_subops: None,
+                    number_of_warning_subops: None,
+                };
+                write_pdata_message(
+                    stream,
+                    store_pc_id,
+                    true,
+                    &encode_dimse_command(&sub_cmd),
+                    peer_max_pdu,
+                )
+                .await?;
+                write_pdata_message(stream, store_pc_id, false, &ds_payload, peer_max_pdu).await?;
+
+                loop {
+                    let Some((_rsp_pc, sub_msg, _)) = read_dimse_message(stream, config).await? else {
+                        return Ok(());
+                    };
+                    if sub_msg.command_field == CMD_C_CANCEL_RQ {
+                        cancelled = true;
+                        continue;
+                    }
+                    if sub_msg.command_field == CMD_C_STORE_RSP {
+                        let st = sub_msg.status.unwrap_or(DIMSE_STATUS_PROCESSING_FAILURE);
+                        if st == DIMSE_STATUS_SUCCESS {
+                            completed = completed.saturating_add(1);
+                        } else if (st & 0xF000) == 0xB000 {
+                            warning = warning.saturating_add(1);
+                        } else {
+                            failed = failed.saturating_add(1);
+                        }
+                        break;
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::warn!(%err, sop_instance = %handle.sop_instance_uid, "failed preparing C-GET instance");
+                failed = failed.saturating_add(1);
+            }
+        }
+
+        let remaining = total.saturating_sub(idx + 1).min(u16::MAX as usize) as u16;
+        if remaining > 0 && !cancelled {
+            send_c_get_rsp(
+                stream,
+                pc_id,
+                &cmd.affected_sop_class_uid,
+                cmd.message_id,
+                DIMSE_STATUS_PENDING,
+                remaining,
+                completed,
+                failed,
+                warning,
+                peer_max_pdu,
+            )
+            .await?;
+        }
+    }
+
+    let final_status = if cancelled {
+        DIMSE_STATUS_CANCEL
+    } else if failed > 0 && completed == 0 && warning == 0 {
+        DIMSE_STATUS_PROCESSING_FAILURE
+    } else if failed > 0 || warning > 0 {
+        DIMSE_STATUS_WARNING_SUBOPS_FAILURES
+    } else {
+        DIMSE_STATUS_SUCCESS
+    };
+
+    send_c_get_rsp(
+        stream,
+        pc_id,
+        &cmd.affected_sop_class_uid,
+        cmd.message_id,
+        final_status,
+        0,
+        completed,
+        failed,
+        warning,
+        peer_max_pdu,
+    )
+    .await
+}
+
 async fn handle_association(
     mut stream: TcpStream,
     peer: SocketAddr,
@@ -1010,24 +1899,38 @@ async fn handle_association(
     }
 
     let accepted = negotiate_presentation_contexts(&rq.presentation_contexts);
-    let mut pc_transfer_syntax: HashMap<u8, String> = HashMap::new();
+    let proposed_by_id: HashMap<u8, &ProposedContext> = rq
+        .presentation_contexts
+        .iter()
+        .map(|pc| (pc.id, pc))
+        .collect();
+    let mut pc_contexts: HashMap<u8, (String, String)> = HashMap::new();
     for item in &accepted {
         if item.result == 0 {
-            if let Some(ref ts) = item.transfer_syntax {
-                pc_transfer_syntax.insert(item.id, ts.clone());
+            if let (Some(ref ts), Some(prop)) = (&item.transfer_syntax, proposed_by_id.get(&item.id))
+            {
+                pc_contexts.insert(item.id, (prop.abstract_syntax.clone(), ts.clone()));
             }
         }
     }
 
+    let accepted_roles: Vec<RoleSelection> = rq
+        .role_selections
+        .iter()
+        .filter(|rs| is_supported_abstract_syntax(&rs.sop_class_uid))
+        .cloned()
+        .collect();
+
     let ac = AssociateAc {
         protocol_version: 1,
-        called_ae: local_ae,
+        called_ae: local_ae.clone(),
         calling_ae: rq.calling_ae.clone(),
         application_context: APPLICATION_CONTEXT_UID.to_string(),
         presentation_contexts: accepted,
         max_pdu_length: max_pdu,
         impl_class_uid: Some(IMPL_CLASS_UID.to_string()),
         impl_version_name: Some(IMPL_VERSION_NAME.to_string()),
+        role_selections: accepted_roles,
     };
     let ac_payload = encode_associate_ac(&ac)?;
     write_pdu(&mut stream, PDU_ASSOCIATE_AC, &ac_payload).await?;
@@ -1037,7 +1940,7 @@ async fn handle_association(
         %peer,
         calling_ae = %rq.calling_ae,
         called_ae = %rq.called_ae,
-        contexts = pc_transfer_syntax.len(),
+        contexts = pc_contexts.len(),
         "DIMSE association accepted"
     );
 
@@ -1057,14 +1960,18 @@ async fn handle_association(
                     data_set_type: DIMSE_NO_DATASET,
                     status: Some(DIMSE_STATUS_SUCCESS),
                     affected_sop_instance_uid: None,
+                    number_of_remaining_subops: None,
+                    number_of_completed_subops: None,
+                    number_of_failed_subops: None,
+                    number_of_warning_subops: None,
                 };
                 let rsp_bytes = encode_dimse_command(&rsp);
                 write_pdata_message(&mut stream, pc_id, true, &rsp_bytes, peer_max_pdu).await?;
             }
             CMD_C_STORE_RQ => {
                 let sop_inst = cmd.affected_sop_instance_uid.clone().unwrap_or_default();
-                let status = if let (Some(ts_uid), Some(ds_bytes)) =
-                    (pc_transfer_syntax.get(&pc_id).cloned(), dataset_opt)
+                let status = if let (Some((_, ts_uid)), Some(ds_bytes)) =
+                    (pc_contexts.get(&pc_id).cloned(), dataset_opt)
                 {
                     let sop_class = cmd.affected_sop_class_uid.clone();
                     let part10 = build_part10_from_dimse_dataset(
@@ -1119,9 +2026,73 @@ async fn handle_association(
                     data_set_type: DIMSE_NO_DATASET,
                     status: Some(status),
                     affected_sop_instance_uid: (!sop_inst.is_empty()).then_some(sop_inst),
+                    number_of_remaining_subops: None,
+                    number_of_completed_subops: None,
+                    number_of_failed_subops: None,
+                    number_of_warning_subops: None,
                 };
                 let rsp_bytes = encode_dimse_command(&rsp);
                 write_pdata_message(&mut stream, pc_id, true, &rsp_bytes, peer_max_pdu).await?;
+            }
+            CMD_C_FIND_RQ => {
+                if let (Some((_, ts_uid)), Some(ds_bytes)) =
+                    (pc_contexts.get(&pc_id).cloned(), dataset_opt)
+                {
+                    handle_c_find(
+                        &mut stream,
+                        pc_id,
+                        &cmd,
+                        &ts_uid,
+                        &ds_bytes,
+                        &local_ae,
+                        &store,
+                        peer_max_pdu,
+                    )
+                    .await?;
+                } else {
+                    send_c_find_rsp(
+                        &mut stream,
+                        pc_id,
+                        &cmd.affected_sop_class_uid,
+                        cmd.message_id,
+                        DIMSE_STATUS_REFUSED_UNSUPPORTED,
+                        None,
+                        peer_max_pdu,
+                    )
+                    .await?;
+                }
+            }
+            CMD_C_GET_RQ => {
+                if let (Some((_, ts_uid)), Some(ds_bytes)) =
+                    (pc_contexts.get(&pc_id).cloned(), dataset_opt)
+                {
+                    handle_c_get(
+                        &mut stream,
+                        pc_id,
+                        &cmd,
+                        &ts_uid,
+                        &ds_bytes,
+                        &pc_contexts,
+                        &store,
+                        &config,
+                        peer_max_pdu,
+                    )
+                    .await?;
+                } else {
+                    send_c_get_rsp(
+                        &mut stream,
+                        pc_id,
+                        &cmd.affected_sop_class_uid,
+                        cmd.message_id,
+                        DIMSE_STATUS_REFUSED_UNSUPPORTED,
+                        0,
+                        0,
+                        0,
+                        0,
+                        peer_max_pdu,
+                    )
+                    .await?;
+                }
             }
             other => {
                 tracing::warn!(%peer, command_field = other, "unsupported DIMSE command");
@@ -1134,7 +2105,7 @@ async fn handle_association(
     }
 }
 
-/// Starts an asynchronous DICOM DIMSE-C (`C-ECHO` / `C-STORE`) SCP listener writing directly to `DicomLanceStore`.
+/// Starts an asynchronous DICOM DIMSE-C (`C-ECHO` / `C-STORE` / `C-FIND` / `C-GET`) SCP listener writing to/reading from `DicomLanceStore`.
 pub async fn serve_dimse_scp(
     listener: TcpListener,
     store: Arc<DicomLanceStore>,
@@ -1162,34 +2133,12 @@ pub async fn serve_dimse_scp(
     }
 }
 
-/// Opens a DIMSE association, issues a `C-ECHO-RQ`, releases cleanly, and returns the DIMSE status code.
-pub async fn send_c_echo(
+async fn scu_open_association(
     addr: SocketAddr,
-    calling_ae: &str,
-    called_ae: &str,
-) -> Result<u16, DimseError> {
-    let calling = validate_ae_title(calling_ae)?;
-    let called = validate_ae_title(called_ae)?;
+    rq: &AssociateRq,
+) -> Result<(TcpStream, AssociateAc), DimseError> {
     let mut stream = TcpStream::connect(addr).await?;
-
-    let rq = AssociateRq {
-        protocol_version: 1,
-        called_ae: called,
-        calling_ae: calling,
-        application_context: APPLICATION_CONTEXT_UID.to_string(),
-        presentation_contexts: vec![ProposedContext {
-            id: 1,
-            abstract_syntax: VERIFICATION_SOP_CLASS_UID.to_string(),
-            transfer_syntaxes: vec![
-                "1.2.840.10008.1.2.1".to_string(),
-                "1.2.840.10008.1.2".to_string(),
-            ],
-        }],
-        max_pdu_length: 65_536,
-        impl_class_uid: Some(IMPL_CLASS_UID.to_string()),
-        impl_version_name: Some(IMPL_VERSION_NAME.to_string()),
-    };
-    write_pdu(&mut stream, PDU_ASSOCIATE_RQ, &encode_associate_rq(&rq)?).await?;
+    write_pdu(&mut stream, PDU_ASSOCIATE_RQ, &encode_associate_rq(rq)?).await?;
 
     let ac_pdu = read_pdu(&mut stream, 65_536).await?;
     match ac_pdu.pdu_type {
@@ -1208,6 +2157,36 @@ pub async fn send_c_echo(
         }
     }
     let ac = parse_associate_ac(&ac_pdu.payload)?;
+    Ok((stream, ac))
+}
+
+/// Opens a DIMSE association, issues a `C-ECHO-RQ`, releases cleanly, and returns the DIMSE status code.
+pub async fn send_c_echo(
+    addr: SocketAddr,
+    calling_ae: &str,
+    called_ae: &str,
+) -> Result<u16, DimseError> {
+    let calling = validate_ae_title(calling_ae)?;
+    let called = validate_ae_title(called_ae)?;
+    let rq = AssociateRq {
+        protocol_version: 1,
+        called_ae: called,
+        calling_ae: calling,
+        application_context: APPLICATION_CONTEXT_UID.to_string(),
+        presentation_contexts: vec![ProposedContext {
+            id: 1,
+            abstract_syntax: VERIFICATION_SOP_CLASS_UID.to_string(),
+            transfer_syntaxes: vec![
+                "1.2.840.10008.1.2.1".to_string(),
+                "1.2.840.10008.1.2".to_string(),
+            ],
+        }],
+        max_pdu_length: 65_536,
+        impl_class_uid: Some(IMPL_CLASS_UID.to_string()),
+        impl_version_name: Some(IMPL_VERSION_NAME.to_string()),
+        role_selections: Vec::new(),
+    };
+    let (mut stream, ac) = scu_open_association(addr, &rq).await?;
     let accepted = ac
         .presentation_contexts
         .iter()
@@ -1223,6 +2202,10 @@ pub async fn send_c_echo(
         data_set_type: DIMSE_NO_DATASET,
         status: None,
         affected_sop_instance_uid: None,
+        number_of_remaining_subops: None,
+        number_of_completed_subops: None,
+        number_of_failed_subops: None,
+        number_of_warning_subops: None,
     };
     write_pdata_message(
         &mut stream,
@@ -1288,7 +2271,6 @@ pub async fn send_c_store_part10_batch(
         extracted.push((pc_id, sop_class, sop_inst, ds_bytes));
     }
 
-    let mut stream = TcpStream::connect(addr).await?;
     let rq = AssociateRq {
         protocol_version: 1,
         called_ae: called,
@@ -1298,26 +2280,9 @@ pub async fn send_c_store_part10_batch(
         max_pdu_length: 65_536,
         impl_class_uid: Some(IMPL_CLASS_UID.to_string()),
         impl_version_name: Some(IMPL_VERSION_NAME.to_string()),
+        role_selections: Vec::new(),
     };
-    write_pdu(&mut stream, PDU_ASSOCIATE_RQ, &encode_associate_rq(&rq)?).await?;
-
-    let ac_pdu = read_pdu(&mut stream, 65_536).await?;
-    match ac_pdu.pdu_type {
-        PDU_ASSOCIATE_RJ if ac_pdu.payload.len() >= 4 => {
-            return Err(DimseError::Rejected {
-                result: ac_pdu.payload[1],
-                diag_source: ac_pdu.payload[2],
-                reason: ac_pdu.payload[3],
-            });
-        }
-        PDU_ASSOCIATE_AC => {}
-        other => {
-            return Err(DimseError::Protocol(format!(
-                "expected A-ASSOCIATE-AC, got 0x{other:02X}"
-            )));
-        }
-    }
-    let ac = parse_associate_ac(&ac_pdu.payload)?;
+    let (mut stream, ac) = scu_open_association(addr, &rq).await?;
     let accepted_ids: HashMap<u8, u8> = ac
         .presentation_contexts
         .iter()
@@ -1341,6 +2306,10 @@ pub async fn send_c_store_part10_batch(
             data_set_type: DIMSE_DATASET_PRESENT,
             status: None,
             affected_sop_instance_uid: Some(sop_inst),
+            number_of_remaining_subops: None,
+            number_of_completed_subops: None,
+            number_of_failed_subops: None,
+            number_of_warning_subops: None,
         };
         write_pdata_message(
             &mut stream,
@@ -1380,4 +2349,277 @@ pub async fn send_c_store_part10_batch(
     write_pdu(&mut stream, PDU_RELEASE_RQ, &[0u8; 4]).await?;
     let _ = read_pdu(&mut stream, 1024).await?;
     Ok(statuses)
+}
+
+/// Queries a DIMSE `C-FIND` SCP and returns the list of matched DICOM response datasets.
+pub async fn send_c_find(
+    addr: SocketAddr,
+    calling_ae: &str,
+    called_ae: &str,
+    sop_class_uid: &str,
+    query: &InMemDicomObject,
+) -> Result<Vec<InMemDicomObject>, DimseError> {
+    let calling = validate_ae_title(calling_ae)?;
+    let called = validate_ae_title(called_ae)?;
+    let rq = AssociateRq {
+        protocol_version: 1,
+        called_ae: called,
+        calling_ae: calling,
+        application_context: APPLICATION_CONTEXT_UID.to_string(),
+        presentation_contexts: vec![ProposedContext {
+            id: 1,
+            abstract_syntax: sop_class_uid.to_string(),
+            transfer_syntaxes: vec![
+                "1.2.840.10008.1.2.1".to_string(),
+                "1.2.840.10008.1.2".to_string(),
+            ],
+        }],
+        max_pdu_length: 65_536,
+        impl_class_uid: Some(IMPL_CLASS_UID.to_string()),
+        impl_version_name: Some(IMPL_VERSION_NAME.to_string()),
+        role_selections: Vec::new(),
+    };
+    let (mut stream, ac) = scu_open_association(addr, &rq).await?;
+    let accepted = ac
+        .presentation_contexts
+        .iter()
+        .find(|pc| pc.id == 1 && pc.result == 0)
+        .ok_or_else(|| DimseError::Protocol(format!("C-FIND SOP Class {sop_class_uid} rejected")))?;
+    let ts_uid = accepted
+        .transfer_syntax
+        .as_deref()
+        .unwrap_or("1.2.840.10008.1.2.1");
+
+    let query_bytes = encode_dimse_object_bytes(query.clone(), sop_class_uid, ts_uid)?;
+    let cmd = DimseCommand {
+        affected_sop_class_uid: sop_class_uid.to_string(),
+        command_field: CMD_C_FIND_RQ,
+        message_id: Some(1),
+        message_id_being_responded_to: None,
+        priority: Some(0),
+        data_set_type: DIMSE_DATASET_PRESENT,
+        status: None,
+        affected_sop_instance_uid: None,
+        number_of_remaining_subops: None,
+        number_of_completed_subops: None,
+        number_of_failed_subops: None,
+        number_of_warning_subops: None,
+    };
+    write_pdata_message(
+        &mut stream,
+        accepted.id,
+        true,
+        &encode_dimse_command(&cmd),
+        ac.max_pdu_length,
+    )
+    .await?;
+    write_pdata_message(
+        &mut stream,
+        accepted.id,
+        false,
+        &query_bytes,
+        ac.max_pdu_length,
+    )
+    .await?;
+
+    let scu_cfg = DimseConfig {
+        io_timeout: Duration::from_secs(60),
+        ..DimseConfig::default()
+    };
+    let mut matches = Vec::new();
+    while let Some((_, rsp_cmd, ds_opt)) = read_dimse_message(&mut stream, &scu_cfg).await? {
+        let status = rsp_cmd.status.unwrap_or(DIMSE_STATUS_PROCESSING_FAILURE);
+        if status == DIMSE_STATUS_PENDING || status == 0xFF01 {
+            if let Some(ds) = ds_opt {
+                matches.push(decode_dimse_object_bytes(sop_class_uid, ts_uid, &ds)?);
+            }
+            continue;
+        }
+        if status == DIMSE_STATUS_SUCCESS {
+            break;
+        }
+        return Err(DimseError::Protocol(format!(
+            "C-FIND failed with status 0x{status:04X}"
+        )));
+    }
+
+    write_pdu(&mut stream, PDU_RELEASE_RQ, &[0u8; 4]).await?;
+    let _ = read_pdu(&mut stream, 1024).await?;
+    Ok(matches)
+}
+
+#[derive(Debug, Clone)]
+pub struct CGetResult {
+    pub final_status: u16,
+    pub completed: u16,
+    pub failed: u16,
+    pub warning: u16,
+    pub instances: Vec<Vec<u8>>,
+}
+
+/// Retrieves matching DICOM objects via DIMSE `C-GET` with PS3.8 `0x54` SCP/SCU role selection, returning Part-10 bytes.
+pub async fn send_c_get(
+    addr: SocketAddr,
+    calling_ae: &str,
+    called_ae: &str,
+    sop_class_uid: &str,
+    query: &InMemDicomObject,
+    storage_sop_classes: &[&str],
+    storage_transfer_syntax: &str,
+) -> Result<CGetResult, DimseError> {
+    let calling = validate_ae_title(calling_ae)?;
+    let called = validate_ae_title(called_ae)?;
+
+    let mut proposed = vec![ProposedContext {
+        id: 1,
+        abstract_syntax: sop_class_uid.to_string(),
+        transfer_syntaxes: vec![
+            "1.2.840.10008.1.2.1".to_string(),
+            "1.2.840.10008.1.2".to_string(),
+        ],
+    }];
+    let mut role_selections = Vec::with_capacity(storage_sop_classes.len());
+    let mut next_id = 3u8;
+    for &st_uid in storage_sop_classes {
+        let id = next_id;
+        next_id = next_id
+            .checked_add(2)
+            .ok_or_else(|| DimseError::Protocol("exceeded presentation contexts".to_string()))?;
+        proposed.push(ProposedContext {
+            id,
+            abstract_syntax: st_uid.to_string(),
+            transfer_syntaxes: vec![storage_transfer_syntax.to_string()],
+        });
+        role_selections.push(RoleSelection {
+            sop_class_uid: st_uid.to_string(),
+            scu_role: 0,
+            scp_role: 1,
+        });
+    }
+
+    let rq = AssociateRq {
+        protocol_version: 1,
+        called_ae: called,
+        calling_ae: calling,
+        application_context: APPLICATION_CONTEXT_UID.to_string(),
+        presentation_contexts: proposed,
+        max_pdu_length: 65_536,
+        impl_class_uid: Some(IMPL_CLASS_UID.to_string()),
+        impl_version_name: Some(IMPL_VERSION_NAME.to_string()),
+        role_selections,
+    };
+    let (mut stream, ac) = scu_open_association(addr, &rq).await?;
+    let mut accepted_ts: HashMap<u8, String> = HashMap::new();
+    for pc in &ac.presentation_contexts {
+        if pc.result == 0 {
+            if let Some(ref ts) = pc.transfer_syntax {
+                accepted_ts.insert(pc.id, ts.clone());
+            }
+        }
+    }
+    let get_ts = accepted_ts
+        .get(&1)
+        .cloned()
+        .ok_or_else(|| DimseError::Protocol(format!("C-GET SOP Class {sop_class_uid} rejected")))?;
+
+    let query_bytes = encode_dimse_object_bytes(query.clone(), sop_class_uid, &get_ts)?;
+    let cmd = DimseCommand {
+        affected_sop_class_uid: sop_class_uid.to_string(),
+        command_field: CMD_C_GET_RQ,
+        message_id: Some(1),
+        message_id_being_responded_to: None,
+        priority: Some(0),
+        data_set_type: DIMSE_DATASET_PRESENT,
+        status: None,
+        affected_sop_instance_uid: None,
+        number_of_remaining_subops: None,
+        number_of_completed_subops: None,
+        number_of_failed_subops: None,
+        number_of_warning_subops: None,
+    };
+    write_pdata_message(
+        &mut stream,
+        1,
+        true,
+        &encode_dimse_command(&cmd),
+        ac.max_pdu_length,
+    )
+    .await?;
+    write_pdata_message(&mut stream, 1, false, &query_bytes, ac.max_pdu_length).await?;
+
+    let scu_cfg = DimseConfig {
+        io_timeout: Duration::from_secs(60),
+        ..DimseConfig::default()
+    };
+    let mut instances = Vec::new();
+    let mut result = CGetResult {
+        final_status: DIMSE_STATUS_PROCESSING_FAILURE,
+        completed: 0,
+        failed: 0,
+        warning: 0,
+        instances: Vec::new(),
+    };
+
+    while let Some((pc_id, msg_cmd, ds_opt)) = read_dimse_message(&mut stream, &scu_cfg).await? {
+        match msg_cmd.command_field {
+            CMD_C_STORE_RQ => {
+                let sop_inst = msg_cmd.affected_sop_instance_uid.clone().unwrap_or_default();
+                let st_ts = accepted_ts
+                    .get(&pc_id)
+                    .map(String::as_str)
+                    .unwrap_or("1.2.840.10008.1.2.1");
+                if let Some(ds_bytes) = ds_opt {
+                    instances.push(build_part10_from_dimse_dataset(
+                        &msg_cmd.affected_sop_class_uid,
+                        &sop_inst,
+                        st_ts,
+                        &ds_bytes,
+                    ));
+                }
+                let store_rsp = DimseCommand {
+                    affected_sop_class_uid: msg_cmd.affected_sop_class_uid,
+                    command_field: CMD_C_STORE_RSP,
+                    message_id: None,
+                    message_id_being_responded_to: msg_cmd.message_id,
+                    priority: None,
+                    data_set_type: DIMSE_NO_DATASET,
+                    status: Some(DIMSE_STATUS_SUCCESS),
+                    affected_sop_instance_uid: (!sop_inst.is_empty()).then_some(sop_inst),
+                    number_of_remaining_subops: None,
+                    number_of_completed_subops: None,
+                    number_of_failed_subops: None,
+                    number_of_warning_subops: None,
+                };
+                write_pdata_message(
+                    &mut stream,
+                    pc_id,
+                    true,
+                    &encode_dimse_command(&store_rsp),
+                    ac.max_pdu_length,
+                )
+                .await?;
+            }
+            CMD_C_GET_RSP => {
+                let status = msg_cmd.status.unwrap_or(DIMSE_STATUS_PROCESSING_FAILURE);
+                result.completed = msg_cmd.number_of_completed_subops.unwrap_or(result.completed);
+                result.failed = msg_cmd.number_of_failed_subops.unwrap_or(result.failed);
+                result.warning = msg_cmd.number_of_warning_subops.unwrap_or(result.warning);
+                if status == DIMSE_STATUS_PENDING {
+                    continue;
+                }
+                result.final_status = status;
+                break;
+            }
+            other => {
+                return Err(DimseError::Protocol(format!(
+                    "unexpected command 0x{other:04X} during C-GET"
+                )));
+            }
+        }
+    }
+
+    write_pdu(&mut stream, PDU_RELEASE_RQ, &[0u8; 4]).await?;
+    let _ = read_pdu(&mut stream, 1024).await?;
+    result.instances = instances;
+    Ok(result)
 }

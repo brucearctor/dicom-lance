@@ -29,6 +29,9 @@ use crate::codecs::{
 };
 use crate::deid::DeidConfig;
 use crate::dicom_ingest::{parse_dicom_instances, parse_dicom_instances_with_deid, IngestError};
+use crate::part10::{
+    encode_reconstructed_part10, negotiate_wado_instance_accept, Part10TransferSyntax,
+};
 use crate::phantom::{generate_phantom_dicom_files, PhantomError};
 use crate::qido::{
     filter_instances, filter_series, filter_studies, format_instance_qido_json,
@@ -41,7 +44,7 @@ use crate::render::{
 use crate::sr::{build_tid1500_measurement_sr, MeasurementSrRequest};
 use crate::store::{
     DicomLanceStore, IngestReport, MaintenanceOptions, RenderedFrameBlob, ResolvedFrameHandle,
-    SearchMode, StoreError, StoreStats, StudySummary,
+    ResolvedInstanceHandle, SearchMode, StoreError, StoreStats, StudySummary,
 };
 
 const WADO_BOUNDARY: &str = "dicom-lance-boundary";
@@ -333,8 +336,13 @@ pub fn build_router_with_config(
         .route("/api/ingest/upload", post(ingest_upload))
         .route("/api/ingest/directory", post(ingest_directory))
         .route("/dicomweb/studies", get(qido_studies).post(stow_studies))
+        .route("/dicomweb/studies/{study}", get(wado_retrieve_study))
         .route("/dicomweb/series", get(qido_all_series))
         .route("/dicomweb/studies/{study}/series", get(qido_study_series))
+        .route(
+            "/dicomweb/studies/{study}/series/{series}",
+            get(wado_retrieve_series),
+        )
         .route("/dicomweb/instances", get(qido_all_instances))
         .route(
             "/dicomweb/studies/{study}/instances",
@@ -343,6 +351,10 @@ pub fn build_router_with_config(
         .route(
             "/dicomweb/studies/{study}/series/{series}/instances",
             get(qido_series_instances),
+        )
+        .route(
+            "/dicomweb/studies/{study}/series/{series}/instances/{sop}",
+            get(wado_retrieve_instance),
         )
         .route(
             "/dicomweb/studies/{study}/series/{series}/metadata",
@@ -1127,6 +1139,138 @@ pub fn parse_frame_numbers(frames_str: &str) -> Result<Vec<i32>, ApiError> {
         out.push(n);
     }
     Ok(out)
+}
+
+struct WadoInstanceStreamState {
+    dataset: Arc<lance::Dataset>,
+    handles: Vec<ResolvedInstanceHandle>,
+    next_idx: usize,
+    syntax: Part10TransferSyntax,
+    part_content_type: String,
+    pending: VecDeque<Bytes>,
+    finished: bool,
+}
+
+async fn wado_retrieve_instances(
+    state: AppState,
+    headers: HeaderMap,
+    study: String,
+    series: Option<String>,
+    sop: Option<String>,
+    force_multipart: bool,
+) -> Result<Response, ApiError> {
+    let negotiated = negotiate_wado_instance_accept(
+        headers.get(ACCEPT).and_then(|v| v.to_str().ok()),
+        force_multipart,
+    )
+    .map_err(ApiError::NotAcceptable)?;
+
+    let (dataset, handles) = state
+        .store
+        .resolve_instance_handles(&study, series.as_deref(), sop.as_deref())
+        .await?;
+
+    if !negotiated.multipart {
+        let handle = handles
+            .into_iter()
+            .next()
+            .ok_or_else(|| ApiError::NotFound("DICOM instance not found".to_string()))?;
+        let input = DicomLanceStore::read_resolved_instance(&dataset, &handle).await?;
+        let syntax = negotiated.syntax;
+        let part10 = tokio::task::spawn_blocking(move || encode_reconstructed_part10(&input, syntax))
+            .await
+            .map_err(|e| ApiError::BadRequest(e.to_string()))?
+            .map_err(ApiError::BadRequest)?;
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, negotiated.part_content_type)
+            .header(VARY, "Accept")
+            .body(Body::from(part10))
+            .map_err(|e| ApiError::BadRequest(e.to_string()));
+    }
+
+    let ct_header = format!(
+        "multipart/related; type=\"application/dicom\"; boundary=\"{WADO_BOUNDARY}\""
+    );
+    let stream_state = WadoInstanceStreamState {
+        dataset,
+        handles,
+        next_idx: 0,
+        syntax: negotiated.syntax,
+        part_content_type: negotiated.part_content_type,
+        pending: VecDeque::new(),
+        finished: false,
+    };
+
+    let body_stream = stream::try_unfold(stream_state, |mut st| async move {
+        loop {
+            if let Some(chunk) = st.pending.pop_front() {
+                return Ok::<_, io::Error>(Some((chunk, st)));
+            }
+            if st.finished {
+                return Ok(None);
+            }
+            if st.next_idx >= st.handles.len() {
+                st.finished = true;
+                return Ok(Some((
+                    Bytes::from(format!("--{WADO_BOUNDARY}--\r\n").into_bytes()),
+                    st,
+                )));
+            }
+
+            let handle = &st.handles[st.next_idx];
+            st.next_idx += 1;
+            let input = DicomLanceStore::read_resolved_instance(&st.dataset, handle)
+                .await
+                .map_err(|e| io::Error::other(e.to_string()))?;
+            let syntax = st.syntax;
+            let part10 =
+                tokio::task::spawn_blocking(move || encode_reconstructed_part10(&input, syntax))
+                    .await
+                    .map_err(|e| io::Error::other(e.to_string()))?
+                    .map_err(io::Error::other)?;
+
+            let part_header = format!(
+                "--{WADO_BOUNDARY}\r\nContent-Type: {}\r\nContent-Length: {}\r\n\r\n",
+                st.part_content_type,
+                part10.len()
+            );
+            st.pending.push_back(Bytes::from(part_header.into_bytes()));
+            st.pending.push_back(Bytes::from(part10));
+            st.pending.push_back(Bytes::from_static(b"\r\n"));
+        }
+    });
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, ct_header)
+        .header(VARY, "Accept")
+        .body(Body::from_stream(body_stream))
+        .map_err(|e| ApiError::BadRequest(e.to_string()))
+}
+
+async fn wado_retrieve_study(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(study): AxumPath<String>,
+) -> Result<Response, ApiError> {
+    wado_retrieve_instances(state, headers, study, None, None, true).await
+}
+
+async fn wado_retrieve_series(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath((study, series)): AxumPath<(String, String)>,
+) -> Result<Response, ApiError> {
+    wado_retrieve_instances(state, headers, study, Some(series), None, true).await
+}
+
+async fn wado_retrieve_instance(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath((study, series, sop)): AxumPath<(String, String, String)>,
+) -> Result<Response, ApiError> {
+    wado_retrieve_instances(state, headers, study, Some(series), Some(sop), false).await
 }
 
 struct WadoFrameStreamState {

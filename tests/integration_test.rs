@@ -13,16 +13,20 @@ use dicom_lance::api::{
     seed_phantoms_into_store_with_deid, split_multipart_related, ServerConfig,
 };
 use dicom_lance::codecs::{
-    encode_deflated_image_frame, encode_rle_lossless_frame, TS_DEFLATED_IMAGE_FRAME,
-    TS_EXPLICIT_VR_LE, TS_RLE_LOSSLESS,
+    encode_deflated_image_frame, encode_rle_lossless_frame, TS_DEFLATED_EXPLICIT_VR_LE,
+    TS_DEFLATED_IMAGE_FRAME, TS_EXPLICIT_VR_LE, TS_IMPLICIT_VR_LE, TS_RLE_LOSSLESS,
 };
 use dicom_lance::deid::DeidConfig;
 use dicom_lance::dicom_ingest::IngestedSeries;
-use dicom_lance::dimse::{send_c_echo, send_c_store_part10_batch, serve_dimse_scp, DimseConfig, DimseError};
+use dicom_lance::dimse::{
+    send_c_echo, send_c_find, send_c_get, send_c_store_part10_batch, serve_dimse_scp,
+    DimseConfig, DimseError, DIMSE_STATUS_WARNING_SUBOPS_FAILURES, PATIENT_ROOT_QR_FIND_UID,
+    STUDY_ROOT_QR_FIND_UID, STUDY_ROOT_QR_GET_UID,
+};
 use dicom_lance::embedding::{Embedder, HttpEmbedder};
 use dicom_lance::phantom::{
     generate_phantom_dicom_files, CT_DIM, CT_SEG_FRAMES, CT_SEG_SERIES_UID, CT_SERIES_UID,
-    CT_SLICES, CT_STUDY_UID, MR_SLICES, MR_STUDY_UID,
+    CT_SLICES, CT_SR_SERIES_UID, CT_STUDY_UID, MR_SERIES_UID, MR_SLICES, MR_STUDY_UID,
 };
 use dicom_lance::schema::{FrameRecord, SeriesRecord, EMBEDDING_DIM};
 use dicom_lance::seg::{rgb_to_dicom_cielab, SEGMENTATION_STORAGE_UID};
@@ -31,7 +35,7 @@ use dicom_lance::store::{
     DicomLanceStore, SearchMode, StoreStats,
 };
 use dicom_object::{from_reader, FileMetaTableBuilder, InMemDicomObject};
-use dicom_pixeldata::Transcode;
+use dicom_pixeldata::{PixelDecoder, Transcode};
 use dicom_transfer_syntax_registry::entries::{
     DEFLATED_EXPLICIT_VR_LITTLE_ENDIAN, DEFLATED_IMAGE_FRAME_COMPRESSION, JPEG_BASELINE,
     JPEG_XL_LOSSLESS,
@@ -3021,4 +3025,461 @@ async fn qido_rs_full_hierarchy_filters_pagination_and_tags() {
     )
     .unwrap();
     assert_eq!(mr_insts.len(), 5);
+}
+
+#[tokio::test]
+async fn wado_rs_part10_retrieve_study_series_instance_round_trip() {
+    let tmp = TempDir::new().unwrap();
+    let store = Arc::new(DicomLanceStore::new(tmp.path()));
+    seed_phantoms_into_store(&store).await.unwrap();
+    let app = build_router(store.clone(), None);
+
+    let ct_sop23 = format!("{CT_SERIES_UID}.23");
+    let inst_uri = format!(
+        "/dicomweb/studies/{CT_STUDY_UID}/series/{CT_SERIES_UID}/instances/{ct_sop23}"
+    );
+
+    // Compare retrieved single Part-10 object pixels against stored Lance blob
+    let expected_raw = store
+        .read_frame_blobs(CT_STUDY_UID, CT_SERIES_UID, &ct_sop23, &[1], None)
+        .await
+        .unwrap();
+
+    // 1. Single-part application/dicom retrieval across ExplicitVRLE, ImplicitVRLE, Deflated & RLELossless
+    for ts in [
+        TS_EXPLICIT_VR_LE,
+        TS_IMPLICIT_VR_LE,
+        TS_DEFLATED_EXPLICIT_VR_LE,
+        TS_RLE_LOSSLESS,
+    ] {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(&inst_uri)
+                    .header(
+                        header::ACCEPT,
+                        format!("application/dicom; transfer-syntax={ts}"),
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "failed TS {ts}");
+        let ct_hdr = res
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(ct_hdr.contains("application/dicom"), "got {ct_hdr}");
+        assert!(ct_hdr.contains(ts), "got {ct_hdr}");
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&bytes[128..132], b"DICM");
+        let obj = from_reader(std::io::Cursor::new(&bytes)).unwrap();
+        assert_eq!(obj.meta().transfer_syntax(), ts);
+        assert_eq!(
+            obj.element(tags::SOP_INSTANCE_UID).unwrap().to_str().unwrap(),
+            ct_sop23
+        );
+        let px = obj.decode_pixel_data().unwrap();
+        assert_eq!(px.data(), expected_raw[0].bytes.as_slice());
+    }
+
+    // 2. Default multipart/related instance retrieve & multi-frame DICOM SEG reconstruction
+    let seg_sop = format!("{CT_SEG_SERIES_UID}.1");
+    let seg_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/dicomweb/studies/{CT_STUDY_UID}/series/{CT_SEG_SERIES_UID}/instances/{seg_sop}"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(seg_res.status(), StatusCode::OK);
+    let seg_ct = seg_res
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(seg_ct.starts_with("multipart/related"), "got {seg_ct}");
+    let seg_body = seg_res.into_body().collect().await.unwrap().to_bytes();
+    let seg_parts = split_multipart_related(&seg_body, "dicom-lance-boundary");
+    assert_eq!(seg_parts.len(), 1);
+    let seg_obj = from_reader(std::io::Cursor::new(&seg_parts[0])).unwrap();
+    let seg_px = seg_obj.decode_pixel_data().unwrap();
+    assert_eq!(seg_px.number_of_frames() as usize, CT_SEG_FRAMES);
+    assert_eq!(seg_px.rows() as usize, CT_DIM);
+
+    // 3. Series retrieve streams all 64 CT slices as multipart/related Part-10 objects
+    let ser_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/dicomweb/studies/{CT_STUDY_UID}/series/{CT_SERIES_UID}"
+                ))
+                .header(
+                    header::ACCEPT,
+                    format!("multipart/related; type=\"application/dicom\"; transfer-syntax={TS_EXPLICIT_VR_LE}"),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ser_res.status(), StatusCode::OK);
+    let ser_parts = split_multipart_related(
+        &ser_res.into_body().collect().await.unwrap().to_bytes(),
+        "dicom-lance-boundary",
+    );
+    assert_eq!(ser_parts.len(), CT_SLICES);
+    for p in &ser_parts[..3] {
+        assert_eq!(&p[128..132], b"DICM");
+    }
+
+    // 4. Study retrieve streams CT (64) + multi-frame SEG (1) = 65 instances; MR study = 48 instances
+    let st_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/dicomweb/studies/{CT_STUDY_UID}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_res.status(), StatusCode::OK);
+    let st_parts = split_multipart_related(
+        &st_res.into_body().collect().await.unwrap().to_bytes(),
+        "dicom-lance-boundary",
+    );
+    assert_eq!(st_parts.len(), CT_SLICES + 1);
+
+    // 5. Upfront 406 & 404 validation
+    let bad_accept = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(&inst_uri)
+                .header(
+                    header::ACCEPT,
+                    "application/dicom; transfer-syntax=1.2.840.10008.1.2.4.999",
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_accept.status(), StatusCode::NOT_ACCEPTABLE);
+
+    let single_part_on_study = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/dicomweb/studies/{CT_STUDY_UID}"))
+                .header(header::ACCEPT, "application/dicom")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(single_part_on_study.status(), StatusCode::NOT_ACCEPTABLE);
+
+    let missing = app
+        .oneshot(
+            Request::builder()
+                .uri("/dicomweb/studies/1.2.826.999999.999999")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn dimse_c_find_and_c_get_end_to_end() {
+    let tmp = TempDir::new().unwrap();
+    let store = Arc::new(DicomLanceStore::new(tmp.path()));
+    seed_phantoms_into_store(&store).await.unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let scp_addr = listener.local_addr().unwrap();
+    let scp_task = tokio::spawn(serve_dimse_scp(listener, store.clone(), DimseConfig::default()));
+
+    // 1. C-FIND STUDY level (wildcard PatientName + StudyDate range)
+    let mut study_q = InMemDicomObject::new_empty();
+    study_q.put_element(DataElement::new(
+        tags::QUERY_RETRIEVE_LEVEL,
+        VR::CS,
+        PrimitiveValue::from("STUDY"),
+    ));
+    study_q.put_element(DataElement::new(
+        tags::PATIENT_NAME,
+        VR::PN,
+        PrimitiveValue::from("rivera*"),
+    ));
+    study_q.put_element(DataElement::new(
+        tags::STUDY_DATE,
+        VR::DA,
+        PrimitiveValue::from("20200101-20301231"),
+    ));
+    let study_hits = send_c_find(scp_addr, "OHIF_SCU", "DICOMLANCE", STUDY_ROOT_QR_FIND_UID, &study_q)
+        .await
+        .unwrap();
+    assert_eq!(study_hits.len(), 1);
+    assert_eq!(
+        study_hits[0].element(tags::STUDY_INSTANCE_UID).unwrap().to_str().unwrap(),
+        CT_STUDY_UID
+    );
+    assert_eq!(
+        study_hits[0].element(tags::RETRIEVE_AE_TITLE).unwrap().to_str().unwrap(),
+        "DICOMLANCE"
+    );
+
+    // 2. C-FIND PATIENT level (Patient Root)
+    let mut pat_q = InMemDicomObject::new_empty();
+    pat_q.put_element(DataElement::new(
+        tags::QUERY_RETRIEVE_LEVEL,
+        VR::CS,
+        PrimitiveValue::from("PATIENT"),
+    ));
+    let pat_hits = send_c_find(
+        scp_addr,
+        "OHIF_SCU",
+        "DICOMLANCE",
+        PATIENT_ROOT_QR_FIND_UID,
+        &pat_q,
+    )
+    .await
+    .unwrap();
+    assert_eq!(pat_hits.len(), 2);
+
+    // 3. C-FIND SERIES level (Modality=SEG and Modality=SR both discoverable)
+    let mut seg_q = InMemDicomObject::new_empty();
+    seg_q.put_element(DataElement::new(
+        tags::QUERY_RETRIEVE_LEVEL,
+        VR::CS,
+        PrimitiveValue::from("SERIES"),
+    ));
+    seg_q.put_element(DataElement::new(
+        tags::MODALITY,
+        VR::CS,
+        PrimitiveValue::from("SEG"),
+    ));
+    let seg_hits = send_c_find(scp_addr, "SCU", "DICOMLANCE", STUDY_ROOT_QR_FIND_UID, &seg_q)
+        .await
+        .unwrap();
+    assert_eq!(seg_hits.len(), 1);
+    assert_eq!(
+        seg_hits[0].element(tags::SERIES_INSTANCE_UID).unwrap().to_str().unwrap(),
+        CT_SEG_SERIES_UID
+    );
+
+    let mut sr_q = InMemDicomObject::new_empty();
+    sr_q.put_element(DataElement::new(
+        tags::QUERY_RETRIEVE_LEVEL,
+        VR::CS,
+        PrimitiveValue::from("SERIES"),
+    ));
+    sr_q.put_element(DataElement::new(
+        tags::MODALITY,
+        VR::CS,
+        PrimitiveValue::from("SR"),
+    ));
+    let sr_hits = send_c_find(scp_addr, "SCU", "DICOMLANCE", STUDY_ROOT_QR_FIND_UID, &sr_q)
+        .await
+        .unwrap();
+    assert_eq!(sr_hits.len(), 1);
+    assert_eq!(
+        sr_hits[0].element(tags::SERIES_INSTANCE_UID).unwrap().to_str().unwrap(),
+        CT_SR_SERIES_UID
+    );
+
+    // 4. C-FIND IMAGE level (CT slice #23)
+    let ct_sop23 = format!("{CT_SERIES_UID}.23");
+    let mut img_q = InMemDicomObject::new_empty();
+    img_q.put_element(DataElement::new(
+        tags::QUERY_RETRIEVE_LEVEL,
+        VR::CS,
+        PrimitiveValue::from("IMAGE"),
+    ));
+    img_q.put_element(DataElement::new(
+        tags::STUDY_INSTANCE_UID,
+        VR::UI,
+        PrimitiveValue::from(CT_STUDY_UID),
+    ));
+    img_q.put_element(DataElement::new(
+        tags::SERIES_INSTANCE_UID,
+        VR::UI,
+        PrimitiveValue::from(CT_SERIES_UID),
+    ));
+    img_q.put_element(DataElement::new(
+        tags::INSTANCE_NUMBER,
+        VR::IS,
+        PrimitiveValue::from("23"),
+    ));
+    let img_hits = send_c_find(scp_addr, "SCU", "DICOMLANCE", STUDY_ROOT_QR_FIND_UID, &img_q)
+        .await
+        .unwrap();
+    assert_eq!(img_hits.len(), 1);
+    assert_eq!(
+        img_hits[0].element(tags::SOP_INSTANCE_UID).unwrap().to_str().unwrap(),
+        ct_sop23
+    );
+
+    // 5. Invalid/missing QueryRetrieveLevel returns DIMSE 0xA900 error
+    let bad_q = InMemDicomObject::new_empty();
+    assert!(send_c_find(scp_addr, "SCU", "DICOMLANCE", STUDY_ROOT_QR_FIND_UID, &bad_q)
+        .await
+        .is_err());
+
+    // 6. C-GET IMAGE level for single CT slice 23 + verify exact pixel bytes
+    let mut get_ct_img = InMemDicomObject::new_empty();
+    get_ct_img.put_element(DataElement::new(
+        tags::QUERY_RETRIEVE_LEVEL,
+        VR::CS,
+        PrimitiveValue::from("IMAGE"),
+    ));
+    get_ct_img.put_element(DataElement::new(
+        tags::STUDY_INSTANCE_UID,
+        VR::UI,
+        PrimitiveValue::from(CT_STUDY_UID),
+    ));
+    get_ct_img.put_element(DataElement::new(
+        tags::SERIES_INSTANCE_UID,
+        VR::UI,
+        PrimitiveValue::from(CT_SERIES_UID),
+    ));
+    get_ct_img.put_element(DataElement::new(
+        tags::SOP_INSTANCE_UID,
+        VR::UI,
+        PrimitiveValue::from(ct_sop23.as_str()),
+    ));
+    let ct_res = send_c_get(
+        scp_addr,
+        "WORKSTATION",
+        "DICOMLANCE",
+        STUDY_ROOT_QR_GET_UID,
+        &get_ct_img,
+        &[uids::CT_IMAGE_STORAGE],
+        TS_EXPLICIT_VR_LE,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ct_res.final_status, 0x0000);
+    assert_eq!(ct_res.completed, 1);
+    assert_eq!(ct_res.failed, 0);
+    assert_eq!(ct_res.instances.len(), 1);
+    let expected_ct = store
+        .read_frame_blobs(CT_STUDY_UID, CT_SERIES_UID, &ct_sop23, &[1], None)
+        .await
+        .unwrap();
+    let rec_ct = from_reader(std::io::Cursor::new(&ct_res.instances[0])).unwrap();
+    assert_eq!(
+        rec_ct.decode_pixel_data().unwrap().data(),
+        expected_ct[0].bytes.as_slice()
+    );
+
+    // 7. C-GET SERIES level for MR (48 slices) & compressed RLELossless multi-frame SEG
+    let mut get_mr_ser = InMemDicomObject::new_empty();
+    get_mr_ser.put_element(DataElement::new(
+        tags::QUERY_RETRIEVE_LEVEL,
+        VR::CS,
+        PrimitiveValue::from("SERIES"),
+    ));
+    get_mr_ser.put_element(DataElement::new(
+        tags::STUDY_INSTANCE_UID,
+        VR::UI,
+        PrimitiveValue::from(MR_STUDY_UID),
+    ));
+    get_mr_ser.put_element(DataElement::new(
+        tags::SERIES_INSTANCE_UID,
+        VR::UI,
+        PrimitiveValue::from(MR_SERIES_UID),
+    ));
+    let mr_res = send_c_get(
+        scp_addr,
+        "WORKSTATION",
+        "DICOMLANCE",
+        STUDY_ROOT_QR_GET_UID,
+        &get_mr_ser,
+        &[uids::MR_IMAGE_STORAGE],
+        TS_EXPLICIT_VR_LE,
+    )
+    .await
+    .unwrap();
+    assert_eq!(mr_res.final_status, 0x0000);
+    assert_eq!(mr_res.completed as usize, MR_SLICES);
+    assert_eq!(mr_res.instances.len(), MR_SLICES);
+
+    let mut get_seg_ser = InMemDicomObject::new_empty();
+    get_seg_ser.put_element(DataElement::new(
+        tags::QUERY_RETRIEVE_LEVEL,
+        VR::CS,
+        PrimitiveValue::from("SERIES"),
+    ));
+    get_seg_ser.put_element(DataElement::new(
+        tags::SERIES_INSTANCE_UID,
+        VR::UI,
+        PrimitiveValue::from(CT_SEG_SERIES_UID),
+    ));
+    let seg_get = send_c_get(
+        scp_addr,
+        "WORKSTATION",
+        "DICOMLANCE",
+        STUDY_ROOT_QR_GET_UID,
+        &get_seg_ser,
+        &[SEGMENTATION_STORAGE_UID],
+        TS_RLE_LOSSLESS,
+    )
+    .await
+    .unwrap();
+    assert_eq!(seg_get.final_status, 0x0000);
+    assert_eq!(seg_get.completed, 1);
+    let rec_seg = from_reader(std::io::Cursor::new(&seg_get.instances[0])).unwrap();
+    assert_eq!(rec_seg.meta().transfer_syntax(), TS_RLE_LOSSLESS);
+    assert_eq!(
+        rec_seg.decode_pixel_data().unwrap().number_of_frames() as usize,
+        CT_SEG_FRAMES
+    );
+
+    // 8. C-GET STUDY when client only accepts CT (omitting SEG SOP Class) completes cleanly with 0xB000 warning
+    let mut get_ct_study = InMemDicomObject::new_empty();
+    get_ct_study.put_element(DataElement::new(
+        tags::QUERY_RETRIEVE_LEVEL,
+        VR::CS,
+        PrimitiveValue::from("STUDY"),
+    ));
+    get_ct_study.put_element(DataElement::new(
+        tags::STUDY_INSTANCE_UID,
+        VR::UI,
+        PrimitiveValue::from(CT_STUDY_UID),
+    ));
+    let partial = send_c_get(
+        scp_addr,
+        "WORKSTATION",
+        "DICOMLANCE",
+        STUDY_ROOT_QR_GET_UID,
+        &get_ct_study,
+        &[uids::CT_IMAGE_STORAGE],
+        TS_EXPLICIT_VR_LE,
+    )
+    .await
+    .unwrap();
+    assert_eq!(partial.final_status, DIMSE_STATUS_WARNING_SUBOPS_FAILURES);
+    assert_eq!(partial.completed as usize, CT_SLICES);
+    assert_eq!(partial.failed, 1);
+    assert_eq!(partial.instances.len(), CT_SLICES);
+
+    scp_task.abort();
 }

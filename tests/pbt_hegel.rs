@@ -23,10 +23,14 @@ use dicom_lance::dimse::{
     build_part10_from_dimse_dataset, decode_p_data_pdvs, encode_associate_ac, encode_associate_rq,
     encode_dimse_command, encode_p_data_pdv, extract_dimse_dataset_from_part10,
     parse_associate_ac, parse_associate_rq, parse_dimse_command, AcceptedContext, AssociateAc,
-    AssociateRq, DimseCommand, ProposedContext, APPLICATION_CONTEXT_UID, CMD_C_STORE_RQ,
-    DIMSE_DATASET_PRESENT,
+    AssociateRq, DimseCommand, ProposedContext, RoleSelection, APPLICATION_CONTEXT_UID,
+    CMD_C_GET_RSP, CMD_C_STORE_RQ, DIMSE_DATASET_PRESENT, DIMSE_NO_DATASET, DIMSE_STATUS_PENDING,
 };
 use dicom_lance::embedding::{rrf_fuse, Embedder, LocalMultimodalEmbedder};
+use dicom_lance::part10::{
+    encode_reconstructed_dimse_dataset, encode_reconstructed_part10,
+    negotiate_wado_instance_accept, InstanceReconstructionInput, Part10TransferSyntax,
+};
 use dicom_lance::phantom::{CT_SERIES_UID, CT_STUDY_UID};
 use dicom_lance::qido::{match_dicom_date_range, match_dicom_wildcard, match_uid_list};
 use dicom_lance::render::{
@@ -39,7 +43,8 @@ use dicom_lance::sr::{
     build_tid1500_measurement_sr, MeasurementInput, MeasurementSrRequest, MeasurementToolKind,
 };
 use dicom_lance::store::{parse_storage_root, validate_sql_literal, DicomLanceStore, SeriesSummary};
-use dicom_object::{FileMetaTableBuilder, InMemDicomObject};
+use dicom_object::{from_reader, FileMetaTableBuilder, InMemDicomObject};
+use dicom_pixeldata::PixelDecoder;
 use hegel::generators as gs;
 use hegel::{Settings, TestCase};
 use tempfile::TempDir;
@@ -1665,6 +1670,11 @@ fn pbt_dimse_pdu_and_command_round_trip(tc: TestCase) {
         "1.2.840.10008.1.2.5",
     ]));
 
+    let roles = vec![RoleSelection {
+        sop_class_uid: sop_class.to_string(),
+        scu_role: 0,
+        scp_role: 1,
+    }];
     let rq = AssociateRq {
         protocol_version: 1,
         called_ae: called_ae.clone(),
@@ -1678,6 +1688,7 @@ fn pbt_dimse_pdu_and_command_round_trip(tc: TestCase) {
         max_pdu_length: max_pdu,
         impl_class_uid: Some("1.2.826.0.1.3680043.10.5432.1".to_string()),
         impl_version_name: Some("PBT050".to_string()),
+        role_selections: roles.clone(),
     };
     let rq_wire = encode_associate_rq(&rq).unwrap();
     assert_eq!(parse_associate_rq(&rq_wire).unwrap(), rq);
@@ -1695,6 +1706,7 @@ fn pbt_dimse_pdu_and_command_round_trip(tc: TestCase) {
         max_pdu_length: max_pdu,
         impl_class_uid: Some("1.2.826.0.1.3680043.10.5432.1".to_string()),
         impl_version_name: Some("PBT050".to_string()),
+        role_selections: roles,
     };
     let ac_wire = encode_associate_ac(&ac).unwrap();
     assert_eq!(parse_associate_ac(&ac_wire).unwrap(), ac);
@@ -1708,9 +1720,32 @@ fn pbt_dimse_pdu_and_command_round_trip(tc: TestCase) {
         data_set_type: DIMSE_DATASET_PRESENT,
         status: None,
         affected_sop_instance_uid: Some(sop_inst.clone()),
+        number_of_remaining_subops: None,
+        number_of_completed_subops: None,
+        number_of_failed_subops: None,
+        number_of_warning_subops: None,
     };
     let cmd_wire = encode_dimse_command(&cmd);
     assert_eq!(parse_dimse_command(&cmd_wire).unwrap(), cmd);
+
+    let sub_cmd = DimseCommand {
+        affected_sop_class_uid: sop_class.to_string(),
+        command_field: CMD_C_GET_RSP,
+        message_id: None,
+        message_id_being_responded_to: Some(7),
+        priority: None,
+        data_set_type: DIMSE_NO_DATASET,
+        status: Some(DIMSE_STATUS_PENDING),
+        affected_sop_instance_uid: None,
+        number_of_remaining_subops: Some(tc.draw(gs::integers::<u16>().max_value(500))),
+        number_of_completed_subops: Some(tc.draw(gs::integers::<u16>().max_value(500))),
+        number_of_failed_subops: Some(tc.draw(gs::integers::<u16>().max_value(50))),
+        number_of_warning_subops: Some(tc.draw(gs::integers::<u16>().max_value(50))),
+    };
+    assert_eq!(
+        parse_dimse_command(&encode_dimse_command(&sub_cmd)).unwrap(),
+        sub_cmd
+    );
 
     let payload = tc.draw(gs::binary().min_size(4).max_size(256));
     let pdv_wire = encode_p_data_pdv(1, false, true, &payload).unwrap();
@@ -1760,4 +1795,101 @@ fn pbt_qido_wildcard_and_date_range_invariants(tc: TestCase) {
     let u2 = tc.draw(gs::from_regex(r"1\.2\.840\.[1-9][0-9]{1,5}"));
     assert!(match_uid_list(&format!("{u1}\\{u2}"), &u2));
     assert!(match_uid_list(&format!("{u1}\\{u2}"), &u1));
+}
+
+#[hegel::test(test_cases = 25)]
+fn pbt_part10_reconstruction_and_wado_instance_accept_invariants(tc: TestCase) {
+    let rows = tc.draw(gs::integers::<i32>().min_value(8).max_value(32));
+    let cols = tc.draw(gs::integers::<i32>().min_value(8).max_value(32));
+    let bits = tc.draw(gs::sampled_from(&[8i32, 16i32]));
+    let n_frames = tc.draw(gs::integers::<usize>().min_value(1).max_value(3));
+    let syntax = tc.draw(gs::sampled_from(&[
+        Part10TransferSyntax::ExplicitVrLittleEndian,
+        Part10TransferSyntax::ImplicitVrLittleEndian,
+        Part10TransferSyntax::DeflatedExplicitVrLittleEndian,
+        Part10TransferSyntax::RleLossless,
+    ]));
+
+    let bytes_per_sample = if bits == 16 { 2 } else { 1 };
+    let frame_len = (rows as usize) * (cols as usize) * bytes_per_sample;
+    let mut frames = Vec::with_capacity(n_frames);
+    for f_idx in 0..n_frames {
+        let mut buf = Vec::with_capacity(frame_len);
+        for px in 0..((rows as usize) * (cols as usize)) {
+            if bits == 16 {
+                let v = ((px * 17 + f_idx * 41) % 4096) as u16;
+                buf.extend_from_slice(&v.to_le_bytes());
+            } else {
+                buf.push(((px * 13 + f_idx * 29) % 255) as u8);
+            }
+        }
+        frames.push(buf);
+    }
+
+    let mut hdr = InMemDicomObject::new_empty();
+    put_str(&mut hdr, tags::STUDY_INSTANCE_UID, VR::UI, CT_STUDY_UID);
+    put_str(&mut hdr, tags::SERIES_INSTANCE_UID, VR::UI, CT_SERIES_UID);
+    put_str(&mut hdr, tags::SOP_INSTANCE_UID, VR::UI, "1.2.826.0.1.3680043.10.5432.8888.1");
+    put_str(&mut hdr, tags::SOP_CLASS_UID, VR::UI, uids::CT_IMAGE_STORAGE);
+    put_str(&mut hdr, tags::MODALITY, VR::CS, "CT");
+    put_str(&mut hdr, tags::PHOTOMETRIC_INTERPRETATION, VR::CS, "MONOCHROME2");
+    put_u16(&mut hdr, tags::ROWS, rows as u16);
+    put_u16(&mut hdr, tags::COLUMNS, cols as u16);
+    put_u16(&mut hdr, tags::SAMPLES_PER_PIXEL, 1);
+    put_u16(&mut hdr, tags::BITS_ALLOCATED, bits as u16);
+    put_u16(&mut hdr, tags::BITS_STORED, bits as u16);
+    put_u16(&mut hdr, tags::HIGH_BIT, (bits - 1) as u16);
+    put_u16(&mut hdr, tags::PIXEL_REPRESENTATION, 0);
+
+    let input = InstanceReconstructionInput {
+        sop_class_uid: uids::CT_IMAGE_STORAGE.to_string(),
+        sop_instance_uid: "1.2.826.0.1.3680043.10.5432.8888.1".to_string(),
+        dicom_json_header: dicom_json::to_string(&hdr).unwrap(),
+        rows,
+        columns: cols,
+        samples_per_pixel: 1,
+        bits_allocated: bits,
+        frames: frames.clone(),
+    };
+
+    let part10_bytes = encode_reconstructed_part10(&input, syntax).unwrap();
+    assert_eq!(&part10_bytes[128..132], b"DICM");
+    let parsed_p10 = from_reader(Cursor::new(&part10_bytes)).unwrap();
+    assert_eq!(parsed_p10.meta().transfer_syntax(), syntax.uid());
+    let decoded_p10 = parsed_p10.decode_pixel_data().unwrap();
+    assert_eq!(decoded_p10.number_of_frames() as usize, n_frames);
+    for (idx, expected) in frames.iter().enumerate() {
+        assert_eq!(decoded_p10.frame_data(idx as u32).unwrap().to_vec(), *expected);
+    }
+
+    // Raw DIMSE dataset wrapped cleanly back to Part-10 must also decode identically
+    let dimse_ds = encode_reconstructed_dimse_dataset(&input, syntax).unwrap();
+    let wrapped = build_part10_from_dimse_dataset(
+        uids::CT_IMAGE_STORAGE,
+        &input.sop_instance_uid,
+        syntax.uid(),
+        &dimse_ds,
+    );
+    let parsed_wrapped = from_reader(Cursor::new(wrapped)).unwrap();
+    let decoded_wrapped = parsed_wrapped.decode_pixel_data().unwrap();
+    for (idx, expected) in frames.iter().enumerate() {
+        assert_eq!(decoded_wrapped.frame_data(idx as u32).unwrap().to_vec(), *expected);
+    }
+
+    // Random Accept strings never panic and enforce force_multipart invariant
+    let fuzz_accept = tc.draw(gs::text().max_size(64));
+    let force_mp = tc.draw(gs::booleans());
+    if let Ok(neg) = negotiate_wado_instance_accept(Some(&fuzz_accept), force_mp) {
+        if force_mp {
+            assert!(neg.multipart);
+        }
+    }
+    let single = negotiate_wado_instance_accept(
+        Some(&format!("application/dicom; transfer-syntax={TS_RLE_LOSSLESS}")),
+        false,
+    )
+    .unwrap();
+    assert!(!single.multipart);
+    assert_eq!(single.syntax, Part10TransferSyntax::RleLossless);
+    assert!(negotiate_wado_instance_accept(Some("application/dicom"), true).is_err());
 }

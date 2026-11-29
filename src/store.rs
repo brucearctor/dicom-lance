@@ -27,6 +27,7 @@ use tokio::sync::{Mutex, RwLock};
 
 use crate::dicom_ingest::IngestedSeries;
 use crate::embedding::{rrf_fuse, EmbedError, Embedder, LocalMultimodalEmbedder};
+use crate::part10::InstanceReconstructionInput;
 use crate::schema::{build_frames_batch, build_series_batch, SchemaError};
 use crate::seg::{parse_segmentation_from_dicom_json, SegmentationMetadata, SEGMENTATION_STORAGE_UID};
 
@@ -339,6 +340,23 @@ pub struct ResolvedFrameHandle {
     pub columns: i32,
     pub samples_per_pixel: i32,
     pub bits_allocated: i32,
+}
+
+/// Resolved Lance instance handle grouping per-frame row IDs for WADO-RS Part-10 / DIMSE `C-GET`.
+#[derive(Debug, Clone)]
+pub struct ResolvedInstanceHandle {
+    pub study_instance_uid: String,
+    pub series_instance_uid: String,
+    pub sop_instance_uid: String,
+    pub sop_class_uid: String,
+    pub instance_number: i32,
+    pub slice_sort_index: i32,
+    pub rows: i32,
+    pub columns: i32,
+    pub samples_per_pixel: i32,
+    pub bits_allocated: i32,
+    pub dicom_json_header: String,
+    pub frame_row_ids: Vec<(i32, u64)>,
 }
 
 #[derive(Debug, Clone)]
@@ -1580,6 +1598,173 @@ impl DicomLanceStore {
         }
 
         Ok(out)
+    }
+
+    /// Resolves instance metadata and ordered frame row IDs for streaming WADO-RS Part-10 retrieve and DIMSE `C-GET`.
+    pub async fn resolve_instance_handles(
+        &self,
+        study_uid: &str,
+        series_uid: Option<&str>,
+        sop_uid: Option<&str>,
+    ) -> Result<(Arc<Dataset>, Vec<ResolvedInstanceHandle>), StoreError> {
+        let Some(dataset) = self.get_frames_dataset().await? else {
+            return Err(StoreError::NotFound(
+                "frames dataset does not exist".to_string(),
+            ));
+        };
+        let safe_study = validate_sql_literal(study_uid, "study_instance_uid")?;
+        let mut clauses = vec![format!("study_instance_uid = '{safe_study}'")];
+        if let Some(series) = series_uid.map(str::trim).filter(|s| !s.is_empty()) {
+            let safe_series = validate_sql_literal(series, "series_instance_uid")?;
+            clauses.push(format!("series_instance_uid = '{safe_series}'"));
+        }
+        if let Some(sop) = sop_uid.map(str::trim).filter(|s| !s.is_empty()) {
+            let safe_sop = validate_sql_literal(sop, "sop_instance_uid")?;
+            clauses.push(format!("sop_instance_uid = '{safe_sop}'"));
+        }
+
+        let mut scanner = dataset.scan();
+        scanner.project(&[
+            "study_instance_uid",
+            "series_instance_uid",
+            "sop_instance_uid",
+            "sop_class_uid",
+            "instance_number",
+            "frame_number",
+            "slice_sort_index",
+            "rows",
+            "columns",
+            "samples_per_pixel",
+            "bits_allocated",
+            "dicom_json_header",
+        ])?;
+        scanner.with_row_id();
+        scanner.filter(&clauses.join(" AND "))?;
+        scanner.prefilter(true);
+
+        let batches: Vec<RecordBatch> = scanner.try_into_stream().await?.try_collect().await?;
+        let mut grouped: BTreeMap<(String, String), ResolvedInstanceHandle> = BTreeMap::new();
+
+        for batch in batches {
+            let row_ids = batch[ROW_ID].as_primitive::<UInt64Type>();
+            let studies = batch["study_instance_uid"].as_string::<i32>();
+            let series_col = batch["series_instance_uid"].as_string::<i32>();
+            let sops = batch["sop_instance_uid"].as_string::<i32>();
+            let classes = batch["sop_class_uid"].as_string::<i32>();
+            let inst_nums = batch["instance_number"].as_primitive::<Int32Type>();
+            let frame_nums = batch["frame_number"].as_primitive::<Int32Type>();
+            let sort_idxs = batch["slice_sort_index"].as_primitive::<Int32Type>();
+            let rows_col = batch["rows"].as_primitive::<Int32Type>();
+            let cols_col = batch["columns"].as_primitive::<Int32Type>();
+            let spp_col = batch["samples_per_pixel"].as_primitive::<Int32Type>();
+            let bits_col = batch["bits_allocated"].as_primitive::<Int32Type>();
+            let jsons = batch["dicom_json_header"].as_string::<i32>();
+
+            for i in 0..batch.num_rows() {
+                let st = studies.value(i).to_string();
+                let sr = series_col.value(i).to_string();
+                let sp = sops.value(i).to_string();
+                let rid = row_ids.value(i);
+                let fnum = frame_nums.value(i);
+                let sort_idx = sort_idxs.value(i);
+
+                grouped
+                    .entry((sr.clone(), sp.clone()))
+                    .and_modify(|inst| {
+                        inst.slice_sort_index = inst.slice_sort_index.min(sort_idx);
+                        inst.frame_row_ids.push((fnum, rid));
+                    })
+                    .or_insert_with(|| ResolvedInstanceHandle {
+                        study_instance_uid: st,
+                        series_instance_uid: sr,
+                        sop_instance_uid: sp,
+                        sop_class_uid: classes.value(i).to_string(),
+                        instance_number: inst_nums.value(i),
+                        slice_sort_index: sort_idx,
+                        rows: rows_col.value(i),
+                        columns: cols_col.value(i),
+                        samples_per_pixel: spp_col.value(i),
+                        bits_allocated: bits_col.value(i),
+                        dicom_json_header: jsons.value(i).to_string(),
+                        frame_row_ids: vec![(fnum, rid)],
+                    });
+            }
+        }
+
+        if grouped.is_empty() {
+            return Err(StoreError::NotFound(format!(
+                "no stored instances found for study {study_uid}"
+            )));
+        }
+
+        let mut handles: Vec<ResolvedInstanceHandle> = grouped.into_values().collect();
+        for inst in &mut handles {
+            inst.frame_row_ids.sort_by_key(|&(fnum, _)| fnum);
+        }
+        handles.sort_by(|a, b| {
+            a.series_instance_uid
+                .cmp(&b.series_instance_uid)
+                .then_with(|| a.slice_sort_index.cmp(&b.slice_sort_index))
+                .then_with(|| a.instance_number.cmp(&b.instance_number))
+                .then_with(|| a.sop_instance_uid.cmp(&b.sop_instance_uid))
+        });
+
+        Ok((dataset, handles))
+    }
+
+    /// Reads an instance's decoded frames from Lance Blob V2 in frame order for Part-10 / `C-STORE` reconstruction.
+    pub async fn read_resolved_instance(
+        dataset: &Arc<Dataset>,
+        handle: &ResolvedInstanceHandle,
+    ) -> Result<InstanceReconstructionInput, StoreError> {
+        let mut unique_row_ids = Vec::with_capacity(handle.frame_row_ids.len());
+        let mut seen = HashSet::with_capacity(handle.frame_row_ids.len());
+        for &(_, rid) in &handle.frame_row_ids {
+            if seen.insert(rid) {
+                unique_row_ids.push(rid);
+            }
+        }
+        let mut blobs = Self::read_unique_frame_blobs(
+            dataset,
+            &handle.sop_instance_uid,
+            &unique_row_ids,
+            None,
+        )
+        .await?;
+
+        let mut frames = Vec::with_capacity(handle.frame_row_ids.len());
+        let mut counts: HashMap<u64, usize> = HashMap::with_capacity(unique_row_ids.len());
+        for &(_, rid) in &handle.frame_row_ids {
+            *counts.entry(rid).or_insert(0) += 1;
+        }
+        for &(_, rid) in &handle.frame_row_ids {
+            let rem = counts.get_mut(&rid).expect("row count exists");
+            *rem -= 1;
+            let bytes = if *rem == 0 {
+                blobs
+                    .remove(&rid)
+                    .ok_or_else(|| StoreError::NotFound(format!("missing blob for row {rid}")))?
+                    .2
+            } else {
+                blobs
+                    .get(&rid)
+                    .ok_or_else(|| StoreError::NotFound(format!("missing blob for row {rid}")))?
+                    .2
+                    .clone()
+            };
+            frames.push(bytes);
+        }
+
+        Ok(InstanceReconstructionInput {
+            sop_class_uid: handle.sop_class_uid.clone(),
+            sop_instance_uid: handle.sop_instance_uid.clone(),
+            dicom_json_header: handle.dicom_json_header.clone(),
+            rows: handle.rows,
+            columns: handle.columns,
+            samples_per_pixel: handle.samples_per_pixel,
+            bits_allocated: handle.bits_allocated,
+            frames,
+        })
     }
 
     pub async fn read_frame_blobs(

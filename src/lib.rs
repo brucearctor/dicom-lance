@@ -4,6 +4,7 @@ pub mod deid;
 pub mod dicom_ingest;
 pub mod dimse;
 pub mod embedding;
+pub mod part10;
 pub mod phantom;
 pub mod qido;
 pub mod render;

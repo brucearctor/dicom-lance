@@ -4,6 +4,16 @@ All notable changes to `dicom-lance` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **WADO-RS Part-10 Study / Series / Instance Retrieve (`src/part10.rs`, `src/store.rs`, `src/api.rs`)**:
+  - Added zero-new-dependency DICOM Part-10 & DIMSE dataset reconstruction (`build_dicom_object_from_stored`, `encode_reconstructed_part10`, `encode_reconstructed_dimse_dataset`) supporting `ExplicitVRLittleEndian`, `ImplicitVRLittleEndian`, `DeflatedExplicitVRLittleEndian`, and multi-frame `RLELossless`.
+  - Added streaming WADO-RS Part-10 retrieve routes at `/dicomweb/studies/{study}`, `/dicomweb/studies/{study}/series/{series}`, and `/dicomweb/studies/{study}/series/{series}/instances/{sop}` via `resolve_instance_handles` + `read_resolved_instance` and PS3.18 `Accept` / `transfer-syntax` negotiation (`multipart/related; type="application/dicom"` and single-part `application/dicom`).
+- **DIMSE `C-FIND` & `C-GET` SCP / SCU (`src/dimse.rs`)**:
+  - Extended pure-Rust PS3.8 Upper Layer + PS3.7 `DIMSE-C` engine with `0x54` SCP/SCU Role Selection negotiation and sub-operation counter tags (`0000,1020..=1023`).
+  - Added Patient Root & Study Root `C-FIND-RQ` SCP (`PATIENT`, `STUDY`, `SERIES`, `IMAGE`) backed by QIDO-RS matching with zero pixel I/O, and `C-GET-RQ` SCP (`STUDY`, `SERIES`, `IMAGE`) streaming in-association `C-STORE-RQ` sub-operations directly from Lance Blob V2, plus `send_c_find` and `send_c_get` SCU helpers.
+
 ## [0.5.0] - 2026-11-28
 
 ### Added
