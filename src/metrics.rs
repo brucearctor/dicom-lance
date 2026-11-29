@@ -32,6 +32,9 @@ pub fn classify_http_route(path: &str) -> &'static str {
         "/metrics" => "/metrics",
         "/api/stats" => "/api/stats",
         "/api/cache/invalidate" => "/api/cache/invalidate",
+        "/api/datasets/versions" => "/api/datasets/versions",
+        "/api/export/series" => "/api/export/series",
+        "/api/export/frames" => "/api/export/frames",
         "/api/search" => "/api/search",
         "/api/maintenance/compact" => "/api/maintenance/compact",
         "/api/ingest/seed-phantoms" => "/api/ingest/seed-phantoms",
@@ -593,5 +596,17 @@ pub fn audit_dimse_command(
         count = count,
         deidentify = deidentify,
         "DIMSE command completed"
+    );
+}
+
+pub fn audit_cohort_export(table: &str, format: &str, version: u64, rows: usize) {
+    tracing::info!(
+        target: "audit",
+        event = "cohort_export",
+        table = %table,
+        format = %format,
+        version = version,
+        rows = rows,
+        "served cohort metadata export"
     );
 }

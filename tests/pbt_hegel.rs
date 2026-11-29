@@ -27,6 +27,10 @@ use dicom_lance::dimse::{
     CMD_C_GET_RSP, CMD_C_STORE_RQ, DIMSE_DATASET_PRESENT, DIMSE_NO_DATASET, DIMSE_STATUS_PENDING,
 };
 use dicom_lance::embedding::{rrf_fuse, Embedder, LocalMultimodalEmbedder};
+use dicom_lance::export::{
+    escape_csv_field, format_cohort_ndjson, format_series_cohort_csv, negotiate_cohort_format,
+    parse_csv_row_rfc4180, CohortFormat,
+};
 use dicom_lance::metrics::{
     classify_http_route, escape_prom_label_value, AppMetrics, LATENCY_BUCKETS_SECS,
 };
@@ -1974,4 +1978,74 @@ fn pbt_prometheus_metrics_formatting_and_histogram_invariants(tc: TestCase) {
     assert_eq!(inf_val, sample_ms.len() as u64);
     assert_eq!(count_val, sample_ms.len() as u64);
     assert!(bucket_vals.last().copied().unwrap_or(0) <= inf_val);
+}
+
+#[hegel::test(test_cases = 25)]
+fn pbt_csv_rfc4180_escaping_and_cohort_export_invariants(tc: TestCase) {
+    let raw_fields = tc.draw(
+        gs::vecs(gs::from_regex(r#"[A-Za-z0-9,." ^-]{0,24}"#))
+            .min_size(1)
+            .max_size(10),
+    );
+    let encoded_row: String = raw_fields
+        .iter()
+        .map(|f| escape_csv_field(f))
+        .collect::<Vec<_>>()
+        .join(",");
+    let decoded_row = parse_csv_row_rfc4180(&encoded_row);
+    assert_eq!(decoded_row, raw_fields);
+
+    // Multi-row series CSV + NDJSON preserve exact row counts without newlines inside fields breaking rows
+    let patient_name = tc.draw(gs::from_regex(r#"[A-Za-z^, "]{1,20}"#));
+    let sr_note = tc.draw(gs::from_regex(r#"[A-Za-z0-9.,;" ()-]{0,32}"#));
+    let n_rows = tc.draw(gs::integers::<usize>().min_value(1).max_value(5));
+    let mut rows = Vec::with_capacity(n_rows);
+    for idx in 0..n_rows {
+        rows.push(SeriesSummary {
+            study_instance_uid: format!("{CT_STUDY_UID}.{idx}"),
+            series_instance_uid: format!("{CT_SERIES_UID}.{idx}"),
+            patient_id: format!("PAT-{idx}"),
+            patient_name: patient_name.clone(),
+            accession_number: String::new(),
+            study_date: "20261128".to_string(),
+            study_description: "Cohort, \"CT\"".to_string(),
+            modality: "CT".to_string(),
+            body_part_examined: "CHEST".to_string(),
+            series_number: idx as i32,
+            series_description: "Lung Window".to_string(),
+            instance_count: 1,
+            frame_count: 1,
+            rows: 128,
+            columns: 128,
+            spacing_x_mm: 0.75,
+            spacing_y_mm: 0.75,
+            spacing_z_mm: 2.5,
+            window_center_default: -600.0,
+            window_width_default: 1500.0,
+            is_volumetric: false,
+            sr_text: sr_note.clone(),
+            thumbnail_url: None,
+            score: None,
+        });
+    }
+
+    let csv = format_series_cohort_csv(&rows);
+    let lines: Vec<&str> = csv.lines().collect();
+    assert_eq!(lines.len(), n_rows + 1);
+    assert_eq!(parse_csv_row_rfc4180(lines[1]).len(), 22);
+    assert_eq!(parse_csv_row_rfc4180(lines[1])[3], patient_name);
+    assert_eq!(parse_csv_row_rfc4180(lines[1])[21], sr_note);
+
+    let ndjson = format_cohort_ndjson(&rows).unwrap();
+    assert_eq!(ndjson.lines().count(), n_rows);
+
+    assert_eq!(
+        negotiate_cohort_format(None, Some("application/x-ndjson")).unwrap(),
+        CohortFormat::Ndjson
+    );
+    assert_eq!(
+        negotiate_cohort_format(Some("json"), Some("text/csv")).unwrap(),
+        CohortFormat::Json
+    );
+    assert!(negotiate_cohort_format(Some("xml"), None).is_err());
 }

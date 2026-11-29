@@ -402,6 +402,58 @@ pub struct DatasetStats {
     pub indexes: Vec<String>,
 }
 
+/// Snapshot metadata entry returned by `Dataset::versions()`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DatasetVersionInfo {
+    pub version: u64,
+    pub timestamp: String,
+    pub metadata: BTreeMap<String, String>,
+}
+
+/// Available Lance snapshot versions for both lakehouse datasets.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DatasetVersionsReport {
+    pub series_latest_version: u64,
+    pub frames_latest_version: u64,
+    pub series: Vec<DatasetVersionInfo>,
+    pub frames: Vec<DatasetVersionInfo>,
+}
+
+/// Columnar frame metadata row for lakehouse cohort exports (zero pixel blob I/O).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FrameCohortRow {
+    pub study_instance_uid: String,
+    pub series_instance_uid: String,
+    pub sop_instance_uid: String,
+    pub sop_class_uid: String,
+    pub modality: String,
+    pub patient_id: String,
+    pub patient_name: String,
+    pub study_date: String,
+    pub series_description: String,
+    pub instance_number: i32,
+    pub frame_number: i32,
+    pub slice_sort_index: i32,
+    pub rows: i32,
+    pub columns: i32,
+    pub samples_per_pixel: i32,
+    pub bits_allocated: i32,
+    pub pixel_representation: i32,
+    pub photometric_interpretation: String,
+    pub transfer_syntax_uid: String,
+    pub rescale_slope: f64,
+    pub rescale_intercept: f64,
+    pub window_center: f64,
+    pub window_width: f64,
+    pub slice_location: f64,
+    pub slice_thickness: f64,
+    pub pixel_spacing_row_mm: f64,
+    pub pixel_spacing_col_mm: f64,
+    pub ipp_x: f64,
+    pub ipp_y: f64,
+    pub ipp_z: f64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoreStats {
     pub data_dir: String,
@@ -994,6 +1046,53 @@ impl DicomLanceStore {
             .next())
     }
 
+    async fn checkout_dataset_version(
+        dataset: &Arc<Dataset>,
+        version: Option<u64>,
+        label: &str,
+    ) -> Result<Arc<Dataset>, StoreError> {
+        match version {
+            Some(v) => dataset
+                .checkout_version(v)
+                .await
+                .map(Arc::new)
+                .map_err(|_| StoreError::NotFound(format!("{label} dataset version {v} not found"))),
+            None => Ok(Arc::clone(dataset)),
+        }
+    }
+
+    async fn collect_versions(ds_opt: Option<&Arc<Dataset>>) -> Result<(u64, Vec<DatasetVersionInfo>), StoreError> {
+        let Some(ds) = ds_opt else {
+            return Ok((0, Vec::new()));
+        };
+        let latest = ds.version().version;
+        let versions = ds
+            .versions()
+            .await?
+            .into_iter()
+            .map(|v| DatasetVersionInfo {
+                version: v.version,
+                timestamp: v.timestamp.to_rfc3339(),
+                metadata: v.metadata,
+            })
+            .collect();
+        Ok((latest, versions))
+    }
+
+    /// Lists all available Lance manifest versions across `dicom_series.lance` and `dicom_frames.lance`.
+    pub async fn list_dataset_versions(&self) -> Result<DatasetVersionsReport, StoreError> {
+        let series_ds = self.get_series_dataset().await?;
+        let frames_ds = self.get_frames_dataset().await?;
+        let (series_latest_version, series) = Self::collect_versions(series_ds.as_ref()).await?;
+        let (frames_latest_version, frames) = Self::collect_versions(frames_ds.as_ref()).await?;
+        Ok(DatasetVersionsReport {
+            series_latest_version,
+            frames_latest_version,
+            series,
+            frames,
+        })
+    }
+
     /// Scans `dicom_series.lance` rows with optional exact UID/modality/patient_id pushdown.
     pub async fn query_series_rows(
         &self,
@@ -1001,11 +1100,31 @@ impl DicomLanceStore {
         modality: Option<&str>,
         patient_id: Option<&str>,
     ) -> Result<Vec<SeriesSummary>, StoreError> {
-        let Some(dataset) = self.get_series_dataset().await? else {
-            return Ok(Vec::new());
+        self.query_series_rows_at_version(None, study_uid, modality, patient_id)
+            .await
+            .map(|(_, rows)| rows)
+    }
+
+    /// Scans `dicom_series.lance` at an optional Lance time-travel snapshot version, returning `(resolved_version, rows)`.
+    pub async fn query_series_rows_at_version(
+        &self,
+        version: Option<u64>,
+        study_uid: Option<&str>,
+        modality: Option<&str>,
+        patient_id: Option<&str>,
+    ) -> Result<(u64, Vec<SeriesSummary>), StoreError> {
+        let Some(base_ds) = self.get_series_dataset().await? else {
+            if let Some(v) = version {
+                return Err(StoreError::NotFound(format!(
+                    "series dataset version {v} not found"
+                )));
+            }
+            return Ok((0, Vec::new()));
         };
+        let dataset = Self::checkout_dataset_version(&base_ds, version, "series").await?;
+        let resolved_version = dataset.version().version;
         if dataset.count_rows(None).await? == 0 {
-            return Ok(Vec::new());
+            return Ok((resolved_version, Vec::new()));
         }
 
         let mut clauses = Vec::new();
@@ -1039,7 +1158,199 @@ impl DicomLanceStore {
                 .then_with(|| a.series_number.cmp(&b.series_number))
                 .then_with(|| a.series_instance_uid.cmp(&b.series_instance_uid))
         });
-        Ok(rows)
+        Ok((resolved_version, rows))
+    }
+
+    /// Scans scalar metadata across `dicom_frames.lance` at an optional time-travel version with zero pixel I/O.
+    pub async fn query_frame_cohort_at_version(
+        &self,
+        version: Option<u64>,
+        study_uid: Option<&str>,
+        series_uid: Option<&str>,
+        modality: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<(u64, Vec<FrameCohortRow>), StoreError> {
+        let Some(base_ds) = self.get_frames_dataset().await? else {
+            if let Some(v) = version {
+                return Err(StoreError::NotFound(format!(
+                    "frames dataset version {v} not found"
+                )));
+            }
+            return Ok((0, Vec::new()));
+        };
+        let frames_ds = Self::checkout_dataset_version(&base_ds, version, "frames").await?;
+        let resolved_version = frames_ds.version().version;
+        if frames_ds.count_rows(None).await? == 0 {
+            return Ok((resolved_version, Vec::new()));
+        }
+
+        let mut clauses = Vec::new();
+        if let Some(st) = study_uid.map(str::trim).filter(|s| !s.is_empty()) {
+            let safe = validate_sql_literal(st, "study_instance_uid")?;
+            clauses.push(format!("study_instance_uid = '{safe}'"));
+        }
+        if let Some(sr) = series_uid.map(str::trim).filter(|s| !s.is_empty()) {
+            let safe = validate_sql_literal(sr, "series_instance_uid")?;
+            clauses.push(format!("series_instance_uid = '{safe}'"));
+        }
+
+        let mut scanner = frames_ds.scan();
+        scanner.project(&[
+            "study_instance_uid",
+            "series_instance_uid",
+            "sop_instance_uid",
+            "sop_class_uid",
+            "instance_number",
+            "frame_number",
+            "slice_sort_index",
+            "rows",
+            "columns",
+            "samples_per_pixel",
+            "bits_allocated",
+            "pixel_representation",
+            "photometric_interpretation",
+            "transfer_syntax_uid",
+            "rescale_slope",
+            "rescale_intercept",
+            "window_center",
+            "window_width",
+            "slice_location",
+            "slice_thickness",
+            "pixel_spacing_row_mm",
+            "pixel_spacing_col_mm",
+            "ipp_x",
+            "ipp_y",
+            "ipp_z",
+        ])?;
+        if !clauses.is_empty() {
+            scanner.filter(&clauses.join(" AND "))?;
+            scanner.prefilter(true);
+        }
+
+        let batches: Vec<RecordBatch> = scanner.try_into_stream().await?.try_collect().await?;
+        let mut rows = Vec::new();
+        let mut seen_studies: HashSet<String> = HashSet::new();
+        for batch in batches {
+            let studies = batch["study_instance_uid"].as_string::<i32>();
+            let series_col = batch["series_instance_uid"].as_string::<i32>();
+            let sops = batch["sop_instance_uid"].as_string::<i32>();
+            let classes = batch["sop_class_uid"].as_string::<i32>();
+            let inst_nums = batch["instance_number"].as_primitive::<Int32Type>();
+            let frame_nums = batch["frame_number"].as_primitive::<Int32Type>();
+            let sort_idxs = batch["slice_sort_index"].as_primitive::<Int32Type>();
+            let rows_col = batch["rows"].as_primitive::<Int32Type>();
+            let cols_col = batch["columns"].as_primitive::<Int32Type>();
+            let spp_col = batch["samples_per_pixel"].as_primitive::<Int32Type>();
+            let bits_col = batch["bits_allocated"].as_primitive::<Int32Type>();
+            let prep_col = batch["pixel_representation"].as_primitive::<Int32Type>();
+            let photo_col = batch["photometric_interpretation"].as_string::<i32>();
+            let ts_col = batch["transfer_syntax_uid"].as_string::<i32>();
+            let slope_col = batch["rescale_slope"].as_primitive::<Float64Type>();
+            let intercept_col = batch["rescale_intercept"].as_primitive::<Float64Type>();
+            let wc_col = batch["window_center"].as_primitive::<Float64Type>();
+            let ww_col = batch["window_width"].as_primitive::<Float64Type>();
+            let loc_col = batch["slice_location"].as_primitive::<Float64Type>();
+            let thick_col = batch["slice_thickness"].as_primitive::<Float64Type>();
+            let psr_col = batch["pixel_spacing_row_mm"].as_primitive::<Float64Type>();
+            let psc_col = batch["pixel_spacing_col_mm"].as_primitive::<Float64Type>();
+            let ix_col = batch["ipp_x"].as_primitive::<Float64Type>();
+            let iy_col = batch["ipp_y"].as_primitive::<Float64Type>();
+            let iz_col = batch["ipp_z"].as_primitive::<Float64Type>();
+
+            for i in 0..batch.num_rows() {
+                let st = studies.value(i).to_string();
+                seen_studies.insert(st.clone());
+                rows.push(FrameCohortRow {
+                    study_instance_uid: st,
+                    series_instance_uid: series_col.value(i).to_string(),
+                    sop_instance_uid: sops.value(i).to_string(),
+                    sop_class_uid: classes.value(i).to_string(),
+                    modality: String::new(),
+                    patient_id: String::new(),
+                    patient_name: String::new(),
+                    study_date: String::new(),
+                    series_description: String::new(),
+                    instance_number: inst_nums.value(i),
+                    frame_number: frame_nums.value(i),
+                    slice_sort_index: sort_idxs.value(i),
+                    rows: rows_col.value(i),
+                    columns: cols_col.value(i),
+                    samples_per_pixel: spp_col.value(i),
+                    bits_allocated: bits_col.value(i),
+                    pixel_representation: prep_col.value(i),
+                    photometric_interpretation: photo_col.value(i).to_string(),
+                    transfer_syntax_uid: ts_col.value(i).to_string(),
+                    rescale_slope: slope_col.value(i),
+                    rescale_intercept: intercept_col.value(i),
+                    window_center: wc_col.value(i),
+                    window_width: ww_col.value(i),
+                    slice_location: loc_col.value(i),
+                    slice_thickness: thick_col.value(i),
+                    pixel_spacing_row_mm: psr_col.value(i),
+                    pixel_spacing_col_mm: psc_col.value(i),
+                    ipp_x: ix_col.value(i),
+                    ipp_y: iy_col.value(i),
+                    ipp_z: iz_col.value(i),
+                });
+            }
+        }
+
+        if let Some(series_ds) = self.get_series_dataset().await? {
+            if !seen_studies.is_empty() {
+                let in_list = seen_studies
+                    .iter()
+                    .filter_map(|uid| validate_sql_literal(uid, "study_instance_uid").ok())
+                    .map(|safe| format!("'{safe}'"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let mut series_lookup: HashMap<(String, String), SeriesSummary> = HashMap::new();
+                if !in_list.is_empty() {
+                    let mut s_scan = series_ds.scan();
+                    s_scan.project(SERIES_PROJECTION)?;
+                    s_scan.filter(&format!("study_instance_uid IN ({in_list})"))?;
+                    let s_batches: Vec<RecordBatch> =
+                        s_scan.try_into_stream().await?.try_collect().await?;
+                    for row in Self::extract_series_rows(&s_batches, None, false) {
+                        series_lookup.insert(
+                            (row.study_instance_uid.clone(), row.series_instance_uid.clone()),
+                            row,
+                        );
+                    }
+                }
+                for r in &mut rows {
+                    if let Some(ser) = series_lookup
+                        .get(&(r.study_instance_uid.clone(), r.series_instance_uid.clone()))
+                    {
+                        r.modality = ser.modality.clone();
+                        r.patient_id = ser.patient_id.clone();
+                        r.patient_name = ser.patient_name.clone();
+                        r.study_date = ser.study_date.clone();
+                        r.series_description = ser.series_description.clone();
+                    }
+                }
+            }
+        }
+
+        if let Some(mod_filter) = modality
+            .map(str::trim)
+            .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("ALL"))
+        {
+            rows.retain(|r| r.modality.eq_ignore_ascii_case(mod_filter));
+        }
+
+        rows.sort_by(|a, b| {
+            a.study_instance_uid
+                .cmp(&b.study_instance_uid)
+                .then_with(|| a.series_instance_uid.cmp(&b.series_instance_uid))
+                .then_with(|| a.slice_sort_index.cmp(&b.slice_sort_index))
+                .then_with(|| a.frame_number.cmp(&b.frame_number))
+        });
+
+        if let Some(lim) = limit {
+            rows.truncate(lim.clamp(1, 100_000));
+        }
+
+        Ok((resolved_version, rows))
     }
 
     /// Queries DICOM instances across `dicom_frames.lance` with zero pixel blob I/O.

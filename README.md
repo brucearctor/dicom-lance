@@ -107,9 +107,14 @@ See [compose.yaml](compose.yaml), [deploy/k8s/dicom-lance.yaml](deploy/k8s/dicom
 ### Example `curl` Commands
 
 ```bash
-# Prometheus /metrics exposition & Lance telemetry
+# Prometheus /metrics exposition & Lance dataset versions / telemetry
 curl -s http://127.0.0.1:8090/metrics | head -n 30
+curl -s http://127.0.0.1:8090/api/datasets/versions | jq
 curl -s http://127.0.0.1:8090/api/stats | jq
+
+# Zero-pixel-I/O Lakehouse cohort export (CSV / NDJSON / JSON) with Lance time-travel
+curl -sf "http://127.0.0.1:8090/api/export/series?format=csv&modality=CT" -o /tmp/cohort_series.csv
+curl -sf "http://127.0.0.1:8090/api/export/frames?format=ndjson&version=1&limit=100" -o /tmp/cohort_frames_v1.ndjson
 
 # Hybrid BM25 + 768-d vector search across DICOM metadata, SR findings & radiomics
 curl -s "http://127.0.0.1:8090/api/search?q=spiculated+right+upper+lobe&mode=hybrid" | jq

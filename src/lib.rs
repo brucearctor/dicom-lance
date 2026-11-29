@@ -4,6 +4,7 @@ pub mod deid;
 pub mod dicom_ingest;
 pub mod dimse;
 pub mod embedding;
+pub mod export;
 pub mod metrics;
 pub mod part10;
 pub mod phantom;

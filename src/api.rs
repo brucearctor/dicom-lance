@@ -9,7 +9,8 @@ use std::time::Instant;
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Multipart, Path as AxumPath, Query, State};
 use axum::http::header::{
-    ACCEPT, AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, RANGE, VARY, WWW_AUTHENTICATE,
+    ACCEPT, AUTHORIZATION, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE, RANGE, VARY,
+    WWW_AUTHENTICATE,
 };
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
@@ -30,9 +31,13 @@ use crate::codecs::{
 };
 use crate::deid::DeidConfig;
 use crate::dicom_ingest::{parse_dicom_instances, parse_dicom_instances_with_deid, IngestError};
+use crate::export::{
+    format_cohort_ndjson, format_frames_cohort_csv, format_series_cohort_csv,
+    negotiate_cohort_format, CohortFormat,
+};
 use crate::metrics::{
-    audit_auth_failure, audit_compaction, audit_directory_ingest_blocked, audit_ingest,
-    audit_study_deleted, classify_http_route, AppMetrics, PROMETHEUS_CONTENT_TYPE,
+    audit_auth_failure, audit_cohort_export, audit_compaction, audit_directory_ingest_blocked,
+    audit_ingest, audit_study_deleted, classify_http_route, AppMetrics, PROMETHEUS_CONTENT_TYPE,
 };
 use crate::part10::{
     encode_reconstructed_part10, negotiate_wado_instance_accept, Part10TransferSyntax,
@@ -40,7 +45,7 @@ use crate::part10::{
 use crate::phantom::{generate_phantom_dicom_files, PhantomError};
 use crate::qido::{
     filter_instances, filter_series, filter_studies, format_instance_qido_json,
-    format_series_qido_json, format_study_qido_json, QidoQuery,
+    format_series_qido_json, format_study_qido_json, match_dicom_date_range, QidoQuery,
 };
 use crate::render::{
     negotiate_rendered_accept, parse_iccprofile_param, parse_quality_param, parse_viewport_param,
@@ -342,6 +347,9 @@ pub fn build_router_with_metrics(
     let protected_router = Router::new()
         .route("/metrics", get(get_metrics))
         .route("/api/stats", get(get_stats))
+        .route("/api/datasets/versions", get(get_dataset_versions))
+        .route("/api/export/series", get(export_series_cohort))
+        .route("/api/export/frames", get(export_frames_cohort))
         .route("/api/cache/invalidate", post(invalidate_cache))
         .route("/api/search", get(search_get).post(search_post))
         .route("/api/studies/{study}", delete(delete_study))
@@ -493,6 +501,141 @@ fn build_api_stats_response(stats: StoreStats, cfg: &ServerConfig) -> ApiStatsRe
 async fn get_stats(State(state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
     let stats = state.store.get_stats().await?;
     Ok(Json(build_api_stats_response(stats, &state.config)))
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct SeriesExportQuery {
+    pub format: Option<String>,
+    pub version: Option<u64>,
+    pub study_uid: Option<String>,
+    pub modality: Option<String>,
+    pub patient_id: Option<String>,
+    pub study_date: Option<String>,
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct FramesExportQuery {
+    pub format: Option<String>,
+    pub version: Option<u64>,
+    pub study_uid: Option<String>,
+    pub series_uid: Option<String>,
+    pub modality: Option<String>,
+    pub limit: Option<usize>,
+}
+
+async fn get_dataset_versions(State(state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
+    let versions = state.store.list_dataset_versions().await?;
+    Ok(Json(versions))
+}
+
+async fn export_series_cohort(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<SeriesExportQuery>,
+) -> Result<Response, ApiError> {
+    let format = negotiate_cohort_format(
+        query.format.as_deref(),
+        headers.get(ACCEPT).and_then(|v| v.to_str().ok()),
+    )
+    .map_err(ApiError::BadRequest)?;
+
+    let (resolved_version, mut rows) = state
+        .store
+        .query_series_rows_at_version(
+            query.version,
+            query.study_uid.as_deref(),
+            query.modality.as_deref(),
+            query.patient_id.as_deref(),
+        )
+        .await?;
+
+    if let Some(date_filter) = query
+        .study_date
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        rows.retain(|r| match_dicom_date_range(date_filter, &r.study_date));
+    }
+    if let Some(lim) = query.limit {
+        rows.truncate(lim.clamp(1, 100_000));
+    }
+
+    let payload = match format {
+        CohortFormat::Csv => format_series_cohort_csv(&rows),
+        CohortFormat::Ndjson => {
+            format_cohort_ndjson(&rows).map_err(|e| ApiError::BadRequest(e.to_string()))?
+        }
+        CohortFormat::Json => {
+            serde_json::to_string(&rows).map_err(|e| ApiError::BadRequest(e.to_string()))?
+        }
+    };
+
+    audit_cohort_export("series", format.as_str(), resolved_version, rows.len());
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, format.content_type())
+        .header(
+            CONTENT_DISPOSITION,
+            format!(
+                "attachment; filename=\"dicom-lance-series-v{resolved_version}.{}\"",
+                format.extension()
+            ),
+        )
+        .header("x-lance-dataset-version", resolved_version.to_string())
+        .header(VARY, "Accept")
+        .body(Body::from(payload))
+        .map_err(|e| ApiError::BadRequest(e.to_string()))
+}
+
+async fn export_frames_cohort(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<FramesExportQuery>,
+) -> Result<Response, ApiError> {
+    let format = negotiate_cohort_format(
+        query.format.as_deref(),
+        headers.get(ACCEPT).and_then(|v| v.to_str().ok()),
+    )
+    .map_err(ApiError::BadRequest)?;
+
+    let (resolved_version, rows) = state
+        .store
+        .query_frame_cohort_at_version(
+            query.version,
+            query.study_uid.as_deref(),
+            query.series_uid.as_deref(),
+            query.modality.as_deref(),
+            query.limit,
+        )
+        .await?;
+
+    let payload = match format {
+        CohortFormat::Csv => format_frames_cohort_csv(&rows),
+        CohortFormat::Ndjson => {
+            format_cohort_ndjson(&rows).map_err(|e| ApiError::BadRequest(e.to_string()))?
+        }
+        CohortFormat::Json => {
+            serde_json::to_string(&rows).map_err(|e| ApiError::BadRequest(e.to_string()))?
+        }
+    };
+
+    audit_cohort_export("frames", format.as_str(), resolved_version, rows.len());
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, format.content_type())
+        .header(
+            CONTENT_DISPOSITION,
+            format!(
+                "attachment; filename=\"dicom-lance-frames-v{resolved_version}.{}\"",
+                format.extension()
+            ),
+        )
+        .header("x-lance-dataset-version", resolved_version.to_string())
+        .header(VARY, "Accept")
+        .body(Body::from(payload))
+        .map_err(|e| ApiError::BadRequest(e.to_string()))
 }
 
 async fn invalidate_cache(State(state): State<AppState>) -> Result<impl IntoResponse, ApiError> {

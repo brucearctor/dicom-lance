@@ -25,6 +25,7 @@ use dicom_lance::dimse::{
     PATIENT_ROOT_QR_FIND_UID, STUDY_ROOT_QR_FIND_UID, STUDY_ROOT_QR_GET_UID,
 };
 use dicom_lance::embedding::{Embedder, HttpEmbedder};
+use dicom_lance::export::parse_csv_records_rfc4180;
 use dicom_lance::metrics::{AppMetrics, PROMETHEUS_CONTENT_TYPE};
 use dicom_lance::phantom::{
     generate_phantom_dicom_files, CT_DIM, CT_SEG_FRAMES, CT_SEG_SERIES_UID, CT_SERIES_UID,
@@ -3675,4 +3676,210 @@ async fn prometheus_metrics_http_wado_dimse_and_auth_end_to_end() {
     }
 
     scp_task.abort();
+}
+
+#[tokio::test]
+async fn lakehouse_time_travel_versions_and_cohort_export_end_to_end() {
+    let tmp = TempDir::new().unwrap();
+    let store = Arc::new(DicomLanceStore::new(tmp.path()));
+    seed_phantoms_into_store(&store).await.unwrap();
+    let app = build_router(store.clone(), None);
+
+    // 1. Query committed Lance versions before deletion
+    let ver_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/datasets/versions")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ver_res.status(), StatusCode::OK);
+    let versions: serde_json::Value =
+        serde_json::from_slice(&ver_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let initial_series_ver = versions["series_latest_version"].as_u64().unwrap();
+    let initial_frames_ver = versions["frames_latest_version"].as_u64().unwrap();
+    assert!(initial_series_ver >= 1);
+    assert!(initial_frames_ver >= 1);
+
+    // 2. Delete MR study (advances both Lance datasets to newer versions)
+    let del_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/studies/{MR_STUDY_UID}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_res.status(), StatusCode::OK);
+
+    // 3. Latest series CSV export reflects deletion (header + 3 CT/SR/SEG series rows)
+    let latest_csv_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/export/series?format=csv")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(latest_csv_res.status(), StatusCode::OK);
+    assert_eq!(
+        latest_csv_res.headers().get(header::CONTENT_TYPE).unwrap(),
+        "text/csv; charset=utf-8"
+    );
+    let latest_ver_hdr: u64 = latest_csv_res
+        .headers()
+        .get("x-lance-dataset-version")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(latest_ver_hdr > initial_series_ver);
+    let latest_csv = String::from_utf8(
+        latest_csv_res
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    let latest_records = parse_csv_records_rfc4180(&latest_csv);
+    assert_eq!(latest_records.len(), 4);
+    assert!(latest_records.iter().skip(1).all(|r| r.len() == 22));
+
+    // 4. Time-travel series JSON export at initial_series_ver recovers all 4 series including MR
+    let tt_series_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/export/series?format=json&version={initial_series_ver}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tt_series_res.status(), StatusCode::OK);
+    assert_eq!(
+        tt_series_res
+            .headers()
+            .get("x-lance-dataset-version")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap(),
+        initial_series_ver
+    );
+    let tt_series: Vec<serde_json::Value> = serde_json::from_slice(
+        &tt_series_res.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(tt_series.len(), 4);
+    assert!(tt_series.iter().any(|s| s["study_instance_uid"] == MR_STUDY_UID));
+
+    // 5. Frames NDJSON export: latest has 80 (CT 64 + SEG 16), time-travel recovers all 128 frames
+    let latest_frames_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/export/frames?format=ndjson")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(latest_frames_res.status(), StatusCode::OK);
+    let latest_ndjson = String::from_utf8(
+        latest_frames_res
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert_eq!(latest_ndjson.lines().count(), CT_SLICES + CT_SEG_FRAMES);
+
+    let tt_frames_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/export/frames?format=ndjson&version={initial_frames_ver}"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tt_frames_res.status(), StatusCode::OK);
+    let tt_ndjson = String::from_utf8(
+        tt_frames_res
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert_eq!(
+        tt_ndjson.lines().count(),
+        CT_SLICES + CT_SEG_FRAMES + MR_SLICES
+    );
+    let first_frame: serde_json::Value =
+        serde_json::from_str(tt_ndjson.lines().next().unwrap()).unwrap();
+    assert!(first_frame.get("pixel_bytes").is_none());
+
+    // 6. Modality filter, 400 on invalid format, and 404 on unknown snapshot version
+    let ct_only = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/export/frames?format=csv&modality=CT")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ct_only.status(), StatusCode::OK);
+    let ct_csv = String::from_utf8(
+        ct_only.into_body().collect().await.unwrap().to_bytes().to_vec(),
+    )
+    .unwrap();
+    assert_eq!(ct_csv.lines().count(), CT_SLICES + 1);
+
+    let bad_fmt = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/export/series?format=xml")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_fmt.status(), StatusCode::BAD_REQUEST);
+
+    let missing_ver = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/export/frames?format=json&version=999999")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_ver.status(), StatusCode::NOT_FOUND);
 }

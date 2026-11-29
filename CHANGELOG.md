@@ -7,6 +7,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Added
+- **Lakehouse Cohort Export & Lance Time-Travel API (`src/export.rs`, `src/store.rs`, `src/api.rs`)**:
+  - Added `GET /api/datasets/versions` listing committed Lance manifest versions and UTC timestamps for `dicom_series.lance` and `dicom_frames.lance`.
+  - Added zero-pixel-I/O cohort export routes at `GET /api/export/series` and `GET /api/export/frames` supporting **RFC 4180 CSV**, **NDJSON**, and **JSON**, metadata filtering, and `?version=<u64>` **Lance time-travel snapshot** checkout with `X-Lance-Dataset-Version` and `Content-Disposition` headers.
 - **Prometheus `/metrics` Telemetry & Structured Security Audit Logs (`src/metrics.rs`, `src/api.rs`, `src/dimse.rs`, `src/main.rs`)**:
   - Added lock-free Prometheus text exposition (`GET /metrics`, Bearer-protected when `API_TOKEN` is configured) tracking HTTP request counts and latency buckets (`dicom_lance_http_requests_total`, `dicom_lance_http_request_duration_seconds`), auth failures, streamed WADO-RS bytes, DIMSE associations/active gauge/commands/`C-GET` sub-ops, and live Lance v2.2 row/fragment/version/cache-hit gauges.
   - Added UID-free route normalization (`classify_http_route`), Prometheus label escaping (`escape_prom_label_value`), and structured `tracing` audit events under target `"audit"` (`auth_failure`, `directory_ingest_blocked`, `ingest`, `study_deleted`, `lance_compaction`, `dimse_association`, `dimse_command`).
