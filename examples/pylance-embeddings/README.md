@@ -2,30 +2,35 @@
 
 Recompute and push 768-d multimodal embeddings directly into **`dicom_series.lance`** and **`dicom_frames.lance`** (`Lance v2.2` + `Blob V2`) from Python/NumPy/PyTorch while a `dicom-lance` server is live.
 
-## Quickstart
+## Quickstart (CPU-Only — No GPU Required)
+
+All embedding generation, zero-copy `Blob V2` reading, and head-to-head benchmarking run completely on CPU with no GPU or CUDA required:
 
 ```bash
 cd examples/pylance-embeddings
-uv sync
+uv sync --locked
 
-# Re-embed with pure-NumPy 768-d radiomics and invalidate live server dataset handles
+# 1. Re-embed with pure-NumPy 768-d radiomics and invalidate live server dataset handles (CPU)
 uv run dicom-lance-embed --data-dir ../../data --reload-url http://127.0.0.1:8090
+
+# 2. Reproduce the CPU Python ML DataLoader head-to-head benchmark (pylance vs SQLite + flat files)
+uv run python -m dicom_lance_embed.bench --frames 2048 --dim 512 --batch-size 32 --batches 64
 ```
 
 ### Foundation Model & HTTP Embedding Backends
 
-1. **BioMedCLIP (vision-language, optional heavy dependency group):**
-   ```bash
-   uv sync --extra biomedclip
-   uv run dicom-lance-embed --backend biomedclip --data-dir ../../data --reload-url http://127.0.0.1:8090
-   ```
-2. **OpenAI-compatible `/v1/embeddings` (Ollama, vLLM, TEI, OpenAI):**
+1. **OpenAI-compatible `/v1/embeddings` (Ollama / `llama.cpp` server on CPU, TEI, OpenAI):**
    ```bash
    uv run dicom-lance-embed --backend openai \
      --embedder-url http://127.0.0.1:11434/v1/embeddings \
      --model nomic-embed-text \
      --data-dir ../../data \
      --reload-url http://127.0.0.1:8090
+   ```
+2. **BioMedCLIP (optional heavy dependency group, runs on CPU with `--device cpu`):**
+   ```bash
+   uv sync --extra biomedclip
+   uv run dicom-lance-embed --backend biomedclip --device cpu --data-dir ../../data --reload-url http://127.0.0.1:8090
    ```
 
 ## How It Works

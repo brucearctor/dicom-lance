@@ -9,6 +9,8 @@ import {
   type FrameDescriptor,
 } from '../api/client';
 import { mapSeriesFramesToMetadata } from '../cornerstone/seriesMapping';
+import { findNearestSliceIndexForZ, parseSrReportSections } from '../cornerstone/srReport';
+import { resolveWorkstationShortcut } from '../cornerstone/workstationShortcuts';
 import {
   compositeSegMasksRgba,
   extractMultipartFirstPart,
@@ -271,6 +273,49 @@ describe('Hegel PBT — frontend helpers & Cornerstone frame mapping', () => {
         wrapped,
       );
       expect(unpacked).toEqual(payload);
+    });
+  });
+
+  test('parses arbitrary SR strings without panicking and finds minimal |ipp_z - target| slice', () => {
+    hegel.test((tc) => {
+      const txt = tc.draw(gs.text({ maxSize: 120 }));
+      const parsed = parseSrReportSections(txt);
+      expect(Array.isArray(parsed)).toBe(true);
+      if (txt.trim().length > 0) {
+        expect(parsed.length).toBeGreaterThan(0);
+      }
+
+      const zVals = tc.draw(
+        gs.arrays(gs.floats({ minValue: -500, maxValue: 500, allowNan: false, allowInfinity: false }), {
+          minSize: 1,
+          maxSize: 32,
+        }),
+      );
+      const target = tc.draw(
+        gs.floats({ minValue: -500, maxValue: 500, allowNan: false, allowInfinity: false }),
+      );
+      const frames = zVals.map((ipp_z) => ({ ipp_z }));
+      const idx = findNearestSliceIndexForZ(frames, target);
+      expect(idx).not.toBeNull();
+      const bestDist = Math.abs(frames[idx!].ipp_z - target);
+      for (const f of frames) {
+        expect(bestDist).toBeLessThanOrEqual(Math.abs(f.ipp_z - target) + 1e-9);
+      }
+
+      const key = tc.draw(gs.sampledFrom(['[', ']', '1', '2', 'r', 'm', 's', 'Escape'] as const));
+      expect(
+        resolveWorkstationShortcut(
+          key,
+          { ctrlKey: true },
+          {
+            viewMode: 'stack',
+            isVolumetric: true,
+            hasSegmentations: true,
+            hasOpenDrawer: true,
+            presetCount: 5,
+          },
+        ),
+      ).toBeNull();
     });
   });
 });

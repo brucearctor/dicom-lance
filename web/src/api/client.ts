@@ -116,6 +116,9 @@ export interface StoreStats {
   deidentify_enabled?: boolean;
   auth_enabled?: boolean;
   allow_directory_ingest?: boolean;
+  dimse_enabled?: boolean;
+  dimse_ae_title?: string | null;
+  dimse_port?: number | null;
   blob_v2_kind_sample: string | null;
   blob_v2_inline_threshold_bytes: number;
   series_dataset: DatasetStats;
@@ -237,6 +240,17 @@ export const WINDOW_PRESETS: WindowPreset[] = [
   { id: 'bone', label: 'Bone (300/1500)', wc: 300, ww: 1500 },
   { id: 'brain', label: 'Brain (40/80)', wc: 40, ww: 80 },
 ];
+
+export const MR_WINDOW_PRESETS: WindowPreset[] = [
+  { id: 'auto', label: 'Auto (DICOM)', wc: null, ww: null },
+  { id: 'mr-brain', label: 'MR Brain (420/850)', wc: 420, ww: 850 },
+  { id: 'mr-contrast', label: 'MR Contrast (350/500)', wc: 350, ww: 500 },
+  { id: 'mr-wide', label: 'MR Wide (600/1600)', wc: 600, ww: 1600 },
+];
+
+export function getPresetsForModality(modality: string | undefined): WindowPreset[] {
+  return modality?.trim().toUpperCase() === 'MR' ? MR_WINDOW_PRESETS : WINDOW_PRESETS;
+}
 
 export function computeVoiRange(wc: number, ww: number): { lower: number; upper: number } {
   const safeCenter = Number.isFinite(wc) ? wc : 40;

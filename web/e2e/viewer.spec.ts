@@ -407,13 +407,38 @@ test.describe('DICOM on Lance Workstation (Hermetic Tier-2 E2E)', () => {
     await opacitySlider.fill('60');
     await expect(page.getByText('60%')).toBeVisible();
 
+    // Open Clinical Reports drawer alongside CT viewport & verify copy + Escape close
+    const reportsBtn = page.getByRole('button', { name: /Reports \(1\)/i });
+    await expect(reportsBtn).toBeVisible();
+    await reportsBtn.click();
+    const reportsPanel = page.getByRole('complementary', { name: 'Clinical Reports' });
+    await expect(reportsPanel).toBeVisible();
+    await expect(reportsPanel.getByText(/Lung-RADS 4B/)).toBeVisible();
+
+    const reportsA11y = await new AxeBuilder({ page })
+      .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'])
+      .options({ rules: { 'target-size': { enabled: true } } })
+      .analyze();
+    expect(reportsA11y.violations).toEqual([]);
+
+    await page.keyboard.press('Escape');
+    await expect(reportsPanel).toBeHidden();
+
+    // Verify toolbar ArrowRight / Home roving focus navigation (skipping disabled 3D MPR)
+    const stackBtn = page.getByRole('button', { name: '2D Stack' });
+    await stackBtn.focus();
+    await page.keyboard.press('ArrowRight');
+    await expect(page.getByRole('button', { name: 'W/L', exact: true })).toBeFocused();
+    await page.keyboard.press('Home');
+    await expect(stackBtn).toBeFocused();
+
     // Open Measurements drawer alongside SEG controls
     const measBtn = page.getByRole('button', { name: /Measurements/i });
     await measBtn.click();
     const measPanel = page.getByRole('complementary', { name: 'Measurements' });
     await expect(measPanel).toBeVisible();
 
-    // WCAG 2.2 AA accessibility audit with Similar Slices, Measurements, and SEG Overlay expanded
+    // WCAG 2.2 AA accessibility audit with Measurements and SEG Overlay expanded
     const a11yResults = await new AxeBuilder({ page })
       .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'])
       .options({ rules: { 'target-size': { enabled: true } } })

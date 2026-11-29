@@ -360,6 +360,9 @@ export function App() {
             <span className="pill">
               Frames: {stats?.frames_dataset.row_count ?? 0}
             </span>
+            {stats?.dimse_enabled && stats?.dimse_port && (
+              <span className="pill">DIMSE :{stats.dimse_port}</span>
+            )}
           </div>
         </div>
 

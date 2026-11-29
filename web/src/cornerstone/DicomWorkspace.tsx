@@ -30,11 +30,11 @@ import {
   fetchSimilarFrames,
   type FrameDescriptor,
   getAuthHeaders,
+  getPresetsForModality,
   type SegmentationMetadata,
   type SeriesSummary,
   type SimilarFrameHit,
   stowDicomParts,
-  WINDOW_PRESETS,
 } from '../api/client';
 import { initCornerstoneOnce, prepareSeriesImageIds, type ToolMode } from './init';
 import {
@@ -50,6 +50,8 @@ import {
   resliceSegVolumesToCanvasRgba,
   type SegSegmentVolume,
 } from './segOverlay';
+import { findNearestSliceIndexForZ, parseSrReportSections } from './srReport';
+import { isEditableEventTarget, resolveWorkstationShortcut } from './workstationShortcuts';
 
 interface DicomWorkspaceProps {
   series: SeriesSummary | null;
@@ -163,7 +165,11 @@ export function DicomWorkspace({
   const [findingsNote, setFindingsNote] = useState<string>('');
   const [savingSr, setSavingSr] = useState<boolean>(false);
   const [srSaveStatus, setSrSaveStatus] = useState<string | null>(null);
+  const [showReports, setShowReports] = useState<boolean>(false);
+  const [reportCopyStatus, setReportCopyStatus] = useState<string | null>(null);
+  const [mprFocalPoint, setMprFocalPoint] = useState<[number, number, number] | null>(null);
 
+  const toolbarRef = useRef<HTMLDivElement | null>(null);
   const stackElRef = useRef<HTMLDivElement | null>(null);
   const segCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const segMaskCacheRef = useRef<Map<string, Uint8Array>>(new Map());
@@ -205,6 +211,9 @@ export function DicomWorkspace({
     setMeasurementLabels({});
     setFindingsNote('');
     setSrSaveStatus(null);
+    setShowReports(false);
+    setReportCopyStatus(null);
+    setMprFocalPoint(null);
   }, [series?.series_instance_uid]);
 
   useEffect(() => {
@@ -219,6 +228,7 @@ export function DicomWorkspace({
     }
 
     let cancelled = false;
+    let detachMprFocal: (() => void) | null = null;
     const activeSeries = series;
 
     async function mountViewports() {
@@ -281,7 +291,14 @@ export function DicomWorkspace({
         tg.addTool(BidirectionalTool.toolName);
         tg.addTool(EllipticalROITool.toolName);
         if (viewMode === 'mpr') {
-          tg.addTool(CrosshairsTool.toolName);
+          tg.addTool(CrosshairsTool.toolName, {
+            getReferenceLineColor: (viewportId: string) => {
+              if (viewportId === 'MPR_AXIAL') return '#38bdf8';
+              if (viewportId === 'MPR_SAGITTAL') return '#facc15';
+              if (viewportId === 'MPR_CORONAL') return '#34d399';
+              return '#e2e8f0';
+            },
+          });
         }
         tg.setToolActive(StackScrollTool.toolName, {
           bindings: [{ mouseButton: ToolEnums.MouseBindings.Wheel }],
@@ -418,6 +435,19 @@ export function DicomWorkspace({
 
           applyActiveTool(toolGroupId, toolMode, 'mpr');
           engine.renderViewports(vpIds);
+
+          const syncFocal = () => {
+            const axVp = engine.getViewport('MPR_AXIAL') as Types.IVolumeViewport | undefined;
+            const fp = axVp?.getCamera()?.focalPoint;
+            if (fp && fp.every((c) => Number.isFinite(c))) {
+              setMprFocalPoint([fp[0], fp[1], fp[2]]);
+            }
+          };
+          syncFocal();
+          axialEl.addEventListener(Enums.Events.CAMERA_MODIFIED, syncFocal);
+          detachMprFocal = () => {
+            axialEl.removeEventListener(Enums.Events.CAMERA_MODIFIED, syncFocal);
+          };
         }
       } catch (err) {
         if (!cancelled) {
@@ -431,6 +461,7 @@ export function DicomWorkspace({
 
     return () => {
       cancelled = true;
+      detachMprFocal?.();
       try {
         ToolGroupManager.destroyToolGroup(toolGroupId);
       } catch {
@@ -958,6 +989,7 @@ export function DicomWorkspace({
     }
     if (!series || !activeFrame) return;
     setShowMeasurements(false);
+    setShowReports(false);
     setShowSimilar(true);
     setSimilarLoading(true);
     setSimilarError(null);
@@ -980,8 +1012,25 @@ export function DicomWorkspace({
 
   const handleToggleMeasurements = () => {
     setShowSimilar(false);
+    setShowReports(false);
     setShowMeasurements((prev) => !prev);
     syncMeasurements();
+  };
+
+  const handleToggleReports = () => {
+    setShowSimilar(false);
+    setShowMeasurements(false);
+    setReportCopyStatus(null);
+    setShowReports((prev) => !prev);
+  };
+
+  const handleCopySrReport = async (text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setReportCopyStatus('Report copied to clipboard.');
+    } catch {
+      setReportCopyStatus('Clipboard copy unavailable.');
+    }
   };
 
   const handleRemoveMeasurement = (uid: string) => {
@@ -1060,26 +1109,39 @@ export function DicomWorkspace({
     [siblingSeries],
   );
 
-  const handlePreset = (id: string) => {
-    setPresetId(id);
-    const preset = WINDOW_PRESETS.find((p) => p.id === id);
-    if (!preset || !series || !engineRef.current) return;
+  const srSiblingSeries = useMemo(
+    () => siblingSeries.filter((s) => s.modality === 'SR'),
+    [siblingSeries],
+  );
 
-    const wc = preset.wc ?? series.window_center_default;
-    const ww = preset.ww ?? series.window_width_default;
-    const voiRange = computeVoiRange(wc, ww);
+  const activePresets = useMemo(
+    () => getPresetsForModality(series?.modality),
+    [series?.modality],
+  );
 
-    for (const vpId of viewportIdsRef.current) {
-      const vp = engineRef.current.getViewport(vpId) as
-        | Types.IStackViewport
-        | Types.IVolumeViewport
-        | undefined;
-      vp?.setProperties({ voiRange });
-      vp?.render();
-    }
-  };
+  const handlePreset = useCallback(
+    (id: string) => {
+      setPresetId(id);
+      const preset = activePresets.find((p) => p.id === id);
+      if (!preset || !series || !engineRef.current) return;
 
-  const handleResetView = () => {
+      const wc = preset.wc ?? series.window_center_default;
+      const ww = preset.ww ?? series.window_width_default;
+      const voiRange = computeVoiRange(wc, ww);
+
+      for (const vpId of viewportIdsRef.current) {
+        const vp = engineRef.current.getViewport(vpId) as
+          | Types.IStackViewport
+          | Types.IVolumeViewport
+          | undefined;
+        vp?.setProperties({ voiRange });
+        vp?.render();
+      }
+    },
+    [activePresets, series],
+  );
+
+  const handleResetView = useCallback(() => {
     if (!engineRef.current) return;
     setPresetId('auto');
     for (const vpId of viewportIdsRef.current) {
@@ -1099,9 +1161,9 @@ export function DicomWorkspace({
       }
       vp?.render();
     }
-  };
+  }, [series]);
 
-  const handleSliceChange = async (nextIdx: number) => {
+  const handleSliceChange = useCallback(async (nextIdx: number) => {
     setSliceIndex(nextIdx);
     const vp = engineRef.current?.getViewport('STACK_AXIAL') as
       | Types.IStackViewport
@@ -1109,7 +1171,152 @@ export function DicomWorkspace({
     if (vp) {
       await vp.setImageIdIndex(nextIdx);
     }
-  };
+  }, []);
+
+  const handleJumpToReportZ = useCallback(
+    async (targetZMm: number) => {
+      const targetIdx = findNearestSliceIndexForZ(frames, targetZMm);
+      if (targetIdx === null) return;
+      if (viewMode !== 'stack') {
+        setViewMode('stack');
+        onNavigateToSlice?.(series?.series_instance_uid ?? '', targetIdx);
+        return;
+      }
+      await handleSliceChange(targetIdx);
+    },
+    [frames, viewMode, series?.series_instance_uid, onNavigateToSlice, handleSliceChange],
+  );
+
+  // Roving tabindex fallback for toolbar arrow-key navigation when native focusgroup is unavailable
+  useEffect(() => {
+    const bar = toolbarRef.current;
+    if (!bar || 'focusGroup' in HTMLElement.prototype) return;
+
+    const getButtons = () =>
+      Array.from(bar.querySelectorAll<HTMLButtonElement>('button:not([disabled])'));
+
+    const buttons = getButtons();
+    if (buttons.length > 0) {
+      const hasZero = buttons.some((b) => b.tabIndex === 0);
+      if (!hasZero) {
+        buttons.forEach((b, idx) => {
+          b.tabIndex = idx === 0 ? 0 : -1;
+        });
+      } else {
+        for (const b of buttons) {
+          if (b.tabIndex !== 0) b.tabIndex = -1;
+        }
+      }
+    }
+
+    const onFocusIn = (evt: FocusEvent) => {
+      const target = evt.target as HTMLButtonElement | null;
+      if (!target || target.tagName !== 'BUTTON') return;
+      const list = getButtons();
+      if (!list.includes(target)) return;
+      for (const b of list) {
+        b.tabIndex = b === target ? 0 : -1;
+      }
+    };
+
+    const onKeyDown = (evt: KeyboardEvent) => {
+      const list = getButtons();
+      if (list.length === 0) return;
+      const activeIdx = list.indexOf(document.activeElement as HTMLButtonElement);
+      if (activeIdx === -1) return;
+
+      const isRtl = getComputedStyle(bar).direction === 'rtl';
+      let nextIdx: number | null = null;
+      if (evt.key === 'ArrowRight') {
+        nextIdx = (activeIdx + (isRtl ? -1 : 1) + list.length) % list.length;
+      } else if (evt.key === 'ArrowLeft') {
+        nextIdx = (activeIdx + (isRtl ? 1 : -1) + list.length) % list.length;
+      } else if (evt.key === 'Home') {
+        nextIdx = 0;
+      } else if (evt.key === 'End') {
+        nextIdx = list.length - 1;
+      }
+      if (nextIdx !== null) {
+        evt.preventDefault();
+        for (const b of list) b.tabIndex = -1;
+        list[nextIdx].tabIndex = 0;
+        list[nextIdx].focus();
+      }
+    };
+
+    bar.addEventListener('focusin', onFocusIn);
+    bar.addEventListener('keydown', onKeyDown);
+    return () => {
+      bar.removeEventListener('focusin', onFocusIn);
+      bar.removeEventListener('keydown', onKeyDown);
+    };
+  }, [viewMode, segmentations.length, srSiblingSeries.length, series?.series_instance_uid]);
+
+  // Global keyboard shortcuts ([ / ] slice scroll, 1-5 presets, R reset, M MPR, S SEG, Escape close drawer)
+  useEffect(() => {
+    const onKeyDown = (evt: KeyboardEvent) => {
+      if (isEditableEventTarget(evt.target)) return;
+      const action = resolveWorkstationShortcut(
+        evt.key,
+        { ctrlKey: evt.ctrlKey, metaKey: evt.metaKey, altKey: evt.altKey },
+        {
+          viewMode,
+          isVolumetric: Boolean(series?.is_volumetric),
+          hasSegmentations: segmentations.length > 0,
+          hasOpenDrawer: showSimilar || showMeasurements || showReports,
+          presetCount: activePresets.length,
+        },
+      );
+      if (!action) return;
+      evt.preventDefault();
+
+      switch (action.type) {
+        case 'closeDrawer':
+          setShowSimilar(false);
+          setShowMeasurements(false);
+          setShowReports(false);
+          break;
+        case 'sliceDelta': {
+          const next = Math.min(Math.max(0, sliceIndex + action.delta), Math.max(0, frames.length - 1));
+          if (next !== sliceIndex && frames.length > 0) {
+            void handleSliceChange(next);
+          }
+          break;
+        }
+        case 'presetIndex': {
+          const chosen = activePresets[action.index];
+          if (chosen) {
+            handlePreset(chosen.id);
+          }
+          break;
+        }
+        case 'resetView':
+          handleResetView();
+          break;
+        case 'toggleViewMode':
+          setViewMode((prev) => (prev === 'stack' ? 'mpr' : 'stack'));
+          break;
+        case 'toggleSegOverlay':
+          setSegOverlayEnabled((prev) => !prev);
+          break;
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    viewMode,
+    series?.is_volumetric,
+    segmentations.length,
+    showSimilar,
+    showMeasurements,
+    showReports,
+    activePresets,
+    sliceIndex,
+    frames.length,
+    handleSliceChange,
+    handlePreset,
+    handleResetView,
+  ]);
 
   if (!series) {
     return (
@@ -1147,13 +1354,19 @@ export function DicomWorkspace({
     );
   }
 
-  const activePreset = WINDOW_PRESETS.find((p) => p.id === presetId);
+  const activePreset = activePresets.find((p) => p.id === presetId);
   const hudWc = activePreset?.wc ?? series.window_center_default;
   const hudWw = activePreset?.ww ?? series.window_width_default;
 
   return (
     <>
-      <div className="viewer-toolbar" role="toolbar" aria-label="Viewer controls">
+      <div
+        ref={toolbarRef}
+        className="viewer-toolbar"
+        role="toolbar"
+        aria-label="Viewer controls"
+        {...({ focusgroup: 'toolbar wrap' } as Record<string, string>)}
+      >
         <div className="toolbar-group" role="group" aria-label="Viewport layout mode">
           <button
             type="button"
@@ -1183,6 +1396,7 @@ export function DicomWorkspace({
             </button>
           )}
         </div>
+        <span className="toolbar-separator" role="separator" aria-orientation="vertical" />
 
         <div className="toolbar-group" role="group" aria-label="Interactive pointer tools">
           {(
@@ -1216,9 +1430,10 @@ export function DicomWorkspace({
             </button>
           )}
         </div>
+        <span className="toolbar-separator" role="separator" aria-orientation="vertical" />
 
         <div className="toolbar-group" role="group" aria-label="Window level presets">
-          {WINDOW_PRESETS.map((preset) => (
+          {activePresets.map((preset) => (
             <button
               key={preset.id}
               type="button"
@@ -1233,6 +1448,7 @@ export function DicomWorkspace({
             Reset View
           </button>
         </div>
+        <span className="toolbar-separator" role="separator" aria-orientation="vertical" />
 
         <div className="toolbar-group" role="group" aria-label="Segmentation and similarity search">
           {segmentations.length > 0 && (
@@ -1271,6 +1487,16 @@ export function DicomWorkspace({
           >
             {measurements.length > 0 ? `Measurements (${measurements.length})` : 'Measurements'}
           </button>
+          {srSiblingSeries.length > 0 && (
+            <button
+              type="button"
+              className="btn"
+              aria-expanded={showReports}
+              onClick={handleToggleReports}
+            >
+              Reports ({srSiblingSeries.length})
+            </button>
+          )}
         </div>
       </div>
 
@@ -1417,7 +1643,13 @@ export function DicomWorkspace({
                   aria-hidden="true"
                 />
               )}
-              <div className="viewport-hud">Axial · W:{hudWw} L:{hudWc}</div>
+              <div className="viewport-hud">
+                Axial
+                {mprFocalPoint
+                  ? ` · (${mprFocalPoint.map((c) => c.toFixed(1)).join(', ')}) mm`
+                  : ''}
+                {` · W:${hudWw} L:${hudWc}`}
+              </div>
             </div>
             <div className="viewport-cell">
               <div
@@ -1582,6 +1814,74 @@ export function DicomWorkspace({
             >
               {savingSr ? 'Saving SR...' : 'Save DICOM SR (STOW-RS)'}
             </button>
+          </aside>
+        )}
+
+        {showReports && srSiblingSeries.length > 0 && (
+          <aside className="similar-panel scroller" aria-label="Clinical Reports">
+            <div className="similar-panel-header">
+              <h2 className="similar-panel-title">Clinical Reports</h2>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => setShowReports(false)}
+              >
+                Close
+              </button>
+            </div>
+            <p className="similar-panel-sub">
+              Paired DICOM Structured Reports (`TID 1500` / clinical narrative) alongside {series.modality}.
+            </p>
+            {reportCopyStatus && (
+              <div role="status" aria-live="polite" className="similar-status">
+                {reportCopyStatus}
+              </div>
+            )}
+            <div className="similar-list">
+              {srSiblingSeries.map((sr) => {
+                const entries = parseSrReportSections(sr.sr_text);
+                return (
+                  <section key={sr.series_instance_uid} className="sr-report-block">
+                    <div className="similar-hit-top">
+                      <span className="similar-hit-label">{sr.series_description}</span>
+                      <button
+                        type="button"
+                        className="btn sr-jump-btn"
+                        disabled={!sr.sr_text.trim()}
+                        onClick={() => void handleCopySrReport(sr.sr_text)}
+                      >
+                        Copy Report
+                      </button>
+                    </div>
+                    {entries.length === 0 ? (
+                      <p className="similar-status">No structured text content extracted.</p>
+                    ) : (
+                      <dl className="sr-findings-list">
+                        {entries.map((entry, idx) => (
+                          <div key={`${sr.series_instance_uid}-${idx}`} className="sr-finding-row">
+                            <dt>{entry.label}</dt>
+                            <dd>
+                              {entry.value}
+                              {entry.sliceZMm !== null && frames.length > 0 && (
+                                <div>
+                                  <button
+                                    type="button"
+                                    className="btn sr-jump-btn"
+                                    onClick={() => void handleJumpToReportZ(entry.sliceZMm!)}
+                                  >
+                                    Jump to z = {entry.sliceZMm.toFixed(1)} mm
+                                  </button>
+                                </div>
+                              )}
+                            </dd>
+                          </div>
+                        ))}
+                      </dl>
+                    )}
+                  </section>
+                );
+              })}
+            </div>
           </aside>
         )}
       </div>

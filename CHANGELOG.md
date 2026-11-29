@@ -7,7 +7,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Added
-- **Async DIMSE `C-ECHO` / `C-STORE` SCP & SCU Helpers (`src/dimse.rs`, `src/main.rs`, `src/api.rs`)**:
+- **Clinical Workstation UX Polish & CPU-Only AI Workflow (`web/src/`, `examples/pylance-embeddings/`)**:
+  - Added inline **Clinical Reports** drawer (`Reports (N)`) in `DicomWorkspace.tsx` paired with imaging series (`parseSrReportSections`, `findNearestSliceIndexForZ`), including clipboard copy with live status feedback and one-click `Jump to z = ... mm` slice links.
+  - Added modality-aware window presets (`getPresetsForModality`: CT vs `MR Brain`/`MR Contrast`/`MR Wide`), color-coded 3D MPR crosshairs (`#38bdf8`/`#facc15`/`#34d399`) with live `x, y, z mm` focal coordinates in the Axial HUD, and topbar `DIMSE :port` telemetry pill.
+  - Added accessible toolbar separators, `focusgroup="toolbar wrap"` + roving-tabindex arrow/Home/End keyboard fallback, workstation shortcuts (`[`/`]`, `1`–`5`, `R`, `M`, `S`, `Escape`), coarse-pointer touch sizing, and `forced-colors` rules.
+  - Updated `examples/pylance-embeddings/README.md` with CPU-only zero-GPU workflows (`RadiomicsEmbedder`, Ollama/`llama.cpp` `/v1/embeddings`, `BioMedCLIP --device cpu`, and `dicom_lance_embed.bench`).
+- **Async DIMSE `C-ECHO` / `C-STORE` SCP & Full PS3.18 QIDO-RS Hierarchy (`src/dimse.rs`, `src/main.rs`, `src/api.rs`)**:
   - Implemented pure-Rust PS3.8 Upper Layer PDU + PS3.7 `DIMSE-C` codecs (`A-ASSOCIATE-RQ`/`AC`/`RJ`, `P-DATA-TF` multi-PDU streaming, `A-RELEASE`, `A-ABORT`), Group `0000` command encoding/decoding, and PS3.10 `build_part10_from_dimse_dataset` / `extract_dimse_dataset_from_part10` wrappers.
   - Added `--dimse-port` (`DIMSE_PORT`), `--dimse-host` (`DIMSE_HOST`), `--dimse-ae-title` (`DIMSE_AE_TITLE`), and `--dimse-strict-ae` (`DIMSE_STRICT_AE`) CLI/env options, bounded concurrent associations, PS3.15 de-identification during `C-STORE`, `/api/stats` DIMSE telemetry, and `send_c_echo` / `send_c_store_part10_batch` SCU helpers.
 - **Full PS3.18 QIDO-RS Hierarchy (`src/qido.rs`, `src/store.rs`, `src/api.rs`)**:

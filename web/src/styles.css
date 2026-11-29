@@ -190,8 +190,17 @@ select {
   cursor: pointer;
 }
 
-.btn:hover:not(:disabled) {
-  filter: brightness(0.95);
+@media (hover: hover) {
+  .btn:hover:not(:disabled) {
+    filter: brightness(0.95);
+  }
+}
+
+@media (pointer: coarse) {
+  .btn {
+    min-height: 44px;
+    min-width: 44px;
+  }
 }
 
 .btn:disabled {
@@ -860,6 +869,73 @@ dialog.upload-dialog::backdrop {
   min-height: 24px;
   margin: 0;
   cursor: pointer;
+}
+
+.toolbar-separator {
+  width: 1px;
+  align-self: stretch;
+  border-inline-start: 1px solid var(--border-color);
+  margin: 0 0.15rem;
+}
+
+.sr-report-block {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+  padding: 0.65rem;
+  border-radius: 0.45rem;
+  border: 1px solid #334155;
+  background-color: #1e293b;
+}
+
+.sr-findings-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  margin: 0;
+}
+
+.sr-finding-row {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  padding: 0.4rem 0.5rem;
+  border-radius: 0.35rem;
+  background-color: #0f172a;
+  border: 1px solid #334155;
+}
+
+.sr-finding-row dt {
+  font-size: 0.75rem;
+  font-weight: 700;
+  color: #bae6fd;
+}
+
+.sr-finding-row dd {
+  margin: 0;
+  font-size: 0.82rem;
+  color: #f8fafc;
+  word-break: break-word;
+}
+
+.sr-jump-btn {
+  align-self: flex-start;
+  margin-top: 0.25rem;
+  min-height: 30px;
+  padding: 0.2rem 0.55rem;
+  font-size: 0.76rem;
+}
+
+@media (forced-colors: active) {
+  .btn[aria-pressed="true"],
+  .btn[aria-expanded="true"] {
+    outline: 2px solid Highlight;
+    background-color: Highlight;
+    color: HighlightText;
+  }
+  .toolbar-separator {
+    border-color: ButtonText;
+  }
 }
 
 @media (max-width: 960px) {

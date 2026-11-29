@@ -10,6 +10,7 @@ import {
   type FrameDescriptor,
   getAuthHeaders,
   getAuthToken,
+  getPresetsForModality,
   type SegmentationMetadata,
   setAuthToken,
   stowDicomParts,
@@ -29,6 +30,11 @@ import {
   resliceSegVolumesToCanvasRgba,
 } from '../cornerstone/segOverlay';
 import { resolveEnhancedFrameMetadata } from '../cornerstone/seriesMapping';
+import { findNearestSliceIndexForZ, parseSrReportSections } from '../cornerstone/srReport';
+import {
+  isEditableEventTarget,
+  resolveWorkstationShortcut,
+} from '../cornerstone/workstationShortcuts';
 
 describe('DICOM Lance API helpers', () => {
   it('computes VOI window/level range safely', () => {
@@ -518,6 +524,60 @@ describe('DICOM Lance API helpers', () => {
     expect(directRes.series_ingested).toBe(1);
     const hdrs2 = new Headers(fetchMock.mock.calls[2][1].headers);
     expect(hdrs2.get('Accept')).toBe('application/json');
+  });
+
+  it('selects CT vs MR modality presets cleanly', () => {
+    expect(getPresetsForModality('CT').some((p) => p.id === 'lung')).toBe(true);
+    expect(getPresetsForModality(undefined).some((p) => p.id === 'lung')).toBe(true);
+    const mrPresets = getPresetsForModality('mr');
+    expect(mrPresets.some((p) => p.id === 'mr-brain')).toBe(true);
+    expect(mrPresets.some((p) => p.id === 'mr-contrast')).toBe(true);
+  });
+
+  it('parses structured SR reports and locates nearest z slice index', () => {
+    expect(parseSrReportSections('   ')).toEqual([]);
+    const parsed = parseSrReportSections(
+      'Impression: Spiculated RUL nodule at z = -25.0 mm; Lung-RADS: 4B\nRecommendation: Follow-up CT',
+    );
+    expect(parsed).toHaveLength(3);
+    expect(parsed[0]).toEqual({
+      label: 'Impression',
+      value: 'Spiculated RUL nodule at z = -25.0 mm',
+      sliceZMm: -25.0,
+    });
+    expect(parsed[1].label).toBe('Lung-RADS');
+    expect(parsed[1].sliceZMm).toBeNull();
+    expect(parsed[2].label).toBe('Recommendation');
+
+    const frames = [{ ipp_z: -40 }, { ipp_z: -26 }, { ipp_z: -10 }, { ipp_z: 5 }];
+    expect(findNearestSliceIndexForZ(frames, -25)).toBe(1);
+    expect(findNearestSliceIndexForZ([], -25)).toBeNull();
+    expect(findNearestSliceIndexForZ(frames, Number.NaN)).toBeNull();
+  });
+
+  it('resolves workstation shortcuts while respecting modifiers and editable targets', () => {
+    const baseCtx = {
+      viewMode: 'stack' as const,
+      isVolumetric: true,
+      hasSegmentations: true,
+      hasOpenDrawer: false,
+      presetCount: 5,
+    };
+    expect(resolveWorkstationShortcut('[', {}, baseCtx)).toEqual({ type: 'sliceDelta', delta: -1 });
+    expect(resolveWorkstationShortcut(']', {}, baseCtx)).toEqual({ type: 'sliceDelta', delta: 1 });
+    expect(resolveWorkstationShortcut('2', {}, baseCtx)).toEqual({ type: 'presetIndex', index: 1 });
+    expect(resolveWorkstationShortcut('r', {}, baseCtx)).toEqual({ type: 'resetView' });
+    expect(resolveWorkstationShortcut('m', {}, baseCtx)).toEqual({ type: 'toggleViewMode' });
+    expect(resolveWorkstationShortcut('s', {}, baseCtx)).toEqual({ type: 'toggleSegOverlay' });
+    expect(resolveWorkstationShortcut('Escape', {}, { ...baseCtx, hasOpenDrawer: true })).toEqual({
+      type: 'closeDrawer',
+    });
+    expect(resolveWorkstationShortcut('s', { ctrlKey: true }, baseCtx)).toBeNull();
+
+    const inputEl = document.createElement('input');
+    const divEl = document.createElement('div');
+    expect(isEditableEventTarget(inputEl)).toBe(true);
+    expect(isEditableEventTarget(divEl)).toBe(false);
   });
 
   afterEach(() => {

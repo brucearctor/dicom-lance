@@ -173,6 +173,7 @@ test.describe('Live Rust + Lance v2.2 + Cornerstone3D WebGL2 E2E', () => {
     await expect(page.getByTestId('mpr-seg-overlay-sagittal')).toBeVisible();
     await expect(page.getByTestId('mpr-seg-overlay-coronal')).toBeVisible();
     await page.getByRole('button', { name: 'Center SEG' }).click();
+    await expect(page.getByText(/Axial · \(.*\) mm/)).toBeVisible();
 
     await expect
       .poll(
@@ -204,6 +205,9 @@ test.describe('Live Rust + Lance v2.2 + Cornerstone3D WebGL2 E2E', () => {
     await page.getByRole('button', { name: 'Search', exact: true }).click();
     await expect(page.getByText('Chen^Marcus')).toBeVisible();
     await expect(page.getByText('Rivera^Elena')).toBeHidden();
+    await expect(page.getByRole('button', { name: 'MR Brain (420/850)' })).toBeVisible({
+      timeout: 15_000,
+    });
 
     // 5. Clear search and verify SR viewer card
     await page.getByRole('button', { name: 'Clear Search' }).click();
