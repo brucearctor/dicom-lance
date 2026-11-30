@@ -47,6 +47,15 @@ kubectl apply -f deploy/k8s/dicom-lance.yaml
 kubectl rollout status deployment/dicom-lance
 ```
 
+Or install using the **Helm v3 Chart** (`deploy/helm/dicom-lance/`), which supports optional `Ingress`, DIMSE `NetworkPolicy` CIDR isolation, Prometheus `ServiceMonitor`, and scoped RBAC tokens:
+
+```bash
+helm upgrade --install dicom-lance ./deploy/helm/dicom-lance \
+  --set corsOrigins="https://viewer.example.org" \
+  --set networkPolicy.enabled=true \
+  --set ingress.enabled=true
+```
+
 ### Key Manifest Design Decisions
 
 - **Single-Writer Storage (`replicas: 1` + `strategy: Recreate`)**: The default manifest mounts a `ReadWriteOnce` `PersistentVolumeClaim` (`dicom-lance-data`, `50Gi`) at `/data`. Keeping `replicas: 1` with `Recreate` ensures a replacement pod does not race with an active writer during rollouts.
@@ -87,12 +96,12 @@ curl -sf -X POST -H "Authorization: Bearer $API_TOKEN" \
 
 - **Metrics Covered**:
   - HTTP request counts & latency histogram (`dicom_lance_http_requests_total` with UID-free normalized route labels, `dicom_lance_http_request_duration_seconds_*`)
-  - **Security & Lifecycle Counters**: `dicom_lance_auth_failures_total`, `dicom_lance_auth_forbidden_total`, `dicom_lance_ingested_series_total`, `dicom_lance_ingested_frames_total`, `dicom_lance_wado_streamed_bytes_total`, `dicom_lance_studies_deleted_total`, `dicom_lance_compactions_total`, `dicom_lance_reembeds_total`, `dicom_lance_jobs_total`, `dicom_lance_study_routes_total`
+  - **Security & Lifecycle Counters**: `dicom_lance_auth_failures_total`, `dicom_lance_auth_forbidden_total`, `dicom_lance_ingested_series_total`, `dicom_lance_ingested_frames_total`, `dicom_lance_wado_streamed_bytes_total`, `dicom_lance_studies_deleted_total`, `dicom_lance_compactions_total`, `dicom_lance_reembeds_total`, `dicom_lance_jobs_total`, `dicom_lance_study_routes_total`, `dicom_lance_retention_runs_total`
   - **DIMSE SCP & Move Counters**: `dicom_lance_dimse_associations_total`, `dicom_lance_dimse_associations_active`, `dicom_lance_dimse_commands_total`, `dicom_lance_dimse_c_get_instances_sent_total`, `dicom_lance_dimse_c_move_instances_sent_total` (`DIMSE_MOVE_DESTINATIONS` / `--dimse-move-dest AE=host:port`), `dicom_lance_jobs_active`
   - **Live Lance v2.2 Gauges**: `dicom_lance_dataset_rows`, `dicom_lance_dataset_fragments`, `dicom_lance_dataset_version`, `dicom_lance_dataset_cache_hits_total`, `dicom_lance_stale_series_embeddings`, `dicom_lance_stale_frames_embeddings`
-- **Study Archive Download, HTTP-to-PACS Routing & OpenAPI 3.1**: `GET /api/studies/{study}/archive.zip` (`read` role) streams a verified PKZIP archive containing `manifest.json` and DICOM Part-10 `.dcm` files (`study_archive_export` audit event); `POST /api/studies/{study}/route` (`annotate` role) forwards a study or series via DIMSE `C-STORE` to any AE configured in `DIMSE_MOVE_DESTINATIONS` (`study_routed` audit event); `GET /api/openapi.json` (`read` role) serves the OpenAPI `3.1.0` contract.
-- **Authentication & Scoped RBAC**: Configure `API_TOKEN` (legacy `admin` token) or role-scoped `API_TOKEN_READ`, `API_TOKEN_ANNOTATE`, and `API_TOKEN_ADMIN` (`--api-token-read`, `--api-token-annotate`, `--api-token-admin`). `read` permits searches, QIDO/WADO-RS reads, OpenAPI schema inspection, cohort exports, and `/metrics`; `annotate` adds cohort tagging, bulk tagging, study PACS routing, measurement SR creation, and STOW-RS; `admin` adds study deletion, ingest, compaction/re-embedding, cache invalidation, and `GET /api/audit`.
-- **Structured & Durable Audit Logs**: Security and lifecycle events (`auth_failure`, `auth_forbidden`, `directory_ingest_blocked`, `ingest`, `study_deleted`, `study_archive_export`, `study_routed`, `lance_compaction`, `lance_reembed`, `async_maintenance_job`, `series_tags_updated`, `bulk_tags_updated`, `dimse_association`, `dimse_command`) emit to the `tracing` target `"audit"` without logging PHI or raw tokens (`RUST_LOG=info,audit=info`). When `AUDIT_LOG_PATH` (`--audit-log`) is configured, events also append to a SHA-256 hash-chained NDJSON file queryable and verifiable via Admin `GET /api/audit`.
+- **Study Archive Download, HTTP-to-PACS Routing, Study Retention & OpenAPI 3.1**: `GET /api/studies/{study}/archive.zip` (`read` role) streams a verified PKZIP archive containing `manifest.json` and DICOM Part-10 `.dcm` files (`study_archive_export` audit event); `POST /api/studies/{study}/route` (`annotate` role) forwards a study or series via DIMSE `C-STORE` to any AE configured in `DIMSE_MOVE_DESTINATIONS` (`study_routed` audit event); `POST /api/maintenance/retention` (`admin` role) previews (`dry_run: true` default) or applies age/date-based study expiration with `exclude_tags` cohort protection and optional compaction (`retention_policy_run` audit event); `GET /api/openapi.json` (`read` role) serves the OpenAPI `3.1.0` contract.
+- **Authentication & Scoped RBAC**: Configure `API_TOKEN` (legacy `admin` token) or role-scoped `API_TOKEN_READ`, `API_TOKEN_ANNOTATE`, and `API_TOKEN_ADMIN` (`--api-token-read`, `--api-token-annotate`, `--api-token-admin`). `read` permits searches, QIDO/WADO-RS reads, OpenAPI schema inspection, cohort exports, and `/metrics`; `annotate` adds cohort tagging, bulk tagging, study PACS routing, measurement SR creation, and STOW-RS; `admin` adds study deletion, ingest, compaction/re-embedding/retention, cache invalidation, and `GET /api/audit`.
+- **Structured & Durable Audit Logs**: Security and lifecycle events (`auth_failure`, `auth_forbidden`, `directory_ingest_blocked`, `ingest`, `study_deleted`, `study_archive_export`, `study_routed`, `retention_policy_run`, `lance_compaction`, `lance_reembed`, `async_maintenance_job`, `series_tags_updated`, `bulk_tags_updated`, `dimse_association`, `dimse_command`) emit to the `tracing` target `"audit"` without logging PHI or raw tokens (`RUST_LOG=info,audit=info`). When `AUDIT_LOG_PATH` (`--audit-log`) is configured, events also append to a SHA-256 hash-chained NDJSON file queryable and verifiable via Admin `GET /api/audit`.
 
 ---
 

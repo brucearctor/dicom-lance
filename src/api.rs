@@ -47,8 +47,9 @@ use crate::jobs::{JobCancelError, JobKind, JobManager};
 use crate::metrics::{
     audit_auth_failure, audit_auth_forbidden, audit_bulk_tags_updated, audit_cohort_export,
     audit_compaction, audit_directory_ingest_blocked, audit_ingest, audit_job_event, audit_reembed,
-    audit_series_tags_updated, audit_study_archive_export, audit_study_deleted, audit_study_routed,
-    classify_http_route, AppMetrics, PROMETHEUS_CONTENT_TYPE,
+    audit_retention_run, audit_series_tags_updated, audit_study_archive_export,
+    audit_study_deleted, audit_study_routed, classify_http_route, AppMetrics,
+    PROMETHEUS_CONTENT_TYPE,
 };
 use crate::part10::{
     build_zip_archive, encode_reconstructed_part10, negotiate_wado_instance_accept,
@@ -67,8 +68,8 @@ use crate::sr::{build_tid1500_measurement_sr, MeasurementSrRequest};
 use crate::store::{
     validate_cohort_tag, validate_sql_literal, DicomLanceStore, IngestReport, MaintenanceOptions,
     ProgressCallback, ReembedOptions, RenderedFrameBlob, ResolvedFrameHandle,
-    ResolvedInstanceHandle, SearchFilters, SearchMode, SeriesKey, StoreError, StoreStats,
-    StudySummary,
+    ResolvedInstanceHandle, RetentionPolicy, SearchFilters, SearchMode, SeriesKey, StoreError,
+    StoreStats, StudySummary,
 };
 
 const WADO_BOUNDARY: &str = "dicom-lance-boundary";
@@ -544,6 +545,7 @@ pub fn build_router_with_metrics_jobs_and_audit(
         .route("/api/studies/{study}/route", post(route_study_to_pacs))
         .route("/api/maintenance/compact", post(compact_datasets))
         .route("/api/maintenance/reembed", post(reembed_datasets))
+        .route("/api/maintenance/retention", post(run_retention_policy))
         .route("/api/jobs", get(list_jobs))
         .route("/api/jobs/{id}", get(get_job))
         .route("/api/jobs/{id}/cancel", post(cancel_job))
@@ -1240,6 +1242,47 @@ async fn route_study_to_pacs(
         instances_failed: failed,
         status: status_str.to_string(),
     }))
+}
+
+async fn run_retention_policy(
+    State(state): State<AppState>,
+    auth_ext: Option<Extension<AuthContext>>,
+    Json(req): Json<RetentionPolicy>,
+) -> Result<impl IntoResponse, ApiError> {
+    let report = state.store.apply_retention_policy(&req).await?;
+    for _ in 0..report.deleted_studies {
+        state.metrics.record_study_deleted();
+    }
+    if report.compacted {
+        state.metrics.record_compaction();
+    }
+    state
+        .metrics
+        .record_retention_run(if report.dry_run { "dry_run" } else { "apply" });
+    audit_retention_run(
+        report.dry_run,
+        &report.cutoff_date,
+        report.matched_studies,
+        report.deleted_studies,
+        report.protected_by_tags,
+    );
+    state.audit.record(
+        "retention_policy_run",
+        if report.dry_run { "dry_run" } else { "ok" },
+        auth_ext.as_ref().map(|Extension(c)| c),
+        serde_json::json!({
+            "dry_run": report.dry_run,
+            "cutoff_date": report.cutoff_date,
+            "excluded_tags": report.excluded_tags,
+            "matched_studies": report.matched_studies,
+            "protected_by_tags": report.protected_by_tags,
+            "deleted_studies": report.deleted_studies,
+            "deleted_series": report.deleted_series,
+            "deleted_frames": report.deleted_frames,
+            "compacted": report.compacted,
+        }),
+    );
+    Ok(Json(report))
 }
 
 async fn compact_datasets(

@@ -2596,4 +2596,83 @@ fn pbt_openapi_spec_and_route_rbac_invariants(tc: TestCase) {
     let normalized = classify_http_route(&format!("/api/studies/{uid}/route"));
     assert_eq!(normalized, "/api/studies/{study}/route");
     assert!(!normalized.contains(&suffix));
+    assert_eq!(
+        classify_http_route("/api/maintenance/retention"),
+        "/api/maintenance/retention"
+    );
+    assert_eq!(
+        required_role_for_request(&axum::http::Method::POST, "/api/maintenance/retention"),
+        Role::Admin
+    );
+}
+
+#[hegel::test]
+fn pbt_retention_policy_cutoff_and_tag_protection_invariants(tc: TestCase) {
+    use dicom_lance::store::{
+        civil_yyyymmdd_from_unix_days, resolve_retention_cutoff_date, select_retention_candidates,
+        SeriesSummary, StudySummary,
+    };
+
+    assert_eq!(civil_yyyymmdd_from_unix_days(0), "19700101");
+    assert!(resolve_retention_cutoff_date(None, None, 20_000).is_err());
+    assert!(resolve_retention_cutoff_date(Some("2025-02-29"), None, 20_000).is_err());
+    assert_eq!(
+        resolve_retention_cutoff_date(Some("2025-06-01"), None, 20_000).unwrap(),
+        "20250601"
+    );
+
+    let now_days = tc.draw(gs::integers::<i64>().min_value(19_000).max_value(25_000));
+    let max_age = tc.draw(gs::integers::<u32>().min_value(1).max_value(1_500));
+    let cutoff = resolve_retention_cutoff_date(None, Some(max_age), now_days).unwrap();
+    assert_eq!(cutoff.len(), 8);
+    assert!(cutoff.bytes().all(|b| b.is_ascii_digit()));
+
+    let mk_study = |uid: &str, date: &str, modality: &str, tags: &[&str]| StudySummary {
+        study_instance_uid: uid.to_string(),
+        patient_id: format!("PAT-{uid}"),
+        patient_name: "Test^Patient".to_string(),
+        accession_number: "ACC1".to_string(),
+        study_date: date.to_string(),
+        study_description: "Study".to_string(),
+        modalities: vec![modality.to_string()],
+        max_score: None,
+        series: vec![SeriesSummary {
+            study_instance_uid: uid.to_string(),
+            series_instance_uid: format!("{uid}.1"),
+            patient_id: format!("PAT-{uid}"),
+            patient_name: "Test^Patient".to_string(),
+            accession_number: "ACC1".to_string(),
+            study_date: date.to_string(),
+            study_description: "Study".to_string(),
+            modality: modality.to_string(),
+            body_part_examined: "CHEST".to_string(),
+            series_number: 1,
+            series_description: "Series".to_string(),
+            instance_count: 1,
+            frame_count: 10,
+            rows: 64,
+            columns: 64,
+            spacing_x_mm: 1.0,
+            spacing_y_mm: 1.0,
+            spacing_z_mm: 1.0,
+            window_center_default: 40.0,
+            window_width_default: 400.0,
+            is_volumetric: true,
+            sr_text: String::new(),
+            cohort_tags: tags.iter().map(|s| s.to_string()).collect(),
+            thumbnail_url: None,
+            score: None,
+        }],
+    };
+
+    let studies = vec![
+        mk_study("1.1", "20200101", "CT", &[]),
+        mk_study("1.2", "20200201", "CT", &["validated"]),
+        mk_study("1.3", "20990101", "MR", &[]),
+    ];
+    let (cands, protected) =
+        select_retention_candidates(&studies, "20250101", Some("CT"), &["validated".to_string()]);
+    assert_eq!(protected, 1);
+    assert_eq!(cands.len(), 1);
+    assert_eq!(cands[0].study_instance_uid, "1.1");
 }

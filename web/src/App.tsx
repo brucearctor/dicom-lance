@@ -24,7 +24,9 @@ import {
   type JobRecord,
   parseTagListInput,
   reembedDatasets,
+  type RetentionReport,
   routeStudyToPacs,
+  runRetentionPolicy,
   searchByImage,
   type SearchFacetFilters,
   type SearchMode,
@@ -152,6 +154,11 @@ export function App() {
   const [reembedOnlyStale, setReembedOnlyStale] = useState(false);
   const [compactRetainVersions, setCompactRetainVersions] = useState('1');
   const [compactDeleteUnverified, setCompactDeleteUnverified] = useState(false);
+  const [retentionCutoffDate, setRetentionCutoffDate] = useState('2025-01-01');
+  const [retentionExcludeTags, setRetentionExcludeTags] = useState('validated,baseline');
+  const [retentionCompactAfter, setRetentionCompactAfter] = useState(true);
+  const [retentionPreview, setRetentionPreview] = useState<RetentionReport | null>(null);
+  const [retentionBusy, setRetentionBusy] = useState(false);
   const [jobs, setJobs] = useState<JobRecord[]>([]);
   const [activeJobCount, setActiveJobCount] = useState(0);
   const seenTerminalJobIdsRef = useRef<Set<string>>(new Set());
@@ -890,6 +897,54 @@ export function App() {
       handleApiError(err, 'Compaction failed');
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleRetentionDryRun = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (!retentionCutoffDate.trim()) {
+      setStatusMessage('Select a retention cutoff date.');
+      return;
+    }
+    setRetentionBusy(true);
+    try {
+      const report = await runRetentionPolicy({
+        older_than_date: retentionCutoffDate.trim(),
+        exclude_tags: parseTagListInput(retentionExcludeTags),
+        dry_run: true,
+        compact_after: retentionCompactAfter,
+      });
+      setRetentionPreview(report);
+      setStatusMessage(
+        `Retention dry-run (${report.cutoff_date}): ${report.matched_studies} study candidate(s), ${report.protected_by_tags} protected by tags.`,
+      );
+    } catch (err) {
+      handleApiError(err, 'Retention preview failed');
+    } finally {
+      setRetentionBusy(false);
+    }
+  };
+
+  const handleRetentionApply = async () => {
+    if (!retentionCutoffDate.trim()) return;
+    setRetentionBusy(true);
+    try {
+      const report = await runRetentionPolicy({
+        older_than_date: retentionCutoffDate.trim(),
+        exclude_tags: parseTagListInput(retentionExcludeTags),
+        dry_run: false,
+        compact_after: retentionCompactAfter,
+      });
+      setRetentionPreview(null);
+      await refreshData(query, modality, searchMode, currentFacetFilters());
+      maintDialogRef.current?.close();
+      setStatusMessage(
+        `Retention applied (${report.cutoff_date}): deleted ${report.deleted_studies} studies (${report.deleted_frames} frames)${report.compacted ? ' and compacted storage' : ''}.`,
+      );
+    } catch (err) {
+      handleApiError(err, 'Retention apply failed');
+    } finally {
+      setRetentionBusy(false);
     }
   };
 
@@ -2001,6 +2056,105 @@ export function App() {
             </button>
             <button type="submit" className="btn" disabled={busy}>
               Compact Storage
+            </button>
+          </div>
+        </form>
+
+        <form
+          className="dialog-form maint-section"
+          action="/api/maintenance/retention"
+          method="POST"
+          aria-labelledby="maint-retention-heading"
+          onSubmit={(e) => void handleRetentionDryRun(e)}
+        >
+          <h3 id="maint-retention-heading" className="maint-section-title">
+            Study Retention Policy
+          </h3>
+
+          <div className="field-group">
+            <label htmlFor="maint-retention-date">Delete studies older than date</label>
+            <input
+              id="maint-retention-date"
+              name="older_than_date"
+              type="date"
+              className="text-input"
+              value={retentionCutoffDate}
+              onChange={(e) => {
+                setRetentionCutoffDate(e.target.value);
+                setRetentionPreview(null);
+              }}
+            />
+          </div>
+
+          <div className="field-group">
+            <label htmlFor="maint-retention-exclude-tags">
+              Protect studies with cohort tags (comma-separated)
+            </label>
+            <input
+              id="maint-retention-exclude-tags"
+              name="exclude_tags"
+              type="text"
+              className="text-input"
+              placeholder="e.g. validated,baseline"
+              value={retentionExcludeTags}
+              onChange={(e) => {
+                setRetentionExcludeTags(e.target.value);
+                setRetentionPreview(null);
+              }}
+            />
+          </div>
+
+          <div className="checkbox-row">
+            <input
+              id="maint-retention-compact"
+              name="compact_after"
+              type="checkbox"
+              className="deid-checkbox"
+              checked={retentionCompactAfter}
+              onChange={(e) => setRetentionCompactAfter(e.target.checked)}
+            />
+            <label htmlFor="maint-retention-compact">
+              Compact Lance storage after retention deletion
+            </label>
+          </div>
+
+          {retentionPreview && (
+            <div className="maint-stat-cell" role="status" aria-live="polite">
+              <div>
+                <strong>Dry-Run Preview (&lt; {retentionPreview.cutoff_date}):</strong>{' '}
+                {retentionPreview.matched_studies} eligible · {retentionPreview.protected_by_tags}{' '}
+                protected by tags
+              </div>
+              {retentionPreview.candidates.length > 0 && (
+                <ul className="job-list" aria-label="Retention candidates">
+                  {retentionPreview.candidates.map((cand) => (
+                    <li key={cand.study_instance_uid} className="study-meta">
+                      {cand.patient_id} ({cand.study_date}) · {cand.modalities.join(', ')} ·{' '}
+                      {cand.series_count} series / {cand.frame_count} frames
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+
+          <div className="dialog-actions">
+            <button type="submit" className="btn" disabled={busy || retentionBusy}>
+              {retentionBusy ? 'Evaluating...' : 'Preview Retention (Dry Run)'}
+            </button>
+            <button
+              type="button"
+              className="btn btn-danger-outline"
+              disabled={
+                busy ||
+                retentionBusy ||
+                !retentionPreview ||
+                !retentionPreview.dry_run ||
+                retentionPreview.matched_studies === 0
+              }
+              onClick={() => void handleRetentionApply()}
+            >
+              Apply Retention
             </button>
           </div>
         </form>

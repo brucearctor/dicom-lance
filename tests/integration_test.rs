@@ -5775,3 +5775,119 @@ async fn test_v010_incremental_series_reconcile_http_pacs_route_and_openapi() {
     let _ = dest_tx.send(true);
     let _ = dest_handle.await;
 }
+
+#[tokio::test]
+async fn test_v010_retention_policy_dry_run_tag_protection_and_apply() {
+    let dir = tempfile::tempdir().unwrap();
+    let audit_path = dir.path().join("retention-audit.ndjson");
+    let store = Arc::new(DicomLanceStore::new(dir.path()));
+    seed_phantoms_into_store(&store).await.unwrap();
+
+    // Protect Chest CT (study date 20261115) with tag "validated"; leave Brain MR (20261118) untagged
+    store
+        .update_series_tags(CT_STUDY_UID, CT_SERIES_UID, &["validated".to_string()])
+        .await
+        .unwrap();
+
+    let metrics = Arc::new(AppMetrics::new());
+    let audit = Arc::new(dicom_lance::audit::AuditSink::open(&audit_path).unwrap());
+    let cfg = ServerConfig {
+        audit_log_path: Some(audit_path.clone()),
+        ..ServerConfig::default()
+    };
+    let app = dicom_lance::api::build_router_with_metrics_jobs_and_audit(
+        store.clone(),
+        None,
+        cfg,
+        Arc::clone(&metrics),
+        Arc::new(dicom_lance::jobs::JobManager::new()),
+        Arc::clone(&audit),
+    );
+
+    // 1. Dry-run with cutoff 20270101 & exclude_tags=["validated"] selects ONLY Brain MR and spares Chest CT
+    let dry_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/maintenance/retention")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"older_than_date":"2027-01-01","exclude_tags":["Validated"],"dry_run":true}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dry_res.status(), StatusCode::OK);
+    let dry_json: serde_json::Value = serde_json::from_slice(
+        &dry_res.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(dry_json["dry_run"], true);
+    assert_eq!(dry_json["cutoff_date"], "20270101");
+    assert_eq!(dry_json["matched_studies"], 1);
+    assert_eq!(dry_json["protected_by_tags"], 1);
+    assert_eq!(dry_json["deleted_studies"], 0);
+    assert_eq!(
+        dry_json["candidates"][0]["study_instance_uid"],
+        MR_STUDY_UID
+    );
+    assert_eq!(store.get_stats().await.unwrap().series_dataset.row_count, 4);
+
+    // 2. Apply retention with compact_after=true deletes Brain MR and preserves tagged Chest CT
+    let apply_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/maintenance/retention")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"older_than_date":"2027-01-01","exclude_tags":["validated"],"dry_run":false,"compact_after":true}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(apply_res.status(), StatusCode::OK);
+    let apply_json: serde_json::Value = serde_json::from_slice(
+        &apply_res.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(apply_json["dry_run"], false);
+    assert_eq!(apply_json["matched_studies"], 1);
+    assert_eq!(apply_json["protected_by_tags"], 1);
+    assert_eq!(apply_json["deleted_studies"], 1);
+    assert_eq!(apply_json["deleted_frames"], MR_SLICES);
+    assert_eq!(apply_json["compacted"], true);
+
+    assert!(store
+        .get_series_summary(MR_STUDY_UID, MR_SERIES_UID)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(store
+        .get_series_summary(CT_STUDY_UID, CT_SERIES_UID)
+        .await
+        .unwrap()
+        .is_some());
+
+    let audit_report = audit.read_tail_and_verify(20);
+    assert!(audit_report.chain_valid, "{:?}", audit_report.error);
+    assert!(audit_report
+        .entries
+        .iter()
+        .any(|e| e.event == "retention_policy_run" && e.outcome == "ok"));
+
+    let metrics_res = app
+        .oneshot(Request::builder().uri("/metrics").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let metrics_text = String::from_utf8(
+        metrics_res.into_body().collect().await.unwrap().to_bytes().to_vec(),
+    )
+    .unwrap();
+    assert!(metrics_text.contains(r#"dicom_lance_retention_runs_total{mode="dry_run"} 1"#));
+    assert!(metrics_text.contains(r#"dicom_lance_retention_runs_total{mode="apply"} 1"#));
+}

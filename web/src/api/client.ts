@@ -983,6 +983,51 @@ export async function routeStudyToPacs(
   return (await res.json()) as RouteStudyResponse;
 }
 
+export interface RetentionPolicyRequest {
+  older_than_date?: string;
+  max_age_days?: number;
+  modality?: string;
+  exclude_tags?: string[];
+  dry_run?: boolean;
+  compact_after?: boolean;
+  retain_versions?: number;
+}
+
+export interface RetentionCandidate {
+  study_instance_uid: string;
+  patient_id: string;
+  study_date: string;
+  modalities: string[];
+  series_count: number;
+  frame_count: number;
+}
+
+export interface RetentionReport {
+  dry_run: boolean;
+  cutoff_date: string;
+  excluded_tags: string[];
+  matched_studies: number;
+  protected_by_tags: number;
+  deleted_studies: number;
+  deleted_series: number;
+  deleted_frames: number;
+  compacted: boolean;
+  candidates: RetentionCandidate[];
+}
+
+export async function runRetentionPolicy(req: RetentionPolicyRequest): Promise<RetentionReport> {
+  const res = await apiFetch('/api/maintenance/retention', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(req),
+  });
+  if (!res.ok) {
+    const msg = await res.text();
+    throw new Error(`Retention policy failed (${res.status}): ${msg}`);
+  }
+  return (await res.json()) as RetentionReport;
+}
+
 export async function stowDicomParts(parts: Uint8Array[]): Promise<IngestReport> {
   if (parts.length === 0) {
     throw new Error('STOW-RS requires at least one DICOM object');

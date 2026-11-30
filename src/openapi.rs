@@ -211,6 +211,38 @@ pub fn build_openapi_spec() -> Value {
     );
     add_path(
         &mut paths,
+        "/api/maintenance/retention",
+        json!({
+            "post": op(
+                "Evaluate or apply policy-driven study retention with dry-run preview and cohort tag protection",
+                "admin",
+                &["Maintenance"],
+                Some(json!({
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "older_than_date": { "type": "string" },
+                                        "max_age_days": { "type": "integer", "minimum": 0 },
+                                        "modality": { "type": "string" },
+                                        "exclude_tags": { "type": "array", "items": { "type": "string" } },
+                                        "dry_run": { "type": "boolean" },
+                                        "compact_after": { "type": "boolean" },
+                                        "retain_versions": { "type": "integer", "minimum": 1 }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                })),
+            )
+        }),
+    );
+    add_path(
+        &mut paths,
         "/api/jobs",
         json!({ "get": op("List recent and active async maintenance jobs", "read", &["Maintenance"], None) }),
     );

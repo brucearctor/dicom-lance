@@ -26,6 +26,7 @@ import {
   parseTagListInput,
   reembedDatasets,
   routeStudyToPacs,
+  runRetentionPolicy,
   searchByImage,
   type SegmentationMetadata,
   setAuthToken,
@@ -1016,6 +1017,47 @@ describe('DICOM Lance API helpers', () => {
     expect(report.instances_sent).toBe(48);
     expect(report.status).toBe('ok');
     expect(fetchMock.mock.calls[0][0]).toBe('/api/studies/1.2.3/route');
+    expect(fetchMock.mock.calls[0][1]?.method).toBe('POST');
+  });
+
+  it('previews and applies study retention via POST /api/maintenance/retention', async () => {
+    setAuthToken('admin-tok');
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          dry_run: true,
+          cutoff_date: '20250101',
+          excluded_tags: ['validated'],
+          matched_studies: 1,
+          protected_by_tags: 2,
+          deleted_studies: 0,
+          deleted_series: 0,
+          deleted_frames: 0,
+          compacted: false,
+          candidates: [
+            {
+              study_instance_uid: '1.2.3',
+              patient_id: 'PAT-001',
+              study_date: '20240101',
+              modalities: ['CT'],
+              series_count: 1,
+              frame_count: 24,
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const report = await runRetentionPolicy({
+      older_than_date: '2025-01-01',
+      exclude_tags: ['validated'],
+      dry_run: true,
+    });
+    expect(report.matched_studies).toBe(1);
+    expect(report.protected_by_tags).toBe(2);
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/maintenance/retention');
     expect(fetchMock.mock.calls[0][1]?.method).toBe('POST');
   });
 

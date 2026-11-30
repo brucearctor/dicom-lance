@@ -938,6 +938,48 @@ test.describe('DICOM on Lance Workstation (Hermetic Tier-2 E2E)', () => {
       });
     });
 
+    await page.route('**/api/maintenance/retention', async (route) => {
+      const body = route.request().postDataJSON() as {
+        dry_run?: boolean;
+        compact_after?: boolean;
+        exclude_tags?: string[];
+      };
+      const isDryRun = body.dry_run !== false;
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          dry_run: isDryRun,
+          cutoff_date: '20250101',
+          excluded_tags: body.exclude_tags ?? ['validated', 'baseline'],
+          matched_studies: 1,
+          protected_by_tags: 1,
+          deleted_studies: isDryRun ? 0 : 1,
+          deleted_series: isDryRun ? 0 : 1,
+          deleted_frames: isDryRun ? 0 : 1,
+          compacted: !isDryRun && Boolean(body.compact_after),
+          candidates: [
+            {
+              study_instance_uid: MR_STUDY_UID,
+              patient_id: 'PAT-NEURO-002',
+              study_date: '20241118',
+              modalities: ['MR'],
+              series_count: 1,
+              frame_count: 1,
+            },
+          ],
+        }),
+      });
+    });
+
+    await page.route('**/api/jobs', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ jobs: [], active_count: 0 }),
+      }),
+    );
+
     await page.route('**/api/search**', (route) => {
       const url = new URL(route.request().url());
       const tag = url.searchParams.get('tag')?.trim().toLowerCase();
@@ -1032,6 +1074,21 @@ test.describe('DICOM on Lance Workstation (Hermetic Tier-2 E2E)', () => {
     await routeDialog.getByRole('button', { name: 'Send via C-STORE' }).click();
     await expect(routeDialog).toBeHidden();
     await expect(page.getByText(/Routed 1\/1 instances to PACS_ARCHIVE \(ok\)\./)).toBeVisible();
+
+    // 1e. Maintenance Retention Policy dry-run preview & apply + Axe WCAG 2.2 AA
+    await page.getByRole('button', { name: 'Maintenance' }).click();
+    const maintDialog2 = page.getByRole('dialog', { name: 'Lance Maintenance & Embeddings' });
+    await expect(maintDialog2).toBeVisible();
+    await maintDialog2.getByRole('button', { name: 'Preview Retention (Dry Run)' }).click();
+    await expect(maintDialog2.getByText(/1 eligible · 1 protected by tags/)).toBeVisible();
+    const retentionA11y = await new AxeBuilder({ page })
+      .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'])
+      .options({ rules: { 'target-size': { enabled: true } } })
+      .analyze();
+    expect(retentionA11y.violations).toEqual([]);
+    await maintDialog2.getByRole('button', { name: 'Apply Retention' }).click();
+    await expect(maintDialog2).toBeHidden();
+    await expect(page.getByText(/Retention applied \(20250101\): deleted 1 studies/)).toBeVisible();
 
     // 2. 2-Up Compare view mode + sync toggles + Axe WCAG 2.2 AA
     const compareBtn = page.getByRole('button', { name: 'Compare', exact: true });

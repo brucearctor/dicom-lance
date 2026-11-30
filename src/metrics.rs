@@ -42,6 +42,7 @@ pub fn classify_http_route(path: &str) -> &'static str {
         "/api/search/by-image" => "/api/search/by-image",
         "/api/maintenance/compact" => "/api/maintenance/compact",
         "/api/maintenance/reembed" => "/api/maintenance/reembed",
+        "/api/maintenance/retention" => "/api/maintenance/retention",
         "/api/jobs" => "/api/jobs",
         "/api/ingest/seed-phantoms" => "/api/ingest/seed-phantoms",
         "/api/ingest/upload" => "/api/ingest/upload",
@@ -192,6 +193,7 @@ pub struct AppMetrics {
     dimse_c_get_instances_sent_total: AtomicU64,
     dimse_c_move_instances_sent_total: AtomicU64,
     study_routes: RwLock<BTreeMap<&'static str, u64>>,
+    retention_runs: RwLock<BTreeMap<&'static str, u64>>,
 }
 
 impl Default for AppMetrics {
@@ -224,6 +226,7 @@ impl AppMetrics {
             dimse_c_get_instances_sent_total: AtomicU64::new(0),
             dimse_c_move_instances_sent_total: AtomicU64::new(0),
             study_routes: RwLock::new(BTreeMap::new()),
+            retention_runs: RwLock::new(BTreeMap::new()),
         }
     }
 
@@ -325,6 +328,12 @@ impl AppMetrics {
     pub fn record_study_route(&self, outcome: &'static str) {
         if let Ok(mut map) = self.study_routes.write() {
             *map.entry(outcome).or_insert(0) += 1;
+        }
+    }
+
+    pub fn record_retention_run(&self, mode: &'static str) {
+        if let Ok(mut map) = self.retention_runs.write() {
+            *map.entry(mode).or_insert(0) += 1;
         }
     }
 
@@ -588,6 +597,20 @@ impl AppMetrics {
                 let _ = writeln!(
                     out,
                     "dicom_lance_study_routes_total{{outcome=\"{outcome}\"}} {count}"
+                );
+            }
+        }
+
+        let _ = writeln!(
+            out,
+            "# HELP dicom_lance_retention_runs_total Total study retention policy evaluations and runs by mode."
+        );
+        let _ = writeln!(out, "# TYPE dicom_lance_retention_runs_total counter");
+        if let Ok(map) = self.retention_runs.read() {
+            for (mode, count) in map.iter() {
+                let _ = writeln!(
+                    out,
+                    "dicom_lance_retention_runs_total{{mode=\"{mode}\"}} {count}"
                 );
             }
         }
@@ -885,5 +908,24 @@ pub fn audit_study_routed(
         instances_failed = instances_failed,
         outcome = %outcome,
         "routed study instances to remote DIMSE destination via C-STORE"
+    );
+}
+
+pub fn audit_retention_run(
+    dry_run: bool,
+    cutoff_date: &str,
+    matched: usize,
+    deleted_studies: usize,
+    protected: usize,
+) {
+    tracing::info!(
+        target: "audit",
+        event = "retention_policy_run",
+        dry_run = dry_run,
+        cutoff_date = %cutoff_date,
+        matched_studies = matched,
+        deleted_studies = deleted_studies,
+        protected_by_tags = protected,
+        "evaluated study retention policy"
     );
 }

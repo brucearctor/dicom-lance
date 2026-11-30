@@ -1,0 +1,15 @@
+apiVersion: v2
+name: dicom-lance
+description: CPU-only DICOMweb, DIMSE, Lance v2.2 Blob V2 multimodal lakehouse & Cornerstone3D viewer
+type: application
+version: 0.9.0
+appVersion: "0.9.0"
+home: https://github.com/brucearctor/dicom-lance
+keywords:
+  - dicom
+  - dicomweb
+  - lance
+  - medical-imaging
+  - pacs
+maintainers:
+  - name: dicom-lance maintainers
