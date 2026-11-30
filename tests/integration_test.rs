@@ -5150,3 +5150,201 @@ async fn test_v09_bulk_cohort_tagging_single_commit_and_validation() {
         .unwrap();
     assert_eq!(mr_after.cohort_tags, mr_before.cohort_tags);
 }
+
+#[tokio::test]
+async fn test_v09_scoped_rbac_and_durable_audit_sink() {
+    let tmp = tempfile::tempdir().unwrap();
+    let audit_path = tmp.path().join("audit.ndjson");
+    let store = Arc::new(DicomLanceStore::new(tmp.path()));
+    seed_phantoms_into_store(&store).await.unwrap();
+
+    let read_tok = "tok-read-only-secret-01";
+    let ann_tok = "tok-annotate-secret-02";
+    let admin_tok = "tok-admin-secret-03";
+    let metrics = Arc::new(AppMetrics::new());
+    let cfg = ServerConfig {
+        read_tokens: vec![read_tok.to_string()],
+        annotate_tokens: vec![ann_tok.to_string()],
+        admin_tokens: vec![admin_tok.to_string()],
+        audit_log_path: Some(audit_path.clone()),
+        ..ServerConfig::default()
+    };
+    let app = build_router_with_metrics(store.clone(), None, cfg, metrics);
+
+    // 1. Unauthenticated /api/stats -> 401
+    let unauth = app
+        .clone()
+        .oneshot(Request::builder().uri("/api/stats").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Read token: stats report role="read", search & export succeed, annotate/admin return 403
+    let read_stats = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/stats")
+                .header(header::AUTHORIZATION, format!("Bearer {read_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(read_stats.status(), StatusCode::OK);
+    let read_stats_json: serde_json::Value = serde_json::from_slice(
+        &read_stats.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(read_stats_json["auth_enabled"], true);
+    assert_eq!(read_stats_json["rbac_enabled"], true);
+    assert_eq!(read_stats_json["current_role"], "read");
+    assert_eq!(read_stats_json["audit_sink_enabled"], true);
+
+    let read_search_post = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/search")
+                .header(header::AUTHORIZATION, format!("Bearer {read_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"q":"nodular"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(read_search_post.status(), StatusCode::OK);
+
+    let read_bulk_forbidden = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/tags/bulk")
+                .header(header::AUTHORIZATION, format!("Bearer {read_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(
+                    r#"{{"series":[{{"study_instance_uid":"{CT_STUDY_UID}","series_instance_uid":"{CT_SERIES_UID}"}}],"add_tags":["denied"]}}"#
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(read_bulk_forbidden.status(), StatusCode::FORBIDDEN);
+
+    let read_audit_forbidden = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/audit")
+                .header(header::AUTHORIZATION, format!("Bearer {read_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(read_audit_forbidden.status(), StatusCode::FORBIDDEN);
+
+    // 3. Annotate token: bulk tag & SR creation succeed (200), admin maintenance/delete/audit return 403
+    let ann_bulk_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/tags/bulk")
+                .header(header::AUTHORIZATION, format!("Bearer {ann_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(
+                    r#"{{"series":[{{"study_instance_uid":"{CT_STUDY_UID}","series_instance_uid":"{CT_SERIES_UID}"}}],"add_tags":["rbac-curated"]}}"#
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ann_bulk_ok.status(), StatusCode::OK);
+
+    let ann_compact_forbidden = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/maintenance/compact")
+                .header(header::AUTHORIZATION, format!("Bearer {ann_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ann_compact_forbidden.status(), StatusCode::FORBIDDEN);
+
+    let ann_delete_forbidden = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/studies/{MR_STUDY_UID}"))
+                .header(header::AUTHORIZATION, format!("Bearer {ann_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ann_delete_forbidden.status(), StatusCode::FORBIDDEN);
+
+    // 4. Admin token: maintenance, /api/audit, and /metrics succeed; chain is valid and zero raw tokens leaked
+    let admin_audit = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/audit?limit=50")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(admin_audit.status(), StatusCode::OK);
+    let audit_json: serde_json::Value = serde_json::from_slice(
+        &admin_audit.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(audit_json["enabled"], true);
+    assert_eq!(audit_json["chain_valid"], true);
+    let entries = audit_json["entries"].as_array().unwrap();
+    assert!(entries.iter().any(|e| e["event"] == "auth_failure"));
+    assert!(entries
+        .iter()
+        .any(|e| e["event"] == "auth_forbidden" && e["actor_role"] == "read"));
+    assert!(entries
+        .iter()
+        .any(|e| e["event"] == "bulk_tags_updated" && e["actor_role"] == "annotate"));
+    assert_eq!(
+        dicom_lance::audit::verify_audit_file(&audit_path).unwrap(),
+        audit_json["total_entries"].as_u64().unwrap() as usize
+    );
+
+    let raw_audit_log = std::fs::read_to_string(&audit_path).unwrap();
+    for secret in [read_tok, ann_tok, admin_tok] {
+        assert!(!raw_audit_log.contains(secret), "raw bearer token leaked into audit sink");
+    }
+
+    let metrics_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/metrics")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(metrics_res.status(), StatusCode::OK);
+    let metrics_body = String::from_utf8(
+        metrics_res.into_body().collect().await.unwrap().to_bytes().to_vec(),
+    )
+    .unwrap();
+    assert!(metrics_body.contains("dicom_lance_auth_forbidden_total 4"));
+}

@@ -968,4 +968,82 @@ test.describe('DICOM on Lance Workstation (Hermetic Tier-2 E2E)', () => {
     expect(storageCounts).toEqual({ local: 0, session: 0 });
     expect(errors).toEqual([]);
   });
+
+  test('enforces scoped read-only RBAC UI state with Role badge, Axe WCAG 2.2 AA, and Zero Browser Storage', async ({
+    page,
+  }) => {
+    await page.route('**/api/stats', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          data_dir: '/tmp/mock',
+          embedder: 'local-multimodal-768',
+          auth_enabled: true,
+          rbac_enabled: true,
+          current_role: 'read',
+          audit_sink_enabled: true,
+          blob_v2_kind_sample: 'Packed',
+          blob_v2_inline_threshold_bytes: 4096,
+          available_body_parts: ['CHEST'],
+          available_tags: ['baseline'],
+          embedding_provenance: {
+            active_embedder: 'local-multimodal-768',
+            series_by_model: { 'local-multimodal-768': 2 },
+            frames_by_model: { 'local-multimodal-768': 1 },
+            stale_series_count: 0,
+            stale_frames_count: 0,
+          },
+          series_dataset: {
+            exists: true,
+            version: 2,
+            row_count: 2,
+            fragment_count: 1,
+            storage_version: '2.2',
+            indexes: ['searchable_text_fts'],
+          },
+          frames_dataset: {
+            exists: true,
+            version: 2,
+            row_count: 1,
+            fragment_count: 1,
+            storage_version: '2.2',
+            indexes: ['frames_series_uid_btree'],
+          },
+        }),
+      }),
+    );
+
+    const errors = collectErrors(page);
+    await page.goto('/');
+
+    await expect(page.getByText('Role: read')).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByText('Audit: NDJSON')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Seed 3D Phantoms' })).toBeDisabled();
+    await expect(page.getByRole('button', { name: 'Upload DICOM' })).toBeDisabled();
+    await expect(page.getByRole('button', { name: 'Maintenance' })).toBeDisabled();
+    await expect(page.getByRole('button', { name: 'Tag Matching' })).toBeDisabled();
+    await expect(page.getByRole('button', { name: /Delete study Rivera\^Elena/i })).toBeDisabled();
+    await expect(page.getByRole('button', { name: 'Export Cohort' })).toBeEnabled();
+    await expect(page.getByRole('button', { name: 'Visual Search' })).toBeEnabled();
+
+    await page.getByRole('button', { name: /Tags \(1\)/i }).click();
+    const tagsPanel = page.getByRole('complementary', { name: 'Cohort Tags' });
+    await expect(tagsPanel).toBeVisible();
+    await expect(tagsPanel.getByRole('button', { name: 'Add Tag' })).toBeDisabled();
+    await expect(tagsPanel.getByRole('button', { name: 'Remove tag baseline' })).toBeDisabled();
+
+    const rbacA11y = await new AxeBuilder({ page })
+      .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'])
+      .options({ rules: { 'target-size': { enabled: true } } })
+      .analyze();
+    expect(rbacA11y.violations).toEqual([]);
+
+    const storageCounts = await page.evaluate(() => ({
+      local: window.localStorage.length,
+      session: window.sessionStorage.length,
+    }));
+    expect(storageCounts).toEqual({ local: 0, session: 0 });
+    expect(errors).toEqual([]);
+  });
 });

@@ -9,6 +9,7 @@ use std::time::Instant;
 
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Multipart, Path as AxumPath, Query, State};
+use axum::Extension;
 use axum::http::header::{
     ACCEPT, AUTHORIZATION, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE, RANGE, VARY,
     WWW_AUTHENTICATE,
@@ -21,10 +22,13 @@ use axum::{Json, Router};
 use bytes::Bytes;
 use futures::stream;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::set_header::SetResponseHeaderLayer;
+
+pub use crate::audit::{AuditEntry, AuditSink, AuditTailReport};
+pub use crate::auth::{constant_time_token_eq, AuthContext, Role};
+use crate::auth::{authenticate_token, required_role_for_request, token_fingerprint};
 
 use crate::codecs::{
     negotiate_wado_accept, transcode_frame_bytes_for_wado, validate_wado_transcode_params,
@@ -41,8 +45,8 @@ use crate::export::{
 };
 use crate::jobs::{JobCancelError, JobKind, JobManager};
 use crate::metrics::{
-    audit_auth_failure, audit_bulk_tags_updated, audit_cohort_export, audit_compaction,
-    audit_directory_ingest_blocked, audit_ingest, audit_job_event, audit_reembed,
+    audit_auth_failure, audit_auth_forbidden, audit_bulk_tags_updated, audit_cohort_export,
+    audit_compaction, audit_directory_ingest_blocked, audit_ingest, audit_job_event, audit_reembed,
     audit_series_tags_updated, audit_study_deleted, classify_http_route, AppMetrics,
     PROMETHEUS_CONTENT_TYPE,
 };
@@ -72,22 +76,47 @@ const WADO_STREAM_CHUNK_FRAMES: usize = 8;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerConfig {
     pub api_token: Option<String>,
+    pub read_tokens: Vec<String>,
+    pub annotate_tokens: Vec<String>,
+    pub admin_tokens: Vec<String>,
     pub cors_origins: Vec<String>,
     pub allow_directory_ingest: bool,
     pub deid: DeidConfig,
     pub dimse_ae_title: Option<String>,
     pub dimse_port: Option<u16>,
+    pub audit_log_path: Option<PathBuf>,
+}
+
+impl ServerConfig {
+    pub fn auth_enabled(&self) -> bool {
+        self.api_token
+            .as_deref()
+            .is_some_and(|t| !t.trim().is_empty())
+            || self.read_tokens.iter().any(|t| !t.trim().is_empty())
+            || self.annotate_tokens.iter().any(|t| !t.trim().is_empty())
+            || self.admin_tokens.iter().any(|t| !t.trim().is_empty())
+    }
+
+    pub fn rbac_enabled(&self) -> bool {
+        self.read_tokens.iter().any(|t| !t.trim().is_empty())
+            || self.annotate_tokens.iter().any(|t| !t.trim().is_empty())
+            || self.admin_tokens.iter().any(|t| !t.trim().is_empty())
+    }
 }
 
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             api_token: None,
+            read_tokens: Vec::new(),
+            annotate_tokens: Vec::new(),
+            admin_tokens: Vec::new(),
             cors_origins: Vec::new(),
             allow_directory_ingest: true,
             deid: DeidConfig::default(),
             dimse_ae_title: None,
             dimse_port: None,
+            audit_log_path: None,
         }
     }
 }
@@ -98,6 +127,7 @@ pub struct AppState {
     pub config: Arc<ServerConfig>,
     pub metrics: Arc<AppMetrics>,
     pub jobs: Arc<JobManager>,
+    pub audit: Arc<AuditSink>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -172,17 +202,6 @@ impl IntoResponse for ApiError {
     }
 }
 
-/// Compares bearer tokens in fixed time via SHA-256 digest folding.
-pub fn constant_time_token_eq(expected: &str, candidate: &str) -> bool {
-    let a = Sha256::digest(expected.as_bytes());
-    let b = Sha256::digest(candidate.as_bytes());
-    let mut diff: u8 = 0;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0 && expected.len() == candidate.len()
-}
-
 /// Validates explicit HTTP/HTTPS origin strings (`scheme://host[:port]`) for CORS allowlists.
 pub fn parse_cors_origins(origins: &[String]) -> Result<Vec<HeaderValue>, String> {
     let mut out = Vec::with_capacity(origins.len());
@@ -226,37 +245,88 @@ async fn observe_http_metrics(
 
 async fn require_bearer_auth(
     State(state): State<AppState>,
-    req: axum::extract::Request,
+    mut req: axum::extract::Request,
     next: Next,
 ) -> Response {
     if req.method() == Method::OPTIONS {
         return next.run(req).await;
     }
-    if let Some(expected) = state.config.api_token.as_deref().filter(|s| !s.is_empty()) {
-        let method = req.method().as_str().to_string();
-        let route = classify_http_route(req.uri().path());
-        let provided = req
-            .headers()
-            .get(AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|raw| {
-                let trimmed = raw.trim();
-                if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
-                    Some(trimmed[7..].trim())
-                } else {
-                    None
-                }
-            });
-        match provided {
-            Some(tok) if constant_time_token_eq(expected, tok) => {}
-            _ => {
-                state.metrics.record_auth_failure();
-                audit_auth_failure(&method, route);
-                return ApiError::Unauthorized("missing or invalid bearer token".to_string())
-                    .into_response();
-            }
-        }
+
+    if !state.config.auth_enabled() {
+        req.extensions_mut().insert(AuthContext {
+            role: Role::Admin,
+            actor_fingerprint: None,
+            auth_enabled: false,
+        });
+        return next.run(req).await;
     }
+
+    let method = req.method().as_str().to_string();
+    let route = classify_http_route(req.uri().path());
+    let provided = req
+        .headers()
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+                Some(trimmed[7..].trim())
+            } else {
+                None
+            }
+        });
+
+    let matched = provided.and_then(|tok| {
+        authenticate_token(
+            tok,
+            state.config.api_token.as_deref(),
+            &state.config.read_tokens,
+            &state.config.annotate_tokens,
+            &state.config.admin_tokens,
+        )
+        .map(|role| (role, token_fingerprint(tok)))
+    });
+
+    let Some((role, fingerprint)) = matched else {
+        state.metrics.record_auth_failure();
+        audit_auth_failure(&method, route);
+        state.audit.record(
+            "auth_failure",
+            "denied",
+            None,
+            serde_json::json!({ "method": method, "route": route }),
+        );
+        return ApiError::Unauthorized("missing or invalid bearer token".to_string()).into_response();
+    };
+
+    let auth_ctx = AuthContext {
+        role,
+        actor_fingerprint: Some(fingerprint),
+        auth_enabled: true,
+    };
+    let required = required_role_for_request(req.method(), req.uri().path());
+    if !role.satisfies(required) {
+        state.metrics.record_auth_forbidden();
+        audit_auth_forbidden(&method, route, role.as_str(), required.as_str());
+        state.audit.record(
+            "auth_forbidden",
+            "denied",
+            Some(&auth_ctx),
+            serde_json::json!({
+                "method": method,
+                "route": route,
+                "required_role": required.as_str(),
+            }),
+        );
+        return ApiError::Forbidden(format!(
+            "forbidden: requires {} role (authenticated as {})",
+            required.as_str(),
+            role.as_str()
+        ))
+        .into_response();
+    }
+
+    req.extensions_mut().insert(auth_ctx);
     next.run(req).await
 }
 
@@ -361,12 +431,20 @@ pub struct ListJobsQuery {
     pub limit: Option<usize>,
 }
 
+#[derive(Debug, Deserialize, Default)]
+pub struct AuditQuery {
+    pub limit: Option<usize>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct ApiStatsResponse {
     #[serde(flatten)]
     pub stats: StoreStats,
     pub deidentify_enabled: bool,
     pub auth_enabled: bool,
+    pub rbac_enabled: bool,
+    pub current_role: Role,
+    pub audit_sink_enabled: bool,
     pub allow_directory_ingest: bool,
     pub dimse_enabled: bool,
     pub dimse_ae_title: Option<String>,
@@ -410,17 +488,25 @@ pub fn build_router_with_metrics_and_jobs(
     let parsed_origins = parse_cors_origins(&config.cors_origins)
         .expect("CORS origins should be validated at server startup");
     let has_cors_allowlist = !parsed_origins.is_empty();
+    let audit = match &config.audit_log_path {
+        Some(path) => AuditSink::open(path).unwrap_or_else(|e| {
+            panic!("failed to open durable audit log {}: {e}", path.display())
+        }),
+        None => AuditSink::noop(),
+    };
     let config_arc = Arc::new(config);
     let state = AppState {
         store,
         config: config_arc,
         metrics: Arc::clone(&metrics),
         jobs,
+        audit: Arc::new(audit),
     };
 
     let protected_router = Router::new()
         .route("/metrics", get(get_metrics))
         .route("/api/stats", get(get_stats))
+        .route("/api/audit", get(get_audit))
         .route("/api/datasets/versions", get(get_dataset_versions))
         .route("/api/export/series", get(export_series_cohort))
         .route("/api/export/frames", get(export_frames_cohort))
@@ -576,11 +662,19 @@ async fn get_metrics(State(state): State<AppState>) -> Result<Response, ApiError
         .map_err(|e| ApiError::BadRequest(e.to_string()))
 }
 
-fn build_api_stats_response(stats: StoreStats, cfg: &ServerConfig) -> ApiStatsResponse {
+fn build_api_stats_response(
+    stats: StoreStats,
+    cfg: &ServerConfig,
+    audit: &AuditSink,
+    role: Role,
+) -> ApiStatsResponse {
     ApiStatsResponse {
         stats,
         deidentify_enabled: cfg.deid.enabled,
-        auth_enabled: cfg.api_token.as_deref().is_some_and(|t| !t.is_empty()),
+        auth_enabled: cfg.auth_enabled(),
+        rbac_enabled: cfg.rbac_enabled(),
+        current_role: role,
+        audit_sink_enabled: audit.is_enabled(),
         allow_directory_ingest: cfg.allow_directory_ingest,
         dimse_enabled: cfg.dimse_port.is_some(),
         dimse_ae_title: cfg.dimse_ae_title.clone(),
@@ -588,9 +682,26 @@ fn build_api_stats_response(stats: StoreStats, cfg: &ServerConfig) -> ApiStatsRe
     }
 }
 
-async fn get_stats(State(state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
+async fn get_stats(
+    State(state): State<AppState>,
+    auth_ext: Option<Extension<AuthContext>>,
+) -> Result<impl IntoResponse, ApiError> {
     let stats = state.store.get_stats().await?;
-    Ok(Json(build_api_stats_response(stats, &state.config)))
+    let role = auth_ext.map_or(Role::Admin, |Extension(ctx)| ctx.role);
+    Ok(Json(build_api_stats_response(
+        stats,
+        &state.config,
+        &state.audit,
+        role,
+    )))
+}
+
+async fn get_audit(
+    State(state): State<AppState>,
+    Query(query): Query<AuditQuery>,
+) -> impl IntoResponse {
+    let report = state.audit.read_tail_and_verify(query.limit.unwrap_or(100));
+    Json(report)
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -622,6 +733,7 @@ async fn get_dataset_versions(State(state): State<AppState>) -> Result<impl Into
 
 async fn export_series_cohort(
     State(state): State<AppState>,
+    auth_ext: Option<Extension<AuthContext>>,
     headers: HeaderMap,
     Query(query): Query<SeriesExportQuery>,
 ) -> Result<Response, ApiError> {
@@ -668,6 +780,17 @@ async fn export_series_cohort(
     };
 
     audit_cohort_export("series", format.as_str(), resolved_version, rows.len());
+    state.audit.record(
+        "cohort_export",
+        "ok",
+        auth_ext.as_ref().map(|Extension(c)| c),
+        serde_json::json!({
+            "table": "series",
+            "format": format.as_str(),
+            "version": resolved_version,
+            "rows": rows.len(),
+        }),
+    );
     Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, format.content_type())
@@ -686,6 +809,7 @@ async fn export_series_cohort(
 
 async fn export_frames_cohort(
     State(state): State<AppState>,
+    auth_ext: Option<Extension<AuthContext>>,
     headers: HeaderMap,
     Query(query): Query<FramesExportQuery>,
 ) -> Result<Response, ApiError> {
@@ -717,6 +841,17 @@ async fn export_frames_cohort(
     };
 
     audit_cohort_export("frames", format.as_str(), resolved_version, rows.len());
+    state.audit.record(
+        "cohort_export",
+        "ok",
+        auth_ext.as_ref().map(|Extension(c)| c),
+        serde_json::json!({
+            "table": "frames",
+            "format": format.as_str(),
+            "version": resolved_version,
+            "rows": rows.len(),
+        }),
+    );
     Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, format.content_type())
@@ -733,14 +868,31 @@ async fn export_frames_cohort(
         .map_err(|e| ApiError::BadRequest(e.to_string()))
 }
 
-async fn invalidate_cache(State(state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
+async fn invalidate_cache(
+    State(state): State<AppState>,
+    auth_ext: Option<Extension<AuthContext>>,
+) -> Result<impl IntoResponse, ApiError> {
     state.store.invalidate_cache().await;
     let stats = state.store.get_stats().await?;
-    Ok(Json(build_api_stats_response(stats, &state.config)))
+    let actor = auth_ext.as_ref().map(|Extension(c)| c);
+    state.audit.record(
+        "cache_invalidate",
+        "ok",
+        actor,
+        serde_json::json!({}),
+    );
+    let role = actor.map_or(Role::Admin, |c| c.role);
+    Ok(Json(build_api_stats_response(
+        stats,
+        &state.config,
+        &state.audit,
+        role,
+    )))
 }
 
 async fn delete_study(
     State(state): State<AppState>,
+    auth_ext: Option<Extension<AuthContext>>,
     AxumPath(study): AxumPath<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     let report = state.store.delete_study(&study).await?;
@@ -750,11 +902,22 @@ async fn delete_study(
         report.series_deleted,
         report.frames_deleted,
     );
+    state.audit.record(
+        "study_deleted",
+        "ok",
+        auth_ext.as_ref().map(|Extension(c)| c),
+        serde_json::json!({
+            "study_instance_uid": report.study_instance_uid,
+            "series_deleted": report.series_deleted,
+            "frames_deleted": report.frames_deleted,
+        }),
+    );
     Ok(Json(report))
 }
 
 async fn compact_datasets(
     State(state): State<AppState>,
+    auth_ext: Option<Extension<AuthContext>>,
     Query(job_query): Query<AsyncJobQuery>,
     body: Option<Json<MaintenanceRequest>>,
 ) -> Result<Response, ApiError> {
@@ -775,6 +938,12 @@ async fn compact_datasets(
         let (job, cancel) = state.jobs.create_job(JobKind::Compact, "queued");
         let job_id = job.id.clone();
         audit_job_event(&job_id, JobKind::Compact.as_str(), "queued", "compact requested");
+        state.audit.record(
+            "async_maintenance_job",
+            "queued",
+            auth_ext.as_ref().map(|Extension(c)| c),
+            serde_json::json!({ "job_id": job_id, "kind": JobKind::Compact.as_str() }),
+        );
 
         let state_bg = state.clone();
         tokio::spawn(async move {
@@ -842,11 +1011,22 @@ async fn compact_datasets(
         report.frames.version,
         report.series.bytes_removed + report.frames.bytes_removed,
     );
+    state.audit.record(
+        "lance_compaction",
+        "ok",
+        auth_ext.as_ref().map(|Extension(c)| c),
+        serde_json::json!({
+            "series_version": report.series.version,
+            "frames_version": report.frames.version,
+            "bytes_removed": report.series.bytes_removed + report.frames.bytes_removed,
+        }),
+    );
     Ok(Json(report).into_response())
 }
 
 async fn reembed_datasets(
     State(state): State<AppState>,
+    auth_ext: Option<Extension<AuthContext>>,
     Query(job_query): Query<AsyncJobQuery>,
     body: Option<Json<ReembedRequest>>,
 ) -> Result<Response, ApiError> {
@@ -936,6 +1116,18 @@ async fn reembed_datasets(
         report.frames_reembedded,
         report.duration_ms,
     );
+    state.audit.record(
+        "lance_reembed",
+        "ok",
+        auth_ext.as_ref().map(|Extension(c)| c),
+        serde_json::json!({
+            "embedder": report.embedder,
+            "study_instance_uid": report.study_uid.as_deref().unwrap_or("*"),
+            "series": report.series_reembedded,
+            "frames": report.frames_reembedded,
+            "duration_ms": report.duration_ms,
+        }),
+    );
     Ok(Json(report).into_response())
 }
 
@@ -990,6 +1182,7 @@ async fn cancel_job(
 
 async fn update_series_tags(
     State(state): State<AppState>,
+    auth_ext: Option<Extension<AuthContext>>,
     AxumPath((study, series)): AxumPath<(String, String)>,
     Json(req): Json<UpdateSeriesTagsRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
@@ -998,6 +1191,16 @@ async fn update_series_tags(
         .update_series_tags(&study, &series, &req.tags)
         .await?;
     audit_series_tags_updated(&study, &series, &tags);
+    state.audit.record(
+        "series_tags_updated",
+        "ok",
+        auth_ext.as_ref().map(|Extension(c)| c),
+        serde_json::json!({
+            "study_instance_uid": study,
+            "series_instance_uid": series,
+            "tags": tags,
+        }),
+    );
     Ok(Json(UpdateSeriesTagsResponse {
         study_instance_uid: study,
         series_instance_uid: series,
@@ -1007,6 +1210,7 @@ async fn update_series_tags(
 
 async fn bulk_update_series_tags(
     State(state): State<AppState>,
+    auth_ext: Option<Extension<AuthContext>>,
     Json(req): Json<BulkUpdateTagsRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     let report = state
@@ -1019,6 +1223,19 @@ async fn bulk_update_series_tags(
         report.series_missing,
         &report.added_tags,
         &report.removed_tags,
+    );
+    state.audit.record(
+        "bulk_tags_updated",
+        "ok",
+        auth_ext.as_ref().map(|Extension(c)| c),
+        serde_json::json!({
+            "series_matched": report.series_matched,
+            "series_updated": report.series_updated,
+            "series_missing": report.series_missing,
+            "series_version": report.series_version,
+            "added_tags": report.added_tags,
+            "removed_tags": report.removed_tags,
+        }),
     );
     Ok(Json(report))
 }
@@ -1227,6 +1444,7 @@ async fn get_series_segmentations(
 
 async fn create_measurement_sr(
     State(state): State<AppState>,
+    auth_ext: Option<Extension<AuthContext>>,
     headers: HeaderMap,
     AxumPath((study, series)): AxumPath<(String, String)>,
     Json(req): Json<MeasurementSrRequest>,
@@ -1273,6 +1491,18 @@ async fn create_measurement_sr(
         false,
         report.series_ingested,
         report.frames_ingested,
+    );
+    state.audit.record(
+        "ingest",
+        "ok",
+        auth_ext.as_ref().map(|Extension(c)| c),
+        serde_json::json!({
+            "source": "measurement_sr",
+            "study_instance_uid": generated.study_instance_uid,
+            "series_instance_uid": generated.series_instance_uid,
+            "series_ingested": report.series_ingested,
+            "frames_ingested": report.frames_ingested,
+        }),
     );
 
     Ok(Json(serde_json::json!({
@@ -1339,6 +1569,7 @@ pub async fn seed_phantoms_into_store_with_deid(
 
 async fn seed_phantoms(
     State(state): State<AppState>,
+    auth_ext: Option<Extension<AuthContext>>,
     Query(query): Query<IngestQuery>,
 ) -> Result<Json<IngestReport>, ApiError> {
     let deid = effective_deid(&state.config.deid, query.deidentify);
@@ -1353,11 +1584,23 @@ async fn seed_phantoms(
         report.series_ingested,
         report.frames_ingested,
     );
+    state.audit.record(
+        "ingest",
+        "ok",
+        auth_ext.as_ref().map(|Extension(c)| c),
+        serde_json::json!({
+            "source": "seed_phantoms",
+            "deidentify": deid_enabled,
+            "series": report.series_ingested,
+            "frames": report.frames_ingested,
+        }),
+    );
     Ok(Json(report))
 }
 
 async fn ingest_upload(
     State(state): State<AppState>,
+    auth_ext: Option<Extension<AuthContext>>,
     Query(query): Query<IngestQuery>,
     mut multipart: Multipart,
 ) -> Result<Json<IngestReport>, ApiError> {
@@ -1395,6 +1638,17 @@ async fn ingest_upload(
         deid_enabled,
         report.series_ingested,
         report.frames_ingested,
+    );
+    state.audit.record(
+        "ingest",
+        "ok",
+        auth_ext.as_ref().map(|Extension(c)| c),
+        serde_json::json!({
+            "source": "upload",
+            "deidentify": deid_enabled,
+            "series": report.series_ingested,
+            "frames": report.frames_ingested,
+        }),
     );
     Ok(Json(report))
 }
@@ -1440,10 +1694,17 @@ async fn ingest_paths(
 
 async fn ingest_directory(
     State(state): State<AppState>,
+    auth_ext: Option<Extension<AuthContext>>,
     Json(req): Json<DirectoryIngestRequest>,
 ) -> Result<Json<IngestReport>, ApiError> {
     if !state.config.allow_directory_ingest {
         audit_directory_ingest_blocked(&req.path);
+        state.audit.record(
+            "directory_ingest_blocked",
+            "denied",
+            auth_ext.as_ref().map(|Extension(c)| c),
+            serde_json::json!({ "path": req.path }),
+        );
         return Err(ApiError::Forbidden(
             "directory ingestion is disabled on this server".to_string(),
         ));
@@ -1480,6 +1741,17 @@ async fn ingest_directory(
         deid_enabled,
         report.series_ingested,
         report.frames_ingested,
+    );
+    state.audit.record(
+        "ingest",
+        "ok",
+        auth_ext.as_ref().map(|Extension(c)| c),
+        serde_json::json!({
+            "source": "directory",
+            "deidentify": deid_enabled,
+            "series": report.series_ingested,
+            "frames": report.frames_ingested,
+        }),
     );
     Ok(Json(report))
 }
@@ -1581,6 +1853,7 @@ pub fn split_multipart_related(body: &[u8], boundary: &str) -> Vec<Bytes> {
 
 async fn stow_studies(
     State(state): State<AppState>,
+    auth_ext: Option<Extension<AuthContext>>,
     Query(query): Query<IngestQuery>,
     headers: HeaderMap,
     body: Bytes,
@@ -1622,6 +1895,17 @@ async fn stow_studies(
         deid_enabled,
         report.series_ingested,
         report.frames_ingested,
+    );
+    state.audit.record(
+        "ingest",
+        "ok",
+        auth_ext.as_ref().map(|Extension(c)| c),
+        serde_json::json!({
+            "source": "stow_rs",
+            "deidentify": deid_enabled,
+            "series": report.series_ingested,
+            "frames": report.frames_ingested,
+        }),
     );
 
     let resp_json = serde_json::json!({

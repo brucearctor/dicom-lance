@@ -31,6 +31,7 @@ pub fn classify_http_route(path: &str) -> &'static str {
         "/healthz" => "/healthz",
         "/metrics" => "/metrics",
         "/api/stats" => "/api/stats",
+        "/api/audit" => "/api/audit",
         "/api/cache/invalidate" => "/api/cache/invalidate",
         "/api/datasets/versions" => "/api/datasets/versions",
         "/api/export/series" => "/api/export/series",
@@ -169,6 +170,7 @@ pub struct AppMetrics {
     http_requests: RwLock<BTreeMap<(String, &'static str, &'static str), u64>>,
     http_duration: LatencyHistogram,
     auth_failures_total: AtomicU64,
+    auth_forbidden_total: AtomicU64,
     ingested_series_total: AtomicU64,
     ingested_frames_total: AtomicU64,
     wado_frames_bytes_total: AtomicU64,
@@ -198,6 +200,7 @@ impl AppMetrics {
             http_requests: RwLock::new(BTreeMap::new()),
             http_duration: LatencyHistogram::default(),
             auth_failures_total: AtomicU64::new(0),
+            auth_forbidden_total: AtomicU64::new(0),
             ingested_series_total: AtomicU64::new(0),
             ingested_frames_total: AtomicU64::new(0),
             wado_frames_bytes_total: AtomicU64::new(0),
@@ -232,6 +235,10 @@ impl AppMetrics {
 
     pub fn record_auth_failure(&self) {
         self.auth_failures_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_auth_forbidden(&self) {
+        self.auth_forbidden_total.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn record_ingest(&self, series: usize, frames: usize) {
@@ -371,6 +378,17 @@ impl AppMetrics {
             out,
             "dicom_lance_auth_failures_total {}",
             self.auth_failures_total.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP dicom_lance_auth_forbidden_total Total HTTP requests rejected by scoped RBAC (403 Forbidden)."
+        );
+        let _ = writeln!(out, "# TYPE dicom_lance_auth_forbidden_total counter");
+        let _ = writeln!(
+            out,
+            "dicom_lance_auth_forbidden_total {}",
+            self.auth_forbidden_total.load(Ordering::Relaxed)
         );
 
         let _ = writeln!(
@@ -624,6 +642,18 @@ pub fn audit_auth_failure(method: &str, route: &str) {
         method = %method,
         route = %route,
         "rejected unauthorized HTTP API/DICOMweb request"
+    );
+}
+
+pub fn audit_auth_forbidden(method: &str, route: &str, actual_role: &str, required_role: &str) {
+    tracing::warn!(
+        target: "audit",
+        event = "auth_forbidden",
+        method = %method,
+        route = %route,
+        actual_role = %actual_role,
+        required_role = %required_role,
+        "rejected HTTP request with insufficient RBAC role"
     );
 }
 

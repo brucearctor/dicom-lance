@@ -1,4 +1,6 @@
 pub mod api;
+pub mod audit;
+pub mod auth;
 pub mod codecs;
 pub mod deid;
 pub mod dicom_ingest;

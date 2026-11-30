@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   apiFetch,
+  ApiForbiddenError,
+  type ApiRole,
   ApiUnauthorizedError,
   bulkUpdateSeriesTags,
   type BulkTagSeriesTarget,
@@ -178,8 +180,16 @@ export function App() {
       setStatusMessage('Authentication required: enter bearer token to unlock catalog.');
       return;
     }
+    if (err instanceof ApiForbiddenError) {
+      setStatusMessage(err.message);
+      return;
+    }
     setStatusMessage(err instanceof Error ? err.message : fallback);
   }, []);
+
+  const currentRole: ApiRole = stats?.current_role ?? 'admin';
+  const canAnnotate = currentRole === 'annotate' || currentRole === 'admin';
+  const canAdmin = currentRole === 'admin';
 
   const refreshData = useCallback(
     async (
@@ -891,6 +901,8 @@ export function App() {
             {stats?.dimse_enabled && stats?.dimse_port && (
               <span className="pill">DIMSE :{stats.dimse_port}</span>
             )}
+            {stats?.auth_enabled && <span className="pill">Role: {currentRole}</span>}
+            {stats?.audit_sink_enabled && <span className="pill">Audit: NDJSON</span>}
             {activeJobCount > 0 && (
               <span className="pill pill-warn">Jobs: {activeJobCount} active</span>
             )}
@@ -906,7 +918,8 @@ export function App() {
           <button
             type="button"
             className="btn btn-primary"
-            disabled={busy || authRequired}
+            disabled={busy || authRequired || !canAdmin}
+            title={!canAdmin ? 'Requires admin role' : undefined}
             onClick={() => void handleSeedPhantoms()}
           >
             Seed 3D Phantoms
@@ -914,7 +927,13 @@ export function App() {
           <button type="button" className="btn" disabled={authRequired} onClick={openImageSearchDialog}>
             Visual Search
           </button>
-          <button type="button" className="btn" disabled={authRequired} onClick={openUploadDialog}>
+          <button
+            type="button"
+            className="btn"
+            disabled={authRequired || !canAdmin}
+            title={!canAdmin ? 'Requires admin role' : undefined}
+            onClick={openUploadDialog}
+          >
             Upload DICOM
           </button>
           <button
@@ -925,7 +944,13 @@ export function App() {
           >
             Export Cohort
           </button>
-          <button type="button" className="btn" disabled={authRequired} onClick={openMaintenanceDialog}>
+          <button
+            type="button"
+            className="btn"
+            disabled={authRequired || !canAdmin}
+            title={!canAdmin ? 'Requires admin role' : undefined}
+            onClick={openMaintenanceDialog}
+          >
             Maintenance
           </button>
         </div>
@@ -1124,7 +1149,8 @@ export function App() {
             <button
               type="button"
               className="btn"
-              disabled={busy || authRequired || studies.length === 0}
+              disabled={busy || authRequired || studies.length === 0 || !canAnnotate}
+              title={!canAnnotate ? 'Requires annotate or admin role' : undefined}
               onClick={openBulkTagDialog}
             >
               Tag Matching
@@ -1178,7 +1204,8 @@ export function App() {
                       <button
                         type="button"
                         className="btn btn-danger-outline"
-                        disabled={busy}
+                        disabled={busy || !canAdmin}
+                        title={!canAdmin ? 'Requires admin role' : undefined}
                         aria-label={`Delete study ${study.patient_name}`}
                         onClick={() => setConfirmDeleteStudyUid(study.study_instance_uid)}
                       >
@@ -1240,6 +1267,7 @@ export function App() {
             requestedSliceIndex={pendingSliceIndex}
             onConsumedRequestedSlice={() => setPendingSliceIndex(null)}
             deidentifyEnabled={Boolean(stats?.deidentify_enabled)}
+            canAnnotate={canAnnotate}
             onCatalogUpdated={() =>
               refreshData(query, modality, searchMode, currentFacetFilters())
             }

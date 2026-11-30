@@ -23,6 +23,18 @@ fn parse_bool_env(name: &str) -> Option<bool> {
     })
 }
 
+fn parse_token_list_env(name: &str) -> Vec<String> {
+    std::env::var(name)
+        .ok()
+        .map(|raw| {
+            raw.split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
@@ -67,6 +79,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    let mut read_tokens = parse_token_list_env("API_TOKEN_READ");
+    let mut annotate_tokens = parse_token_list_env("API_TOKEN_ANNOTATE");
+    let mut admin_tokens = parse_token_list_env("API_TOKEN_ADMIN");
+    let mut audit_log_path = std::env::var("AUDIT_LOG_PATH")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
     let mut cors_origins: Vec<String> = std::env::var("CORS_ORIGINS")
         .ok()
         .map(|raw| {
@@ -172,6 +192,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(v) = args.next() {
                     let trimmed = v.trim().to_string();
                     api_token = (!trimmed.is_empty()).then_some(trimmed);
+                }
+            }
+            "--api-token-read" => {
+                if let Some(v) = args.next() {
+                    let trimmed = v.trim().to_string();
+                    if !trimmed.is_empty() {
+                        read_tokens.push(trimmed);
+                    }
+                }
+            }
+            "--api-token-annotate" => {
+                if let Some(v) = args.next() {
+                    let trimmed = v.trim().to_string();
+                    if !trimmed.is_empty() {
+                        annotate_tokens.push(trimmed);
+                    }
+                }
+            }
+            "--api-token-admin" => {
+                if let Some(v) = args.next() {
+                    let trimmed = v.trim().to_string();
+                    if !trimmed.is_empty() {
+                        admin_tokens.push(trimmed);
+                    }
+                }
+            }
+            "--audit-log" => {
+                if let Some(v) = args.next() {
+                    let trimmed = v.trim().to_string();
+                    audit_log_path = (!trimmed.is_empty()).then(|| PathBuf::from(trimmed));
                 }
             }
             "--cors-origin" => {
@@ -359,14 +409,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let server_config = ServerConfig {
         api_token,
+        read_tokens,
+        annotate_tokens,
+        admin_tokens,
         cors_origins,
         allow_directory_ingest,
         deid: deid.clone(),
         dimse_ae_title: validated_ae.clone(),
         dimse_port,
+        audit_log_path,
     };
     tracing::info!(
-        auth_enabled = server_config.api_token.is_some(),
+        auth_enabled = server_config.auth_enabled(),
+        rbac_enabled = server_config.rbac_enabled(),
+        audit_sink_enabled = server_config.audit_log_path.is_some(),
         cors_allowlist_count = server_config.cors_origins.len(),
         allow_directory_ingest = server_config.allow_directory_ingest,
         deidentify_enabled = server_config.deid.enabled,

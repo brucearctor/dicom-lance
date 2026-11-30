@@ -30,7 +30,7 @@ curl -sf http://127.0.0.1:8090/api/stats | jq
 Before exposing HTTP beyond `localhost` or ingesting external studies:
 
 1. Set `SEED_ON_START=false` once initial phantoms are no longer needed.
-2. Set a strong `API_TOKEN` to enforce fixed-time Bearer auth on `/api/*` and `/dicomweb/*`.
+2. Set strong Bearer token(s): either legacy `API_TOKEN` (`admin` role) or scoped RBAC tiers (`API_TOKEN_READ`, `API_TOKEN_ANNOTATE`, `API_TOKEN_ADMIN`, comma-separated per tier). Set `AUDIT_LOG_PATH=/data/audit.ndjson` (or `--audit-log`) to enable the append-only SHA-256 hash-chained audit sink inspected via Admin `GET /api/audit`.
 3. Set `CORS_ORIGINS` to your explicit `https://` origin(s) and terminate TLS in front of port `8090` (Caddy, Nginx, Envoy, or Ingress).
 4. Set `DEIDENTIFY=true` with a persistent site-specific `DEIDENTIFY_SALT` for PS3.15 pseudonymization + UID remapping.
 5. Set `DIMSE_STRICT_AE=true` when accepting associations on `:11112`.
@@ -87,11 +87,11 @@ curl -sf -X POST -H "Authorization: Bearer $API_TOKEN" \
 
 - **Metrics Covered**:
   - HTTP request counts & latency histogram (`dicom_lance_http_requests_total` with UID-free normalized route labels, `dicom_lance_http_request_duration_seconds_*`)
-  - Security & lifecycle counters (`dicom_lance_auth_failures_total`, `dicom_lance_ingested_series_total`, `dicom_lance_ingested_frames_total`, `dicom_lance_wado_streamed_bytes_total`, `dicom_lance_studies_deleted_total`, `dicom_lance_compactions_total`, `dicom_lance_reembeds_total`, `dicom_lance_jobs_total`)
+  - Security & lifecycle counters (`dicom_lance_auth_failures_total`, `dicom_lance_auth_forbidden_total`, `dicom_lance_ingested_series_total`, `dicom_lance_ingested_frames_total`, `dicom_lance_wado_streamed_bytes_total`, `dicom_lance_studies_deleted_total`, `dicom_lance_compactions_total`, `dicom_lance_reembeds_total`, `dicom_lance_jobs_total`)
   - DIMSE SCP & job gauges (`dicom_lance_dimse_associations_total`, `dicom_lance_dimse_associations_active`, `dicom_lance_dimse_commands_total`, `dicom_lance_dimse_c_get_instances_sent_total`, `dicom_lance_jobs_active`)
   - Live Lance v2.2 & provenance gauges (`dicom_lance_dataset_rows`, `dicom_lance_dataset_fragments`, `dicom_lance_dataset_version`, `dicom_lance_dataset_cache_hits_total`, `dicom_lance_stale_series_embeddings`, `dicom_lance_stale_frames_embeddings`)
-- **Authentication**: When `API_TOKEN` is set, `/metrics` requires `Authorization: Bearer <token>`. Configure Prometheus with `authorization: { type: Bearer, credentials_file: ... }`.
-- **Structured Audit Logs**: Security and lifecycle events (`auth_failure`, `directory_ingest_blocked`, `ingest`, `study_deleted`, `lance_compaction`, `lance_reembed`, `async_maintenance_job`, `series_tags_updated`, `dimse_association`, `dimse_command`) emit to the `tracing` target `"audit"` without logging PHI or raw tokens (`RUST_LOG=info,audit=info`).
+- **Authentication & Scoped RBAC**: Configure `API_TOKEN` (legacy `admin` token) or role-scoped `API_TOKEN_READ`, `API_TOKEN_ANNOTATE`, and `API_TOKEN_ADMIN` (`--api-token-read`, `--api-token-annotate`, `--api-token-admin`). `read` permits searches, QIDO/WADO-RS reads, cohort exports, and `/metrics`; `annotate` adds cohort tagging, bulk tagging, measurement SR creation, and STOW-RS; `admin` adds study deletion, ingest, compaction/re-embedding, cache invalidation, and `GET /api/audit`.
+- **Structured & Durable Audit Logs**: Security and lifecycle events (`auth_failure`, `auth_forbidden`, `directory_ingest_blocked`, `ingest`, `study_deleted`, `lance_compaction`, `lance_reembed`, `async_maintenance_job`, `series_tags_updated`, `bulk_tags_updated`, `dimse_association`, `dimse_command`) emit to the `tracing` target `"audit"` without logging PHI or raw tokens (`RUST_LOG=info,audit=info`). When `AUDIT_LOG_PATH` (`--audit-log`) is configured, events also append to a SHA-256 hash-chained NDJSON file queryable and verifiable via Admin `GET /api/audit`.
 
 ---
 

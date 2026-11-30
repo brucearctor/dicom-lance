@@ -2375,3 +2375,109 @@ fn pbt_bulk_tag_set_algebra_and_route(tc: TestCase) {
     }
     assert_eq!(classify_http_route("/api/tags/bulk"), "/api/tags/bulk");
 }
+
+#[hegel::test]
+fn pbt_rbac_role_lattice_and_audit_hash_chain(tc: TestCase) {
+    use dicom_lance::audit::{verify_audit_file, AuditSink};
+    use dicom_lance::auth::{
+        authenticate_token, required_role_for_request, token_fingerprint, AuthContext, Role,
+    };
+
+    // 1. Role lattice + precedence invariants (Admin > Annotate > Read)
+    assert!(Role::Admin.satisfies(Role::Admin));
+    assert!(Role::Admin.satisfies(Role::Annotate));
+    assert!(Role::Admin.satisfies(Role::Read));
+    assert!(!Role::Annotate.satisfies(Role::Admin));
+    assert!(Role::Annotate.satisfies(Role::Annotate));
+    assert!(Role::Annotate.satisfies(Role::Read));
+    assert!(!Role::Read.satisfies(Role::Annotate));
+    assert!(Role::Read.satisfies(Role::Read));
+
+    let tok_a = tc.draw(gs::from_regex(r"[a-zA-Z0-9_-]{4,20}"));
+    let tok_b = format!("{tok_a}-extra");
+    assert_eq!(
+        authenticate_token(
+            &tok_a,
+            None,
+            std::slice::from_ref(&tok_a),
+            std::slice::from_ref(&tok_a),
+            std::slice::from_ref(&tok_b),
+        ),
+        Some(Role::Annotate)
+    );
+    assert_eq!(
+        authenticate_token(
+            &tok_b,
+            None,
+            std::slice::from_ref(&tok_a),
+            &[],
+            std::slice::from_ref(&tok_b),
+        ),
+        Some(Role::Admin)
+    );
+    assert_eq!(
+        authenticate_token("wrong-token", Some(&tok_a), &[], &[], &[]),
+        None
+    );
+
+    let fp = token_fingerprint(&tok_a);
+    assert!(fp.starts_with("tok:"));
+    assert_eq!(fp.len(), 16);
+    assert!(!fp.contains(&tok_a));
+
+    assert_eq!(
+        required_role_for_request(&axum::http::Method::GET, "/api/audit"),
+        Role::Admin
+    );
+    assert_eq!(
+        required_role_for_request(&axum::http::Method::POST, "/api/tags/bulk"),
+        Role::Annotate
+    );
+    assert_eq!(
+        required_role_for_request(&axum::http::Method::POST, "/api/search"),
+        Role::Read
+    );
+    assert_eq!(
+        required_role_for_request(&axum::http::Method::POST, "/api/maintenance/compact"),
+        Role::Admin
+    );
+    assert_eq!(classify_http_route("/api/audit"), "/api/audit");
+
+    // 2. Durable hash-chained NDJSON audit sink survives reopen & detects tampering
+    let tmp = tempfile::tempdir().unwrap();
+    let log_path = tmp.path().join("audit.ndjson");
+    let count = tc.draw(gs::integers::<usize>().min_value(1).max_value(6));
+    let role = Role::Annotate;
+    let ctx = AuthContext {
+        role,
+        actor_fingerprint: Some(fp),
+        auth_enabled: true,
+    };
+
+    {
+        let sink = AuditSink::open(&log_path).unwrap();
+        for i in 0..count {
+            sink.record(
+                "series_tags_updated",
+                "ok",
+                Some(&ctx),
+                serde_json::json!({ "idx": i, "b": "two", "a": "one" }),
+            );
+        }
+    }
+    {
+        let reopened = AuditSink::open(&log_path).unwrap();
+        reopened.record("ingest", "ok", None, serde_json::json!({ "series": 1 }));
+        let tail = reopened.read_tail_and_verify(100);
+        assert!(tail.chain_valid, "{:?}", tail.error);
+        assert_eq!(tail.total_entries, count + 1);
+    }
+    assert_eq!(verify_audit_file(&log_path).unwrap(), count + 1);
+
+    // Tamper first line event name -> verifier rejects chain
+    let orig = std::fs::read_to_string(&log_path).unwrap();
+    let mut lines: Vec<String> = orig.lines().map(ToString::to_string).collect();
+    lines[0] = lines[0].replacen("series_tags_updated", "tampered_event_name", 1);
+    std::fs::write(&log_path, format!("{}\n", lines.join("\n"))).unwrap();
+    assert!(verify_audit_file(&log_path).is_err());
+}

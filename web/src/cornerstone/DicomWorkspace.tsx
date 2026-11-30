@@ -65,6 +65,7 @@ interface DicomWorkspaceProps {
   requestedSliceIndex?: number | null;
   onConsumedRequestedSlice?: () => void;
   deidentifyEnabled?: boolean;
+  canAnnotate?: boolean;
   onCatalogUpdated?: () => Promise<void> | void;
 }
 
@@ -130,6 +131,7 @@ export function DicomWorkspace({
   requestedSliceIndex,
   onConsumedRequestedSlice,
   deidentifyEnabled = false,
+  canAnnotate = true,
   onCatalogUpdated,
 }: DicomWorkspaceProps) {
   const rawUid = useId().replace(/:/g, '_');
@@ -2231,7 +2233,8 @@ export function DicomWorkspace({
             <button
               type="button"
               className="btn btn-primary"
-              disabled={savingSr || measurements.length === 0}
+              disabled={!canAnnotate || savingSr || measurements.length === 0}
+              title={!canAnnotate ? 'Requires annotate or admin role' : undefined}
               onClick={() => void handleSaveMeasurementSr()}
             >
               {savingSr ? 'Saving SR...' : 'Save DICOM SR (STOW-RS)'}
@@ -2341,7 +2344,8 @@ export function DicomWorkspace({
                     <button
                       type="button"
                       className="btn tag-remove-btn"
-                      disabled={tagsSaving}
+                      disabled={!canAnnotate || tagsSaving}
+                      title={!canAnnotate ? 'Requires annotate or admin role' : undefined}
                       aria-label={`Remove tag ${tag}`}
                       onClick={() => void handleRemoveTag(tag)}
                     >
@@ -2404,7 +2408,8 @@ export function DicomWorkspace({
               <button
                 type="submit"
                 className="btn btn-primary"
-                disabled={tagsSaving}
+                disabled={!canAnnotate || tagsSaving}
+                title={!canAnnotate ? 'Requires annotate or admin role' : undefined}
               >
                 {tagsSaving ? 'Saving...' : 'Add Tag'}
               </button>

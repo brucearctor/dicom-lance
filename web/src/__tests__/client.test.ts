@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  apiFetch,
+  ApiForbiddenError,
   buildCohortExportUrl,
   buildSearchUrl,
   buildWadoImageId,
@@ -921,6 +923,22 @@ describe('DICOM Lance API helpers', () => {
     expect(new Headers(fetchMock.mock.calls[0][1].headers).get('Authorization')).toBe(
       'Bearer bulk-tok',
     );
+  });
+
+  it('throws ApiForbiddenError on 403 without clearing the in-memory token', async () => {
+    setAuthToken('reader-token');
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({ error: 'forbidden: requires admin role (authenticated as read)' }),
+        { status: 403, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(apiFetch('/api/audit')).rejects.toThrowError(
+      new ApiForbiddenError('forbidden: requires admin role (authenticated as read)'),
+    );
+    expect(getAuthToken()).toBe('reader-token');
   });
 
   afterEach(() => {

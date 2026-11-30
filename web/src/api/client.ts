@@ -188,6 +188,8 @@ export interface VisualSearchResponse {
   hits: SimilarFrameHit[];
 }
 
+export type ApiRole = 'read' | 'annotate' | 'admin';
+
 export interface StoreStats {
   data_dir: string;
   storage_uri?: string;
@@ -196,6 +198,9 @@ export interface StoreStats {
   cache_hits_frames?: number;
   deidentify_enabled?: boolean;
   auth_enabled?: boolean;
+  rbac_enabled?: boolean;
+  current_role?: ApiRole;
+  audit_sink_enabled?: boolean;
   allow_directory_ingest?: boolean;
   dimse_enabled?: boolean;
   dimse_ae_title?: string | null;
@@ -359,6 +364,13 @@ export class ApiUnauthorizedError extends Error {
   }
 }
 
+export class ApiForbiddenError extends Error {
+  constructor(message = 'Forbidden: insufficient role for this action') {
+    super(message);
+    this.name = 'ApiForbiddenError';
+  }
+}
+
 // Strictly in-memory bearer token (Zero Browser Storage: never persisted to localStorage/sessionStorage)
 let inMemoryAuthToken: string | null = null;
 
@@ -384,6 +396,23 @@ export async function apiFetch(input: string, init: RequestInit = {}): Promise<R
   const res = await fetch(input, { ...init, headers });
   if (res.status === 401) {
     throw new ApiUnauthorizedError();
+  }
+  if (res.status === 403) {
+    let detail = 'Forbidden: insufficient role for this action';
+    try {
+      const text = await res.text();
+      if (text) {
+        try {
+          const parsed = JSON.parse(text) as { error?: string };
+          detail = parsed.error || text;
+        } catch {
+          detail = text;
+        }
+      }
+    } catch {
+      // keep default detail
+    }
+    throw new ApiForbiddenError(detail);
   }
   return res;
 }
