@@ -4,6 +4,23 @@ All notable changes to `dicom-lance` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.0] - 2026-11-30
+
+### Added
+- **HTTP-to-PACS Study Routing & OpenAPI 3.1.0 Specification (`src/openapi.rs`, `src/api.rs`, `src/auth.rs`, `src/metrics.rs`, `src/main.rs`, `web/src/`)**:
+  - Added `POST /api/studies/{study}/route` (`route_study_to_pacs`, `Annotate` role) forwarding reconstructed Part-10 instances via DIMSE `C-STORE` to any AE registered in `DIMSE_MOVE_DESTINATIONS`, exposing AE names (without `host:port` sockets) in `GET /api/stats`, recording `dicom_lance_study_routes_total`, emitting `study_routed` audit events, and adding a sidebar **Send to PACS** action button + native `<dialog closedby="any">` modal (`routeStudyToPacs`).
+  - Added pure-Rust OpenAPI `3.1.0` contract generation (`build_openapi_spec` in `src/openapi.rs`) served at `GET /api/openapi.json` (`Read` role) covering all `/healthz`, `/metrics`, `/api/*`, and `/dicomweb/*` endpoints with RBAC role metadata and Bearer security schemes.
+- **Policy-Driven Study Retention (`src/store.rs`, `src/api.rs`, `src/metrics.rs`, `web/src/`)**:
+  - Added deterministic civil-date & rolling `max_age_days` retention evaluation and execution (`civil_yyyymmdd_from_unix_days`, `resolve_retention_cutoff_date`, `select_retention_candidates`, `DicomLanceStore::apply_retention_policy`, `POST /api/maintenance/retention` for `Admin` role) defaulting to `dry_run: true`, protecting tagged studies via `exclude_tags`, optionally triggering `compact_and_cleanup`, recording `dicom_lance_retention_runs_total`, and emitting `"retention_policy_run"` durable audit entries.
+  - Added a **Study Retention Policy** preview & apply workflow (`runRetentionPolicy`) inside the Maintenance modal (`web/src/App.tsx`).
+- **Production Helm v3 Chart & CI Coverage (`deploy/helm/dicom-lance/`, `.github/workflows/ci.yml`, `docs/DEPLOYMENT.md`)**:
+  - Added Helm v3 chart (`Chart.yaml`, `values.yaml`, `pvc.yaml`, `secret.yaml`, single-writer `deployment.yaml`, `service.yaml`, optional `ingress.yaml`, DIMSE CIDR `networkpolicy.yaml`, and Prometheus `servicemonitor.yaml`) plus `helm lint` / `helm template` CI checks and container smoke coverage for `/api/openapi.json` and `/api/maintenance/retention`.
+
+### Fixed
+- **Incremental Series `frame_count` Reconciliation & `C-MOVE` Streaming Progress (`src/store.rs`, `src/dimse.rs`)**:
+  - Updated `DicomLanceStore::ingest_inner` (`src/store.rs`) to upsert `dicom_frames.lance` before `dicom_series.lance` and reconcile per-series frame counts via indexed `series_instance_uid` projection so single-slice `C-STORE` / `STOW-RS` uploads and duplicate replays maintain exact counts without touching pixel blobs.
+  - Updated `handle_c_move` (`src/dimse.rs`) to emit PS3.7 `C-MOVE-RSP (Pending)` sub-operation progress per 8-instance chunk.
+
 ## [0.9.0] - 2026-11-30
 
 ### Added
