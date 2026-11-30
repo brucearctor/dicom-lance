@@ -1,6 +1,6 @@
 services:
   dicom-lance:
-    image: ghcr.io/brucearctor/dicom-lance:0.5.0
+    image: ghcr.io/brucearctor/dicom-lance:0.8.0
     build:
       context: .
       dockerfile: Dockerfile

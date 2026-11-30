@@ -151,9 +151,15 @@ jobs:
           curl -sf http://127.0.0.1:18095/metrics | grep -q 'dicom_lance_reembeds_total 1'
           curl -sD /tmp/export.hdr -f "http://127.0.0.1:18095/api/export/series?format=csv" -o /tmp/cohort.csv
           grep -qi '^x-lance-dataset-version:' /tmp/export.hdr
-          head -n1 /tmp/cohort.csv | grep -q '^study_instance_uid,series_instance_uid,'
+          head -n1 /tmp/cohort.csv | grep -q '^study_instance_uid,series_instance_uid,.*,cohort_tags$'
+          curl -sf -X PUT -H 'Content-Type: application/json' -d '{"tags":["Baseline","Lung-RADS-4B"]}' "http://127.0.0.1:18095/api/studies/1.2.826.0.1.3680043.10.5432.1001/series/1.2.826.0.1.3680043.10.5432.1001.1/tags" | jq -e '.cohort_tags == ["baseline","lung-rads-4b"]'
+          curl -sf "http://127.0.0.1:18095/api/search?tag=lung-rads-4b" | jq -e '.studies | length == 1'
+          job=$(curl -sD /tmp/job.hdr -X POST -H 'Content-Type: application/json' -d '{"only_stale":true}' "http://127.0.0.1:18095/api/maintenance/reembed?async=true")
+          grep -q '202' /tmp/job.hdr && echo "$job" | jq -e '.id | startswith("job-")'
+          curl -sf "http://127.0.0.1:18095/api/jobs" | jq -e '.jobs | length >= 1'
+          curl -sf http://127.0.0.1:18095/metrics | grep -q 'dicom_lance_jobs_total'
           curl -sf -H 'Accept: application/dicom' "http://127.0.0.1:18095/dicomweb/studies/1.2.826.0.1.3680043.10.5432.1001/series/1.2.826.0.1.3680043.10.5432.1001.1/instances/1.2.826.0.1.3680043.10.5432.1001.1.1" -o /tmp/instance.dcm
           test "$(od -An -j128 -N4 -tx1 /tmp/instance.dcm | tr -d ' \n')" = "4449434d"
           curl -sf "http://127.0.0.1:18095/dicomweb/studies/1.2.826.0.1.3680043.10.5432.1001/series/1.2.826.0.1.3680043.10.5432.1001.1/rendered?window=-600,1500" -o /tmp/rendered.png
           test "$(od -An -N4 -tx1 /tmp/rendered.png | tr -d ' \n')" = "89504e47"
-          rm -f /tmp/rendered.png /tmp/export.hdr /tmp/cohort.csv /tmp/instance.dcm
+          rm -f /tmp/rendered.png /tmp/export.hdr /tmp/cohort.csv /tmp/instance.dcm /tmp/job.hdr

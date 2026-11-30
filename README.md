@@ -3,7 +3,7 @@
 [![CI](https://github.com/brucearctor/dicom-lance/actions/workflows/ci.yml/badge.svg)](https://github.com/brucearctor/dicom-lance/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-End-to-end **DICOM Part-10 ingestion**, **Lance v2.2 (`Blob V2`) multimodal storage + Hybrid BM25 & 768-d Vector Search**, **DICOMweb (`STOW-RS`, `QIDO-RS`, `WADO-RS`)**, and a **React 19 + TypeScript + Cornerstone3D v4** 2D Stack & 3D MPR workstation.
+End-to-end **DICOM Part-10 ingestion**, **Lance v2.2 (`Blob V2`) multimodal storage + Hybrid BM25 & 768-d Vector Search**, **DICOMweb (`STOW-RS`, `QIDO-RS`, `WADO-RS`)**, and a **React 19 + TypeScript + Cornerstone3D v4** 2D Stack, 2-Up Compare, & 3D MPR workstation.
 
 ![dicom-lance Chest CT DICOM SEG Overlay and Similar Slices viewer](docs/preview.png)
 
@@ -12,10 +12,10 @@ End-to-end **DICOM Part-10 ingestion**, **Lance v2.2 (`Blob V2`) multimodal stor
 ```mermaid
 flowchart LR
     DCM["Part-10 .dcm & DIMSE (:11112)<br/>(Upload / Dir / STOW-RS / C-STORE / Phantoms)"] --> ING["Rust DICOM Ingest<br/>• dicom-object / dicom-pixeldata 0.10<br/>• Sort slices along 3D normal<br/>• Extract DICOM SR text + 128x128 PNG<br/>• Embed 768-d text + pixel radiomics"]
-    ING --> SER[("dicom_series.lance (v2.2)<br/>• Study/Series metadata & SR text<br/>• Inverted BM25 FTS + BTree<br/>• 768-d series_embedding (Cosine KNN / IVF)")]
-    ING --> FRM[("dicom_frames.lance (v2.2)<br/>• Geometry/VOI scalars + dicom_json_header<br/>• 768-d frame_embedding (Similar Slices)<br/>• Blob V2 pixel_frame_blob (Packed)")]
-    SER & FRM --> API["Axum Server (:8090)<br/>• Cached Arc&lt;Dataset&gt; handles<br/>• /api/search?mode=hybrid|bm25|vector (RRF)<br/>• /dicomweb/{studies,series,instances} (QIDO-RS)<br/>• /dicomweb/.../frames/{n} (Streaming + Range)"]
-    API <--> UI["React 19 + Cornerstone3D v4<br/>• 2D Stack + 3D MPR (Axial/Sag/Cor)<br/>• Clinical SR Reports &amp; Similar Slices<br/>• In-memory cache only (no browser storage)"]
+    ING --> SER[("dicom_series.lance (v2.2)<br/>• Study/Series metadata, cohort_tags & SR text<br/>• Inverted BM25 FTS + BTree<br/>• 768-d series_embedding (Cosine KNN / IVF)")]
+    ING --> FRM[("dicom_frames.lance (v2.2)<br/>• Geometry/VOI scalars + dicom_json_header<br/>• 768-d frame_embedding (Visual Search / KNN)<br/>• Blob V2 pixel_frame_blob (Packed)")]
+    SER & FRM --> API["Axum Server (:8090)<br/>• Cached Arc&lt;Dataset&gt; handles + async jobs<br/>• /api/search (+ facets/tags) & /by-image<br/>• /dicomweb/{studies,series,instances} (QIDO-RS)<br/>• /dicomweb/.../frames/{n} (Streaming + Range)"]
+    API <--> UI["React 19 + Cornerstone3D v4<br/>• 2D Stack, 2-Up Compare &amp; 3D MPR<br/>• Cohort Tags, SR Reports &amp; Visual Search<br/>• In-memory cache only (no browser storage)"]
 ```
 
 ## Lance v2.2 Two-Dataset Schema
@@ -23,7 +23,7 @@ flowchart LR
 1. **`dicom_series.lance`** (`data/lance/dicom_series.lance`):
    - Primary merge key: `(study_instance_uid, series_instance_uid)`.
    - Indexed with Lance `Inverted` BM25 FTS (`searchable_text_fts` with positions), `BTree` scalar indexes (`study_instance_uid`, `modality`), and `IVF_FLAT` vector index on `series_embedding` (at `>= 256` rows; exact Cosine KNN below threshold).
-   - Holds `sr_text` (extracted from `DICOM SR` `ContentSequence`), `thumbnail_png`, spacing/VOI defaults, and `series_embedding` (`FixedSizeList<Float32, 768>`).
+   - Holds `sr_text` (extracted from `DICOM SR` `ContentSequence`), `thumbnail_png`, spacing/VOI defaults, `embedding_model` provenance, persistent `cohort_tags` (`Utf8`), and `series_embedding` (`FixedSizeList<Float32, 768>`).
 2. **`dicom_frames.lance`** (`data/lance/dicom_frames.lance`):
    - Primary merge key: `(study_instance_uid, series_instance_uid, sop_instance_uid, frame_number)`.
    - Indexed with `BTree` scalar indexes (`study_instance_uid`, `series_instance_uid`, `sop_instance_uid`) and scale-aware vector indexing on `frame_embedding` (`IVF_FLAT` from `256` rows scaling `sqrt(rows)` partitions in `4..=256`, upgrading to `IVF_PQ` with `48` sub-vectors + `refine(2)` at `>= 25,000` frames; incremental `MergeInsert` uses `OptimizeOptions::append()`).
@@ -33,9 +33,10 @@ flowchart LR
 
 ## Multimodal Embeddings, Hybrid Search & Cloud Storage
 
-- **Hybrid Search (`Hybrid` / `BM25` / `Vector`)**: Combines Lance BM25 full-text search with 768-d cosine KNN vector search via Reciprocal Rank Fusion (`k = 60`), supporting subword/semantic recall (e.g., `"nodular"` -> Chest CT / Lung-RADS SR) as well as exact clinical tags.
+- **Hybrid Search (`Hybrid` / `BM25` / `Vector`), Facets & Visual Search**: Combines Lance BM25 full-text search with 768-d cosine KNN vector search via Reciprocal Rank Fusion (`k = 60`), supports metadata facet filtering (`body_part`, `study_date_from`, `study_date_to`, exact `tag` tokens), and serves **Image-to-Archive Visual Search** (`POST /api/search/by-image`) for PNG/JPEG/WebP/DICOM query frames.
+- **2-Up Study Comparison & Persistent Cohort Tagging (`src/store.rs`, `web/src/cornerstone/DicomWorkspace.tsx`)**: Compare any two imaging series side by side with `ipp_z` spatial sync (falling back to proportional slice mapping), optional W/L sync, and manage persistent `cohort_tags` via the **Tags** drawer or `PUT /api/studies/{study}/series/{series}/tags` without rewriting pixel blobs or embeddings.
 - **Find Similar Slices**: Queries `frame_embedding` via Lance `Scanner::nearest` (`MetricType::Cosine`) at `GET /api/studies/{study}/series/{series}/instances/{sop}/frames/{frame}/similar` and provides click-to-jump slice navigation in the viewer.
-- **Pluggable Embedder**: Uses a pure-Rust deterministic `local-multimodal-768` embedder (512-d text n-gram hashing + 256-d pixel radiomics/spatial descriptors) by default, an optional in-process **CPU-only ONNX Runtime** vision/multimodal encoder (`--features onnx` via `--onnx-vision-model`, optional `--onnx-text-model` + `--onnx-tokenizer`, and `ORT_DYLIB_PATH` / `--onnx-dylib` for BioMedCLIP, SigLIP, or DINOv2 with zero Python process), or any OpenAI-compatible `/v1/embeddings` endpoint via `--embedder-url` (`EMBEDDER_URL`), `--embedder-model`, and `--embedder-api-key`.
+- **Pluggable Embedder & Model Provenance**: Uses a pure-Rust deterministic `local-multimodal-768` embedder (512-d text n-gram hashing + 256-d pixel radiomics/spatial descriptors) by default, an optional in-process **CPU-only ONNX Runtime** vision/multimodal encoder (`--features onnx` via `--onnx-vision-model`, optional `--onnx-text-model` + `--onnx-tokenizer`, and `ORT_DYLIB_PATH` / `--onnx-dylib` for BioMedCLIP, SigLIP, or DINOv2 with zero Python process), or any OpenAI-compatible `/v1/embeddings` endpoint via `--embedder-url` (`EMBEDDER_URL`), `--embedder-model`, and `--embedder-api-key`. Tracks per-row `embedding_model` provenance in Lance (`only_stale` incremental re-embedding and `/api/stats` stale counts).
 - **Cloud & Remote Object Storage**: Supports local paths, `file://`, `shared-memory://`, and `memory://` out of the box via `--dataset-uri` (`DATASET_URI`). Enable native S3/GCS/Azure object stores at compile time with `--features cloud` (`cloud-s3`, `cloud-gcs`, `cloud-azure`; requires `cmake` for `aws-lc-rs`).
 - **Lakehouse Cohort Export & Lance Time-Travel (`src/export.rs`, `web/src/App.tsx`)**: Export reproducible research cohorts without touching `pixel_frame_blob` via `GET /api/export/series` and `GET /api/export/frames` (RFC 4180 CSV, NDJSON, or JSON), inspect snapshots at `GET /api/datasets/versions`, pin historical `?version=<u64>` snapshots from the UI **Export Cohort** modal, and load matching datasets in Python (`load_cohort_manifest` + `open_lance_dataset(uri, version=...)`).
 - **Python / AI Ecosystem Interop (`uv` + `pylance`, CPU-only / no GPU required)**: Read `pixel_frame_blob` zero-copy into NumPy/PyTorch, compute 768-d embeddings on CPU (`RadiomicsEmbedder`, OpenAI/Ollama `/v1/embeddings`, or optional `BioMedCLIP --device cpu`), write vectors back via Lance columnar evolution without rewriting Blob V2 sidecars, and hot-reload the running server via `POST /api/cache/invalidate`. See [examples/pylance-embeddings/README.md](examples/pylance-embeddings/README.md).
@@ -56,7 +57,7 @@ flowchart LR
 - **PS3.15 De-identification (`src/deid.rs`)**: Enable server-wide via `--deidentify` (`DEIDENTIFY=true`) with `--deidentify-salt` (`DEIDENTIFY_SALT`), or per request via `?deidentify=true` on upload / STOW-RS / seed endpoints (`De-identify PHI` checkbox in the Upload modal). Strips private tags and direct PHI/observer attributes, generalizes dates, pseudonymizes patient identifiers, and deterministically remaps Study/Series/SOP/FrameOfReference UIDs so multi-series `CT`/`SR`/`SEG` links remain intact.
 - **Bearer Auth & CORS Allowlist (`src/api.rs`, `src/main.rs`)**: Enable fixed-time `Authorization: Bearer` checks on all `/api/*` and `/dicomweb/*` routes with `--api-token` (`API_TOKEN`) and restrict origins with repeatable `--cors-origin` (`CORS_ORIGINS`). Binding a non-loopback `--host` automatically disables `/api/ingest/directory` (`403 Forbidden`) unless `--allow-directory-ingest` is explicitly set.
 - **Prometheus Telemetry & Structured Audit Logs (`src/metrics.rs`)**: Exposes lock-free OpenMetrics/Prometheus gauges & counters at `GET /metrics` alongside structured `"audit"` logs for auth failures, directory blocks, ingests, deletions, compaction, DIMSE associations, and cohort exports.
-- **Study Deletion, Compaction & Live Re-Embedding (`src/store.rs`, `web/src/App.tsx`)**: Remove studies across both Lance datasets via `DELETE /api/studies/{study}` (or two-step `Delete` -> `Confirm` in the sidebar), compact deleted fragments & old versions/blobs via `POST /api/maintenance/compact`, and inspect active embedders or recompute embeddings in place without rewriting pixel blobs via the topbar **Maintenance** modal (`POST /api/maintenance/reembed`):
+- **Study Deletion, Async Jobs, Compaction & Live Re-Embedding (`src/store.rs`, `src/jobs.rs`, `web/src/App.tsx`)**: Remove studies across both Lance datasets via `DELETE /api/studies/{study}` (or two-step `Delete` -> `Confirm` in the sidebar), compact deleted fragments & old versions/blobs via `POST /api/maintenance/compact`, inspect active embedders or incrementally recompute stale embeddings via the **Maintenance** modal (`POST /api/maintenance/reembed`, with optional `only_stale: true`), and run long maintenance asynchronously via `?async=true` + `/api/jobs/{id}` (`202 Accepted` progress polling and cooperative cancellation) alongside graceful `SIGINT`/`SIGTERM` shutdown.
 
 ```bash
 # Hardened server startup with PS3.15 de-identification, Bearer auth, and CORS allowlist
@@ -114,9 +115,21 @@ curl -s http://127.0.0.1:8090/metrics | head -n 30
 curl -s http://127.0.0.1:8090/api/datasets/versions | jq
 curl -s http://127.0.0.1:8090/api/stats | jq
 
-# Zero-pixel-I/O Lakehouse cohort export (CSV / NDJSON / JSON) with Lance time-travel
+# Zero-pixel-I/O Lakehouse cohort export (CSV / NDJSON / JSON) with Lance time-travel & cohort tags
 curl -sf "http://127.0.0.1:8090/api/export/series?format=csv&modality=CT" -o /tmp/cohort_series.csv
 curl -sf "http://127.0.0.1:8090/api/export/frames?format=ndjson&version=1&limit=100" -o /tmp/cohort_frames_v1.ndjson
+
+# Tag a series and filter search + export by persistent cohort tag
+curl -sf -X PUT -H "Content-Type: application/json" -d '{"tags":["baseline","lung-rads-4b"]}' \
+  "http://127.0.0.1:8090/api/studies/1.2.826.0.1.3680043.10.5432.1001/series/1.2.826.0.1.3680043.10.5432.1001.1/tags" | jq
+curl -s "http://127.0.0.1:8090/api/search?tag=lung-rads-4b&body_part=CHEST" | jq
+
+# Image-to-Archive Visual Search (PNG / JPEG / WebP / DICOM)
+curl -sf -F "file=@/tmp/chest_ct.png" -F "text_hint=nodule" "http://127.0.0.1:8090/api/search/by-image" | jq
+
+# Async incremental re-embedding job (202 Accepted) + status poll
+curl -sf -X POST -H "Content-Type: application/json" -d '{"only_stale":true}' \
+  "http://127.0.0.1:8090/api/maintenance/reembed?async=true" | jq
 
 # Hybrid BM25 + 768-d vector search across DICOM metadata, SR findings & radiomics
 curl -s "http://127.0.0.1:8090/api/search?q=spiculated+right+upper+lobe&mode=hybrid" | jq

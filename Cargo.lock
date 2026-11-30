@@ -2325,7 +2325,7 @@ dependencies = [
 
 [[package]]
 name = "dicom-lance"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "arrow-array",
  "arrow-buffer",

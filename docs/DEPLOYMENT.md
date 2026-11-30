@@ -8,7 +8,7 @@
 
 ## 1. Docker Compose (Single-Host)
 
-Start the server with the published image (`ghcr.io/brucearctor/dicom-lance:0.7.0`) and a persistent named Docker volume mounted at `/data`:
+Start the server with the published image (`ghcr.io/brucearctor/dicom-lance:0.8.0`) and a persistent named Docker volume mounted at `/data`:
 
 ```bash
 docker compose up -d
@@ -87,17 +87,18 @@ curl -sf -X POST -H "Authorization: Bearer $API_TOKEN" \
 
 - **Metrics Covered**:
   - HTTP request counts & latency histogram (`dicom_lance_http_requests_total` with UID-free normalized route labels, `dicom_lance_http_request_duration_seconds_*`)
-  - Security & lifecycle counters (`dicom_lance_auth_failures_total`, `dicom_lance_ingested_series_total`, `dicom_lance_ingested_frames_total`, `dicom_lance_wado_streamed_bytes_total`, `dicom_lance_studies_deleted_total`, `dicom_lance_compactions_total`, `dicom_lance_reembeds_total`)
-  - DIMSE SCP telemetry (`dicom_lance_dimse_associations_total`, `dicom_lance_dimse_associations_active`, `dicom_lance_dimse_commands_total`, `dicom_lance_dimse_c_get_instances_sent_total`)
-  - Live Lance v2.2 gauges (`dicom_lance_dataset_rows`, `dicom_lance_dataset_fragments`, `dicom_lance_dataset_version`, `dicom_lance_dataset_cache_hits_total`)
+  - Security & lifecycle counters (`dicom_lance_auth_failures_total`, `dicom_lance_ingested_series_total`, `dicom_lance_ingested_frames_total`, `dicom_lance_wado_streamed_bytes_total`, `dicom_lance_studies_deleted_total`, `dicom_lance_compactions_total`, `dicom_lance_reembeds_total`, `dicom_lance_jobs_total`)
+  - DIMSE SCP & job gauges (`dicom_lance_dimse_associations_total`, `dicom_lance_dimse_associations_active`, `dicom_lance_dimse_commands_total`, `dicom_lance_dimse_c_get_instances_sent_total`, `dicom_lance_jobs_active`)
+  - Live Lance v2.2 & provenance gauges (`dicom_lance_dataset_rows`, `dicom_lance_dataset_fragments`, `dicom_lance_dataset_version`, `dicom_lance_dataset_cache_hits_total`, `dicom_lance_stale_series_embeddings`, `dicom_lance_stale_frames_embeddings`)
 - **Authentication**: When `API_TOKEN` is set, `/metrics` requires `Authorization: Bearer <token>`. Configure Prometheus with `authorization: { type: Bearer, credentials_file: ... }`.
-- **Structured Audit Logs**: Security and lifecycle events (`auth_failure`, `directory_ingest_blocked`, `ingest`, `study_deleted`, `lance_compaction`, `lance_reembed`, `dimse_association`, `dimse_command`) emit to the `tracing` target `"audit"` without logging PHI or raw tokens (`RUST_LOG=info,audit=info`).
+- **Structured Audit Logs**: Security and lifecycle events (`auth_failure`, `directory_ingest_blocked`, `ingest`, `study_deleted`, `lance_compaction`, `lance_reembed`, `async_maintenance_job`, `series_tags_updated`, `dimse_association`, `dimse_command`) emit to the `tracing` target `"audit"` without logging PHI or raw tokens (`RUST_LOG=info,audit=info`).
 
 ---
 
 ## 6. Compaction, Telemetry, Backups & ARM64 Builds
 
-- **Telemetry**: Poll `GET /api/stats` to verify `frames_dataset.storage_version == "2.2"`, `blob_v2_kind_sample == "Packed"`, row counts, cache hits, and active `dimse_port` / `dimse_ae_title`.
+- **Telemetry & Provenance**: Poll `GET /api/stats` to verify `frames_dataset.storage_version == "2.2"`, `blob_v2_kind_sample == "Packed"`, row counts, `embedding_provenance` stale counts, `available_tags`, cache hits, and active `dimse_port` / `dimse_ae_title`.
+- **Async Maintenance & Graceful Shutdown**: Append `?async=true` to `/api/maintenance/compact` or `/api/maintenance/reembed` for non-blocking `202 Accepted` execution polled via `GET /api/jobs` / `GET /api/jobs/{id}` and cancellable via `POST /api/jobs/{id}/cancel`. On `SIGINT`/`SIGTERM`, both HTTP and DIMSE SCP listeners drain cleanly without leaving partially committed Lance manifests.
 - **Compaction & Physical Deletion**: Soft deletes via `DELETE /api/studies/{study}` mark rows tombstone-deleted until compacted. Schedule periodic maintenance to collapse append deltas and prune old manifests/blobs:
 
 ```bash
@@ -111,5 +112,5 @@ curl -sf -X POST -H "Authorization: Bearer $API_TOKEN" \
 - **Native ARM64 Containers**: Published GHCR images target `linux/amd64`. On Apple Silicon or AWS Graviton hosts, build natively with zero emulation overhead:
 
 ```bash
-docker build -t dicom-lance:0.7.0 .
+docker build -t dicom-lance:0.8.0 .
 ```

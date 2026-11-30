@@ -4,6 +4,20 @@ All notable changes to `dicom-lance` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.0] - 2026-11-29
+
+### Added
+- **Side-by-Side 2-Up Study Comparison & Persistent Cohort Tagging (`src/schema.rs`, `src/store.rs`, `src/api.rs`, `src/export.rs`, `src/metrics.rs`, `web/src/`)**:
+  - Added **Compare** view mode in `DicomWorkspace.tsx` (`compareSync.ts`) mounting dual `ViewportType.STACK` Cornerstone3D viewports (`COMPARE_LEFT` / `COMPARE_RIGHT`), cross-study secondary series picker, **Sync Scroll** (`ipp_z` millimeter matching via `resolveCompareSliceIndex` with proportional index fallback across non-overlapping regions), **Sync W/L** preset sync, and `[`/`]` shortcut support.
+  - Added nullable `cohort_tags` (`DataType::Utf8`, canonical `|tag1|tag2|` encoding) on `dicom_series.lance` with automatic `BatchUDF` evolution for pre-v0.8 datasets, tag preservation across re-ingests, zero-blob `PUT /api/studies/{study}/series/{series}/tags` (`update_series_tags`), `available_tags` in `GET /api/stats`, `?tag=` exact-token filtering on `GET`/`POST /api/search` & `GET /api/export/series`, 23-column series CSV export (`cohort_tags`), `Cohort Tags` drawer (`Tags`), sidebar `.tag-chip` badges, `#facet-tag` facet filter, and `"series_tags_updated"` audit logs.
+- **Async Maintenance Jobs & Graceful Shutdown (`src/jobs.rs`, `src/store.rs`, `src/api.rs`, `src/dimse.rs`, `src/metrics.rs`, `web/src/`)**:
+  - Added `JobManager` (`src/jobs.rs`), `StoreError::Cancelled`, `compact_and_cleanup_with_progress`, and `reembed_datasets_with_progress` with `?async=true` on `POST /api/maintenance/compact` and `POST /api/maintenance/reembed` returning `202 Accepted` + `Location: /api/jobs/{id}`, plus `GET /api/jobs`, `GET /api/jobs/{id}`, and `POST /api/jobs/{id}/cancel` with cooperative cancellation before Lance commits.
+  - Added `dicom_lance_jobs_active` and `dicom_lance_jobs_total` Prometheus metrics, `"async_maintenance_job"` audit events, graceful `SIGINT`/`SIGTERM` shutdown (`serve_with_config_metrics_and_shutdown`, `serve_dimse_scp_with_shutdown`), and a Background Jobs `<progress>` panel inside the Maintenance modal.
+- **Embedding Provenance, Facet Filters & Visual Search (`src/schema.rs`, `src/store.rs`, `src/dicom_ingest.rs`, `src/api.rs`, `web/src/`, `examples/pylance-embeddings/`)**:
+  - Added `embedding_model` provenance columns to `dicom_series.lance` and `dicom_frames.lance` with automatic legacy `BatchUDF` evolution, `embedding_provenance` (`stale_series_count`, `stale_frames_count`) in `GET /api/stats`, `dicom_lance_stale_series_embeddings` / `dicom_lance_stale_frames_embeddings` metrics, and `only_stale: true` incremental re-embedding (`reembed_datasets`), plus Python `update_embeddings` `embedding_model` provenance sync.
+  - Added **Image-to-Archive Visual Search** (`POST /api/search/by-image`, `decode_query_image_to_frame`, `search_similar_by_image`) accepting PNG, JPEG, WebP, or DICOM Part-10 files in the topbar **Visual Search** modal (`searchByImage`).
+  - Added Date & Body Part facet filters (`available_body_parts`, `body_part`, `study_date_from`, `study_date_to`) on `GET`/`POST /api/search` and the sidebar `Date & Body Part Filters` disclosure.
+
 ## [0.7.0] - 2026-11-29
 
 ### Added
