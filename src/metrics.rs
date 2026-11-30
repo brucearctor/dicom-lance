@@ -66,6 +66,8 @@ pub fn classify_http_route(path: &str) -> &'static str {
                 "/api/studies/{study}/series/{series}/tags"
             } else if p.ends_with("/similar") {
                 "/api/studies/{study}/series/{series}/instances/{sop}/frames/{frame}/similar"
+            } else if p.ends_with("/archive.zip") {
+                "/api/studies/{study}/archive.zip"
             } else {
                 "/api/studies/{study}"
             }
@@ -185,6 +187,7 @@ pub struct AppMetrics {
     dimse_assoc_active: AtomicI64,
     dimse_commands: RwLock<BTreeMap<(&'static str, &'static str), u64>>,
     dimse_c_get_instances_sent_total: AtomicU64,
+    dimse_c_move_instances_sent_total: AtomicU64,
 }
 
 impl Default for AppMetrics {
@@ -215,6 +218,7 @@ impl AppMetrics {
             dimse_assoc_active: AtomicI64::new(0),
             dimse_commands: RwLock::new(BTreeMap::new()),
             dimse_c_get_instances_sent_total: AtomicU64::new(0),
+            dimse_c_move_instances_sent_total: AtomicU64::new(0),
         }
     }
 
@@ -305,6 +309,11 @@ impl AppMetrics {
 
     pub fn record_dimse_c_get_instance_sent(&self) {
         self.dimse_c_get_instances_sent_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_dimse_c_move_instance_sent(&self) {
+        self.dimse_c_move_instances_sent_total
             .fetch_add(1, Ordering::Relaxed);
     }
 
@@ -540,6 +549,21 @@ impl AppMetrics {
             out,
             "dicom_lance_dimse_c_get_instances_sent_total {}",
             self.dimse_c_get_instances_sent_total
+                .load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP dicom_lance_dimse_c_move_instances_sent_total Total DICOM instances forwarded to MoveDestination AEs via C-MOVE."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE dicom_lance_dimse_c_move_instances_sent_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "dicom_lance_dimse_c_move_instances_sent_total {}",
+            self.dimse_c_move_instances_sent_total
                 .load(Ordering::Relaxed)
         );
 
@@ -804,5 +828,16 @@ pub fn audit_bulk_tags_updated(
         added = %added.join(","),
         removed = %removed.join(","),
         "bulk updated persistent cohort tags across matching series"
+    );
+}
+
+pub fn audit_study_archive_export(study_uid: &str, instances: usize, bytes: usize) {
+    tracing::info!(
+        target: "audit",
+        event = "study_archive_export",
+        study_instance_uid = %study_uid,
+        instances = instances,
+        bytes = bytes,
+        "exported study DICOM Part-10 ZIP archive"
     );
 }

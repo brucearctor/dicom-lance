@@ -877,6 +877,43 @@ test.describe('DICOM on Lance Workstation (Hermetic Tier-2 E2E)', () => {
       });
     });
 
+    await page.route('**/api/audit**', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          enabled: true,
+          path: '/data/audit.ndjson',
+          chain_valid: true,
+          total_entries: 1,
+          entries: [
+            {
+              seq: 1,
+              timestamp_unix_ms: 1700000000000,
+              event: 'bulk_tags_updated',
+              outcome: 'ok',
+              actor_role: 'admin',
+              actor_fingerprint: 'tok:112233445566',
+              details: { series_updated: 2 },
+              prev_hash: '0'.repeat(64),
+              entry_hash: 'f'.repeat(64),
+            },
+          ],
+        }),
+      }),
+    );
+
+    await page.route('**/api/studies/*/archive.zip', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/zip',
+        headers: {
+          'Content-Disposition': 'attachment; filename="dicom-lance-study-test.zip"',
+        },
+        body: Buffer.from([0x50, 0x4b, 0x05, 0x06, ...new Array(18).fill(0)]),
+      }),
+    );
+
     await page.route('**/api/search**', (route) => {
       const url = new URL(route.request().url());
       const tag = url.searchParams.get('tag')?.trim().toLowerCase();
@@ -937,6 +974,25 @@ test.describe('DICOM on Lance Workstation (Hermetic Tier-2 E2E)', () => {
       page.getByRole('button', {
         name: /Axial Lung 2\.5mm RUL Spiculated Nodule.*batch-v1/i,
       }),
+    ).toBeVisible();
+
+    // 1c. Admin Audit Log inspector modal (Axe WCAG 2.2 AA) & Study ZIP download
+    await page.getByRole('button', { name: 'Audit Log' }).click();
+    const auditDialog = page.getByRole('dialog', { name: 'Security Audit Log' });
+    await expect(auditDialog).toBeVisible();
+    await expect(auditDialog.getByText('SHA-256 Chain Verified (1 entries)')).toBeVisible();
+    await expect(auditDialog.getByText('bulk_tags_updated')).toBeVisible();
+    const auditA11y = await new AxeBuilder({ page })
+      .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'])
+      .options({ rules: { 'target-size': { enabled: true } } })
+      .analyze();
+    expect(auditA11y.violations).toEqual([]);
+    await auditDialog.getByRole('button', { name: 'Close' }).click();
+    await expect(auditDialog).toBeHidden();
+
+    await page.getByRole('button', { name: /Download ZIP for Rivera\^Elena/i }).click();
+    await expect(
+      page.getByText(/Downloaded study ZIP archive \(dicom-lance-study-test\.zip\)\./),
     ).toBeVisible();
 
     // 2. 2-Up Compare view mode + sync toggles + Axe WCAG 2.2 AA
@@ -1022,8 +1078,10 @@ test.describe('DICOM on Lance Workstation (Hermetic Tier-2 E2E)', () => {
     await expect(page.getByRole('button', { name: 'Seed 3D Phantoms' })).toBeDisabled();
     await expect(page.getByRole('button', { name: 'Upload DICOM' })).toBeDisabled();
     await expect(page.getByRole('button', { name: 'Maintenance' })).toBeDisabled();
+    await expect(page.getByRole('button', { name: 'Audit Log' })).toBeDisabled();
     await expect(page.getByRole('button', { name: 'Tag Matching' })).toBeDisabled();
     await expect(page.getByRole('button', { name: /Delete study Rivera\^Elena/i })).toBeDisabled();
+    await expect(page.getByRole('button', { name: /Download ZIP for Rivera\^Elena/i })).toBeEnabled();
     await expect(page.getByRole('button', { name: 'Export Cohort' })).toBeEnabled();
     await expect(page.getByRole('button', { name: 'Visual Search' })).toBeEnabled();
 

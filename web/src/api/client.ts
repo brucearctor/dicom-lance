@@ -902,6 +902,55 @@ export async function createMeasurementSrDirect(
   return (await res.json()) as MeasurementSrResponse;
 }
 
+export interface AuditEntry {
+  seq: number;
+  timestamp_unix_ms: number;
+  event: string;
+  outcome: string;
+  actor_role?: string;
+  actor_fingerprint?: string;
+  details: Record<string, unknown>;
+  prev_hash: string;
+  entry_hash: string;
+}
+
+export interface AuditTailReport {
+  enabled: boolean;
+  path: string | null;
+  chain_valid: boolean;
+  total_entries: number;
+  error?: string;
+  entries: AuditEntry[];
+}
+
+export async function fetchAuditLog(limit = 100): Promise<AuditTailReport> {
+  const capped = Math.min(500, Math.max(1, Math.floor(limit)));
+  const res = await apiFetch(`/api/audit?limit=${capped}`, {
+    headers: { Accept: 'application/json' },
+  });
+  if (!res.ok) {
+    throw new Error(`Audit log fetch failed (${res.status})`);
+  }
+  return (await res.json()) as AuditTailReport;
+}
+
+export async function downloadStudyZip(
+  studyUid: string,
+): Promise<{ blob: Blob; filename: string }> {
+  const res = await apiFetch(`/api/studies/${encodeURIComponent(studyUid)}/archive.zip`);
+  if (!res.ok) {
+    const msg = await res.text();
+    throw new Error(`Study ZIP export failed (${res.status}): ${msg}`);
+  }
+  const contentDisp = res.headers.get('content-disposition');
+  const filename = parseContentDispositionFilename(
+    contentDisp,
+    `dicom-lance-study-${studyUid}.zip`,
+  );
+  const blob = await res.blob();
+  return { blob, filename };
+}
+
 export async function stowDicomParts(parts: Uint8Array[]): Promise<IngestReport> {
   if (parts.length === 0) {
     throw new Error('STOW-RS requires at least one DICOM object');

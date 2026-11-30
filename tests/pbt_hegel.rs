@@ -1738,6 +1738,7 @@ fn pbt_dimse_pdu_and_command_round_trip(tc: TestCase) {
         command_field: CMD_C_STORE_RQ,
         message_id: Some(tc.draw(gs::integers::<u16>().min_value(1).max_value(65000))),
         message_id_being_responded_to: None,
+        move_destination: None,
         priority: Some(0),
         data_set_type: DIMSE_DATASET_PRESENT,
         status: None,
@@ -1755,6 +1756,7 @@ fn pbt_dimse_pdu_and_command_round_trip(tc: TestCase) {
         command_field: CMD_C_GET_RSP,
         message_id: None,
         message_id_being_responded_to: Some(7),
+        move_destination: None,
         priority: None,
         data_set_type: DIMSE_NO_DATASET,
         status: Some(DIMSE_STATUS_PENDING),
@@ -2480,4 +2482,74 @@ fn pbt_rbac_role_lattice_and_audit_hash_chain(tc: TestCase) {
     lines[0] = lines[0].replacen("series_tags_updated", "tampered_event_name", 1);
     std::fs::write(&log_path, format!("{}\n", lines.join("\n"))).unwrap();
     assert!(verify_audit_file(&log_path).is_err());
+}
+
+#[hegel::test]
+fn pbt_zip_archive_round_trip_and_cmove_command_codec(tc: TestCase) {
+    use dicom_lance::dimse::{
+        parse_dimse_command, parse_move_destinations, CMD_C_MOVE_RQ, DIMSE_DATASET_PRESENT,
+    };
+    use dicom_lance::part10::{build_zip_archive, parse_zip_and_verify, ZipEntryInput};
+
+    let n_files = tc.draw(gs::integers::<usize>().min_value(0).max_value(6));
+    let mut entries = Vec::with_capacity(n_files);
+    for i in 0..n_files {
+        let len = tc.draw(gs::integers::<usize>().min_value(0).max_value(256));
+        let seed = tc.draw(gs::binary().min_size(1).max_size(16));
+        let mut payload = Vec::with_capacity(len);
+        for idx in 0..len {
+            payload.push(seed[idx % seed.len()]);
+        }
+        entries.push(ZipEntryInput {
+            path: format!("series_0001/inst_{i}.dcm"),
+            bytes: payload,
+        });
+    }
+
+    let mut archive = build_zip_archive(&entries).unwrap();
+    let decoded = parse_zip_and_verify(&archive).unwrap();
+    let expected: Vec<(String, Vec<u8>)> = entries.into_iter().map(|e| (e.path, e.bytes)).collect();
+    assert_eq!(decoded, expected);
+
+    // Path traversal rejection
+    assert!(build_zip_archive(&[ZipEntryInput {
+        path: "../escape.dcm".to_string(),
+        bytes: vec![1, 2, 3],
+    }])
+    .is_err());
+
+    // Tampering any byte of non-empty archive payload or directory fails verification
+    if n_files > 0 && archive.len() > 35 {
+        archive[32] ^= 0xFF;
+        assert!(parse_zip_and_verify(&archive).is_err());
+    }
+
+    let ae = tc.draw(gs::from_regex(r"[A-Z0-9_]{1,15}"));
+    let move_cmd = DimseCommand {
+        affected_sop_class_uid: dicom_lance::dimse::STUDY_ROOT_QR_MOVE_UID.to_string(),
+        command_field: CMD_C_MOVE_RQ,
+        message_id: Some(11),
+        message_id_being_responded_to: None,
+        move_destination: Some(ae.clone()),
+        priority: Some(0),
+        data_set_type: DIMSE_DATASET_PRESENT,
+        status: None,
+        affected_sop_instance_uid: None,
+        number_of_remaining_subops: None,
+        number_of_completed_subops: None,
+        number_of_failed_subops: None,
+        number_of_warning_subops: None,
+    };
+    let wire = encode_dimse_command(&move_cmd);
+    assert_eq!(parse_dimse_command(&wire).unwrap(), move_cmd);
+
+    let dests = parse_move_destinations(&format!(" {ae}=127.0.0.1:11113 , PACS2=pacs.local:104 ")).unwrap();
+    assert_eq!(dests.get(&ae).map(String::as_str), Some("127.0.0.1:11113"));
+    assert_eq!(dests.get("PACS2").map(String::as_str), Some("pacs.local:104"));
+    assert!(parse_move_destinations("NO_ADDR").is_err());
+    assert!(parse_move_destinations("AE=missingport").is_err());
+    assert_eq!(
+        classify_http_route("/api/studies/1.2.3.4/archive.zip"),
+        "/api/studies/{study}/archive.zip"
+    );
 }

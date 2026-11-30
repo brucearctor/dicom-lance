@@ -4,6 +4,7 @@ import {
   ApiForbiddenError,
   type ApiRole,
   ApiUnauthorizedError,
+  type AuditTailReport,
   bulkUpdateSeriesTags,
   type BulkTagSeriesTarget,
   cancelJob,
@@ -13,6 +14,8 @@ import {
   type DatasetVersionsReport,
   deleteStudy,
   downloadCohortExport,
+  downloadStudyZip,
+  fetchAuditLog,
   fetchDatasetVersions,
   fetchJobs,
   fetchStats,
@@ -44,6 +47,18 @@ const SEARCH_MODES: { id: SearchMode; label: string }[] = [
   { id: 'bm25', label: 'BM25' },
   { id: 'vector', label: 'Vector' },
 ];
+
+function triggerBlobDownload(blob: Blob, filename: string): void {
+  const objectUrl = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = objectUrl;
+  link.download = filename;
+  link.style.display = 'none';
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  setTimeout(() => URL.revokeObjectURL(objectUrl), 0);
+}
 
 function SeriesThumbnail({ url, modality }: { url: string | null; modality: string }) {
   const hasToken = Boolean(getAuthToken());
@@ -157,6 +172,11 @@ export function App() {
   const [bulkTagError, setBulkTagError] = useState<string | null>(null);
   const [bulkTagBusy, setBulkTagBusy] = useState(false);
 
+  const auditDialogRef = useRef<HTMLDialogElement | null>(null);
+  const [auditReport, setAuditReport] = useState<AuditTailReport | null>(null);
+  const [auditLoading, setAuditLoading] = useState(false);
+  const [auditError, setAuditError] = useState<string | null>(null);
+
   const bulkTargetSeries = useMemo<BulkTagSeriesTarget[]>(() => {
     const targets: BulkTagSeriesTarget[] = [];
     for (const st of studies) {
@@ -252,6 +272,7 @@ export function App() {
       maintDialogRef.current,
       imageSearchDialogRef.current,
       bulkTagDialogRef.current,
+      auditDialogRef.current,
     ].filter((d): d is HTMLDialogElement => d !== null);
     if (dialogs.length === 0) return;
 
@@ -724,6 +745,50 @@ export function App() {
     }
   };
 
+  const refreshAuditLog = async () => {
+    setAuditLoading(true);
+    setAuditError(null);
+    try {
+      const report = await fetchAuditLog(100);
+      setAuditReport(report);
+    } catch (err) {
+      if (err instanceof ApiUnauthorizedError) {
+        auditDialogRef.current?.close();
+        handleApiError(err, 'Audit inspection requires admin authentication');
+      } else {
+        setAuditError(err instanceof Error ? err.message : 'Failed loading audit log');
+      }
+    } finally {
+      setAuditLoading(false);
+    }
+  };
+
+  const openAuditDialog = async () => {
+    setAuditError(null);
+    auditDialogRef.current?.showModal();
+    await refreshAuditLog();
+  };
+
+  const handleAuditDialogClose = () => {
+    const dialog = auditDialogRef.current;
+    if (dialog) {
+      dialog.returnValue = '';
+    }
+  };
+
+  const handleDownloadStudyZip = async (study: StudySummary) => {
+    setBusy(true);
+    try {
+      const result = await downloadStudyZip(study.study_instance_uid);
+      triggerBlobDownload(result.blob, result.filename);
+      setStatusMessage(`Downloaded study ZIP archive (${result.filename}).`);
+    } catch (err) {
+      handleApiError(err, 'Study ZIP export failed');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleReembedSubmit = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     setBusy(true);
@@ -796,15 +861,7 @@ export function App() {
         limit: parsedLim && Number.isFinite(parsedLim) && parsedLim >= 1 ? parsedLim : null,
       });
 
-      const objectUrl = URL.createObjectURL(result.blob);
-      const link = document.createElement('a');
-      link.href = objectUrl;
-      link.download = result.filename;
-      link.style.display = 'none';
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-      setTimeout(() => URL.revokeObjectURL(objectUrl), 0);
+      triggerBlobDownload(result.blob, result.filename);
 
       exportDialogRef.current?.close();
       setStatusMessage(
@@ -952,6 +1009,15 @@ export function App() {
             onClick={openMaintenanceDialog}
           >
             Maintenance
+          </button>
+          <button
+            type="button"
+            className="btn"
+            disabled={authRequired || !canAdmin}
+            title={!canAdmin ? 'Requires admin role' : undefined}
+            onClick={() => void openAuditDialog()}
+          >
+            Audit Log
           </button>
         </div>
       </header>
@@ -1176,6 +1242,15 @@ export function App() {
                         {study.max_score.toFixed(searchMode === 'hybrid' ? 4 : 2)}
                       </span>
                     )}
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={busy || authRequired}
+                      aria-label={`Download ZIP for ${study.patient_name}`}
+                      onClick={() => void handleDownloadStudyZip(study)}
+                    >
+                      Download ZIP
+                    </button>
                     {confirmDeleteStudyUid === study.study_instance_uid ? (
                       <div
                         className="delete-confirm-group"
@@ -2025,6 +2100,107 @@ export function App() {
             </button>
           </div>
         </form>
+      </dialog>
+
+      <dialog
+        ref={auditDialogRef}
+        className="upload-dialog audit-dialog"
+        aria-labelledby="audit-dialog-title"
+        onClose={handleAuditDialogClose}
+        {...({ closedby: 'any' } as Record<string, string>)}
+      >
+        <h2 id="audit-dialog-title">Security Audit Log</h2>
+        {auditError && (
+          <div role="alert" className="bulk-tag-error">
+            {auditError}
+          </div>
+        )}
+        {auditReport && !auditReport.enabled && (
+          <p className="study-meta">
+            Durable audit sink is disabled. Set <code>AUDIT_LOG_PATH</code> or{' '}
+            <code>--audit-log</code> to persist tamper-evident SHA-256 hash-chained records.
+          </p>
+        )}
+        {auditReport && auditReport.enabled && !auditReport.chain_valid && (
+          <div role="alert" className="bulk-tag-error">
+            Audit Chain Integrity Error: {auditReport.error || 'Hash verification failed'}
+          </div>
+        )}
+        {auditReport && auditReport.enabled && auditReport.chain_valid && (
+          <div className="audit-summary-row">
+            <span className="pill">
+              SHA-256 Chain Verified ({auditReport.total_entries} entries)
+            </span>
+          </div>
+        )}
+
+        <div
+          tabIndex={0}
+          role="region"
+          aria-labelledby="audit-table-caption"
+          className="audit-table-wrap scroller"
+        >
+          <table className="audit-table">
+            <caption id="audit-table-caption" className="audit-table-caption">
+              Recent security and lifecycle audit events
+            </caption>
+            <thead>
+              <tr>
+                <th scope="col">Seq</th>
+                <th scope="col">Time (UTC)</th>
+                <th scope="col">Event</th>
+                <th scope="col">Outcome</th>
+                <th scope="col">Role</th>
+                <th scope="col">Actor</th>
+                <th scope="col">Details</th>
+              </tr>
+            </thead>
+            <tbody>
+              {(auditReport?.entries ?? [])
+                .slice()
+                .reverse()
+                .map((entry) => (
+                  <tr key={`${entry.seq}-${entry.entry_hash}`}>
+                    <th scope="row">#{entry.seq}</th>
+                    <td>{new Date(entry.timestamp_unix_ms).toISOString()}</td>
+                    <td>{entry.event}</td>
+                    <td>{entry.outcome}</td>
+                    <td>{entry.actor_role ?? '-'}</td>
+                    <td>{entry.actor_fingerprint ?? '-'}</td>
+                    <td className="audit-details-cell">
+                      <code>{JSON.stringify(entry.details)}</code>
+                    </td>
+                  </tr>
+                ))}
+              {(!auditReport || auditReport.entries.length === 0) && (
+                <tr>
+                  <td colSpan={7}>
+                    {auditLoading ? 'Loading audit log...' : 'No durable audit entries recorded yet.'}
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+
+        <div className="dialog-actions">
+          <button
+            type="button"
+            className="btn"
+            disabled={auditLoading}
+            onClick={() => void refreshAuditLog()}
+          >
+            {auditLoading ? 'Refreshing...' : 'Refresh'}
+          </button>
+          <button
+            type="button"
+            className="btn btn-primary"
+            autoFocus
+            onClick={() => auditDialogRef.current?.close()}
+          >
+            Close
+          </button>
+        </div>
       </dialog>
     </div>
   );

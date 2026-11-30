@@ -13,6 +13,8 @@ import {
   createMeasurementSrDirect,
   deleteStudy,
   downloadCohortExport,
+  downloadStudyZip,
+  fetchAuditLog,
   fetchDatasetVersions,
   fetchJob,
   fetchJobs,
@@ -939,6 +941,56 @@ describe('DICOM Lance API helpers', () => {
       new ApiForbiddenError('forbidden: requires admin role (authenticated as read)'),
     );
     expect(getAuthToken()).toBe('reader-token');
+  });
+
+  it('fetches verified audit log tails and downloads study ZIP archives', async () => {
+    setAuthToken('admin-tok');
+    const mockAudit = {
+      enabled: true,
+      path: '/data/audit.ndjson',
+      chain_valid: true,
+      total_entries: 1,
+      entries: [
+        {
+          seq: 1,
+          timestamp_unix_ms: 1700000000000,
+          event: 'study_archive_export',
+          outcome: 'ok',
+          actor_role: 'read',
+          actor_fingerprint: 'tok:abcdef123456',
+          details: { study_instance_uid: '1.2.3' },
+          prev_hash: '0'.repeat(64),
+          entry_hash: 'a'.repeat(64),
+        },
+      ],
+    };
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(mockAudit), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(new Uint8Array([0x50, 0x4b, 0x05, 0x06]), {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/zip',
+            'Content-Disposition': 'attachment; filename="dicom-lance-study-1.2.3.zip"',
+          },
+        }),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const report = await fetchAuditLog(50);
+    expect(report.chain_valid).toBe(true);
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/audit?limit=50');
+
+    const zip = await downloadStudyZip('1.2.3');
+    expect(zip.filename).toBe('dicom-lance-study-1.2.3.zip');
+    expect(zip.blob.size).toBe(4);
+    expect(fetchMock.mock.calls[1][0]).toBe('/api/studies/1.2.3/archive.zip');
   });
 
   afterEach(() => {

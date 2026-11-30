@@ -412,3 +412,247 @@ pub fn negotiate_wado_instance_accept(
         )
     })
 }
+
+#[derive(Debug, Clone)]
+pub struct ZipEntryInput {
+    pub path: String,
+    pub bytes: Vec<u8>,
+}
+
+fn validate_zip_relative_path(raw: &str) -> Result<Vec<u8>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.contains('\\') {
+        return Err(format!("invalid ZIP entry path {raw:?}"));
+    }
+    if trimmed.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..") {
+        return Err(format!("invalid ZIP entry path {raw:?}"));
+    }
+    if trimmed.len() > u16::MAX as usize {
+        return Err(format!("ZIP entry path exceeds u16 length: {raw:?}"));
+    }
+    Ok(trimmed.as_bytes().to_vec())
+}
+
+/// Builds a standard PKZIP 2.0 archive using existing `flate2` Deflate (or Store when smaller) with verified CRC-32.
+pub fn build_zip_archive(entries: &[ZipEntryInput]) -> Result<Vec<u8>, String> {
+    use std::io::Write as _;
+
+    struct CentralDirEntry {
+        name: Vec<u8>,
+        method: u16,
+        crc32: u32,
+        comp_size: u32,
+        uncomp_size: u32,
+        local_offset: u32,
+    }
+
+    if entries.len() > u16::MAX as usize {
+        return Err(format!("ZIP archive exceeds max {} entries", u16::MAX));
+    }
+
+    let mut out = Vec::with_capacity(entries.iter().map(|e| e.bytes.len() + 96).sum());
+    let mut cd_entries = Vec::with_capacity(entries.len());
+
+    for entry in entries {
+        let name = validate_zip_relative_path(&entry.path)?;
+        let uncomp_size = u32::try_from(entry.bytes.len())
+            .map_err(|_| format!("ZIP entry exceeds 4 GiB limit: {}", entry.path))?;
+
+        let mut crc = flate2::Crc::new();
+        crc.update(&entry.bytes);
+        let crc32 = crc.sum();
+
+        let mut encoder = flate2::write::DeflateEncoder::new(
+            Vec::with_capacity(entry.bytes.len()),
+            flate2::Compression::fast(),
+        );
+        encoder
+            .write_all(&entry.bytes)
+            .map_err(|e| format!("ZIP deflate write failed: {e}"))?;
+        let deflated = encoder
+            .finish()
+            .map_err(|e| format!("ZIP deflate finish failed: {e}"))?;
+
+        let (method, payload): (u16, &[u8]) = if deflated.len() < entry.bytes.len() {
+            (8, &deflated)
+        } else {
+            (0, &entry.bytes)
+        };
+        let comp_size = u32::try_from(payload.len())
+            .map_err(|_| format!("ZIP compressed entry exceeds 4 GiB limit: {}", entry.path))?;
+
+        let local_offset = u32::try_from(out.len())
+            .map_err(|_| "ZIP archive offset exceeds 4 GiB limit".to_string())?;
+        let name_len = name.len() as u16;
+
+        // Local File Header (30 bytes + filename)
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes()); // version needed: 2.0
+        out.extend_from_slice(&0u16.to_le_bytes()); // flags
+        out.extend_from_slice(&method.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        out.extend_from_slice(&0x5421u16.to_le_bytes()); // mod date (deterministic)
+        out.extend_from_slice(&crc32.to_le_bytes());
+        out.extend_from_slice(&comp_size.to_le_bytes());
+        out.extend_from_slice(&uncomp_size.to_le_bytes());
+        out.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        out.extend_from_slice(&name);
+        out.extend_from_slice(payload);
+
+        cd_entries.push(CentralDirEntry {
+            name,
+            method,
+            crc32,
+            comp_size,
+            uncomp_size,
+            local_offset,
+        });
+    }
+
+    let cd_offset = u32::try_from(out.len())
+        .map_err(|_| "ZIP central directory offset exceeds 4 GiB limit".to_string())?;
+
+    for cd in &cd_entries {
+        let name_len = cd.name.len() as u16;
+        out.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes()); // version made by
+        out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        out.extend_from_slice(&0u16.to_le_bytes()); // flags
+        out.extend_from_slice(&cd.method.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        out.extend_from_slice(&0x5421u16.to_le_bytes()); // mod date
+        out.extend_from_slice(&cd.crc32.to_le_bytes());
+        out.extend_from_slice(&cd.comp_size.to_le_bytes());
+        out.extend_from_slice(&cd.uncomp_size.to_le_bytes());
+        out.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        out.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        out.extend_from_slice(&0u16.to_le_bytes()); // disk number
+        out.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+        out.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+        out.extend_from_slice(&cd.local_offset.to_le_bytes());
+        out.extend_from_slice(&cd.name);
+    }
+
+    let cd_size = u32::try_from(out.len().saturating_sub(cd_offset as usize))
+        .map_err(|_| "ZIP central directory size exceeds 4 GiB limit".to_string())?;
+    let entry_count = cd_entries.len() as u16;
+
+    // End of Central Directory (22 bytes)
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&entry_count.to_le_bytes());
+    out.extend_from_slice(&entry_count.to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // comment len
+
+    Ok(out)
+}
+
+fn read_le_u16(bytes: &[u8], off: usize) -> Result<u16, String> {
+    let slice = bytes
+        .get(off..off + 2)
+        .ok_or_else(|| "truncated ZIP u16".to_string())?;
+    Ok(u16::from_le_bytes([slice[0], slice[1]]))
+}
+
+fn read_le_u32(bytes: &[u8], off: usize) -> Result<u32, String> {
+    let slice = bytes
+        .get(off..off + 4)
+        .ok_or_else(|| "truncated ZIP u32".to_string())?;
+    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+/// Parses a standard PKZIP archive, decompressing entries and verifying CRC-32 checksums.
+pub fn parse_zip_and_verify(zip_bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
+    use std::io::Read as _;
+
+    if zip_bytes.len() < 22 {
+        return Err("ZIP buffer shorter than EOCD record".to_string());
+    }
+    let min_search = zip_bytes.len().saturating_sub(22 + u16::MAX as usize);
+    let eocd_off = (min_search..=zip_bytes.len() - 22)
+        .rev()
+        .find(|&pos| zip_bytes.get(pos..pos + 4) == Some(&0x0605_4b50u32.to_le_bytes()))
+        .ok_or_else(|| "ZIP End of Central Directory signature not found".to_string())?;
+
+    let entry_count = read_le_u16(zip_bytes, eocd_off + 10)? as usize;
+    let cd_offset = read_le_u32(zip_bytes, eocd_off + 16)? as usize;
+
+    let mut pos = cd_offset;
+    let mut results = Vec::with_capacity(entry_count);
+
+    for _ in 0..entry_count {
+        if read_le_u32(zip_bytes, pos)? != 0x0201_4b50 {
+            return Err("invalid ZIP central directory header signature".to_string());
+        }
+        let method = read_le_u16(zip_bytes, pos + 10)?;
+        let expected_crc = read_le_u32(zip_bytes, pos + 16)?;
+        let comp_size = read_le_u32(zip_bytes, pos + 20)? as usize;
+        let uncomp_size = read_le_u32(zip_bytes, pos + 24)? as usize;
+        let name_len = read_le_u16(zip_bytes, pos + 28)? as usize;
+        let extra_len = read_le_u16(zip_bytes, pos + 30)? as usize;
+        let comment_len = read_le_u16(zip_bytes, pos + 32)? as usize;
+        let local_off = read_le_u32(zip_bytes, pos + 42)? as usize;
+
+        let name_bytes = zip_bytes
+            .get(pos + 46..pos + 46 + name_len)
+            .ok_or_else(|| "truncated ZIP filename in central directory".to_string())?;
+        let name = String::from_utf8(name_bytes.to_vec())
+            .map_err(|e| format!("non-UTF8 ZIP filename: {e}"))?;
+        pos += 46 + name_len + extra_len + comment_len;
+
+        if read_le_u32(zip_bytes, local_off)? != 0x0403_4b50 {
+            return Err(format!("invalid local file header for ZIP entry {name}"));
+        }
+        let local_name_len = read_le_u16(zip_bytes, local_off + 26)? as usize;
+        let local_extra_len = read_le_u16(zip_bytes, local_off + 28)? as usize;
+        let local_name_bytes = zip_bytes
+            .get(local_off + 30..local_off + 30 + local_name_len)
+            .ok_or_else(|| format!("truncated ZIP local filename for {name}"))?;
+        if local_name_bytes != name_bytes {
+            return Err(format!("ZIP local filename mismatch for {name}"));
+        }
+        let data_start = local_off + 30 + local_name_len + local_extra_len;
+        let data_end = data_start
+            .checked_add(comp_size)
+            .ok_or_else(|| "ZIP entry size overflow".to_string())?;
+        let payload = zip_bytes
+            .get(data_start..data_end)
+            .ok_or_else(|| format!("truncated ZIP payload for {name}"))?;
+
+        let decoded = match method {
+            0 => payload.to_vec(),
+            8 => {
+                let mut decoder = flate2::read::DeflateDecoder::new(payload);
+                let mut buf = Vec::with_capacity(uncomp_size);
+                decoder
+                    .read_to_end(&mut buf)
+                    .map_err(|e| format!("ZIP inflate failed for {name}: {e}"))?;
+                buf
+            }
+            other => return Err(format!("unsupported ZIP compression method {other}")),
+        };
+
+        if decoded.len() != uncomp_size {
+            return Err(format!(
+                "ZIP uncompressed size mismatch for {name}: expected {uncomp_size}, got {}",
+                decoded.len()
+            ));
+        }
+        let mut crc = flate2::Crc::new();
+        crc.update(&decoded);
+        let actual_crc = crc.sum();
+        if actual_crc != expected_crc {
+            return Err(format!(
+                "ZIP CRC-32 mismatch for {name}: expected 0x{expected_crc:08x}, got 0x{actual_crc:08x}"
+            ));
+        }
+        results.push((name, decoded));
+    }
+
+    Ok(results)
+}

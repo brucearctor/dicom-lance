@@ -1276,6 +1276,139 @@ select.text-input {
   font-weight: 600;
 }
 
+dialog.audit-dialog {
+  width: min(900px, 95vw);
+  max-height: 86vh;
+}
+
+dialog.audit-dialog[open] {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.audit-summary-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.audit-table-wrap {
+  overflow: auto;
+  max-inline-size: 100%;
+  max-block-size: min(460px, 55vh);
+  border: 1px solid var(--border-color);
+  border-radius: 0.45rem;
+  container-type: inline-size;
+}
+
+.audit-table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 0.8rem;
+  text-align: left;
+  --label-2: "Time (UTC)";
+  --label-3: "Event";
+  --label-4: "Outcome";
+  --label-5: "Role";
+  --label-6: "Actor";
+  --label-7: "Details";
+}
+
+.audit-table-caption {
+  font-size: 0.8rem;
+  color: var(--text-muted);
+  text-align: left;
+  padding: 0.4rem 0.6rem;
+}
+
+.audit-table thead {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 1;
+}
+
+.audit-table th,
+.audit-table td {
+  padding: 0.45rem 0.6rem;
+  border-bottom: 1px solid var(--border-color);
+  vertical-align: top;
+}
+
+.audit-table thead th {
+  background-color: var(--bg-elevated);
+  color: var(--text-primary);
+  font-weight: 700;
+}
+
+.audit-table tbody th {
+  position: sticky;
+  inset-inline-start: 0;
+  background-color: var(--bg-surface);
+  color: var(--text-primary);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.audit-details-cell {
+  max-width: 280px;
+  word-break: break-word;
+}
+
+@container (width < 600px) {
+  .audit-table,
+  .audit-table thead,
+  .audit-table tbody,
+  .audit-table tr,
+  .audit-table th,
+  .audit-table td {
+    display: block;
+  }
+
+  .audit-table thead {
+    display: none;
+  }
+
+  .audit-table tbody tr {
+    margin-block-end: 0.75rem;
+    border-bottom: 2px solid var(--border-color);
+  }
+
+  .audit-table tbody th {
+    position: sticky;
+    inset-block-start: 0;
+    z-index: 2;
+    background-color: var(--bg-elevated);
+  }
+
+  .audit-table td:nth-child(2)::before {
+    content: var(--label-2) ": ";
+    font-weight: 600;
+  }
+  .audit-table td:nth-child(3)::before {
+    content: var(--label-3) ": ";
+    font-weight: 600;
+  }
+  .audit-table td:nth-child(4)::before {
+    content: var(--label-4) ": ";
+    font-weight: 600;
+  }
+  .audit-table td:nth-child(5)::before {
+    content: var(--label-5) ": ";
+    font-weight: 600;
+  }
+  .audit-table td:nth-child(6)::before {
+    content: var(--label-6) ": ";
+    font-weight: 600;
+  }
+  .audit-table td:nth-child(7)::before {
+    content: var(--label-7) ": ";
+    font-weight: 600;
+  }
+}
+
 .visual-search-dialog {
   width: min(580px, 94vw);
   max-height: 85vh;

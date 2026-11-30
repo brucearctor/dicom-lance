@@ -3,8 +3,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use dicom_lance::api::{parse_cors_origins, ServerConfig};
+use dicom_lance::audit::AuditSink;
 use dicom_lance::deid::DeidConfig;
-use dicom_lance::dimse::{serve_dimse_scp_with_shutdown, validate_ae_title, DimseConfig};
+use dicom_lance::dimse::{
+    parse_move_destinations, serve_dimse_scp_with_audit_and_shutdown, validate_ae_title,
+    DimseConfig,
+};
 #[cfg(feature = "onnx")]
 use dicom_lance::embedding::Embedder;
 use dicom_lance::embedding::HttpEmbedder;
@@ -113,6 +117,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "DICOMLANCE".to_string());
     let mut dimse_strict_ae = parse_bool_env("DIMSE_STRICT_AE").unwrap_or(false);
+    let mut dimse_move_dests = match std::env::var("DIMSE_MOVE_DESTINATIONS") {
+        Ok(raw) => parse_move_destinations(&raw)?,
+        Err(_) => std::collections::BTreeMap::new(),
+    };
 
     let mut onnx_vision_model = std::env::var("ONNX_VISION_MODEL")
         .ok()
@@ -268,6 +276,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--dimse-strict-ae" => {
                 dimse_strict_ae = true;
+            }
+            "--dimse-move-dest" => {
+                if let Some(v) = args.next() {
+                    for (ae, dst) in parse_move_destinations(&v)? {
+                        dimse_move_dests.insert(ae, dst);
+                    }
+                }
             }
             "--onnx-vision-model" => {
                 if let Some(v) = args.next() {
@@ -434,6 +449,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let store_arc = Arc::new(store);
     let metrics = Arc::new(AppMetrics::new());
     let jobs = Arc::new(dicom_lance::jobs::JobManager::new());
+    let audit = match &server_config.audit_log_path {
+        Some(path) => Arc::new(AuditSink::open(path)?),
+        None => Arc::new(AuditSink::noop()),
+    };
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
     let sig_tx = shutdown_tx.clone();
@@ -472,18 +491,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ae_title: ae.clone(),
             strict_ae_title: dimse_strict_ae,
             deid,
+            move_destinations: dimse_move_dests.clone(),
             ..DimseConfig::default()
         };
+        let d_audit = Arc::clone(&audit);
         tracing::info!(
             addr = %d_addr,
             ae_title = %ae,
             strict_ae = dimse_strict_ae,
-            "DIMSE C-ECHO/C-STORE/C-FIND/C-GET SCP listening"
+            move_destinations = d_cfg.move_destinations.len(),
+            "DIMSE C-ECHO/C-STORE/C-FIND/C-GET/C-MOVE SCP listening"
         );
         Some(tokio::spawn(async move {
-            if let Err(err) =
-                serve_dimse_scp_with_shutdown(d_listener, d_store, d_cfg, d_metrics, d_shutdown)
-                    .await
+            if let Err(err) = serve_dimse_scp_with_audit_and_shutdown(
+                d_listener,
+                d_store,
+                d_cfg,
+                d_metrics,
+                d_audit,
+                d_shutdown,
+            )
+            .await
             {
                 tracing::error!(%err, "DIMSE SCP stopped with error");
             }
@@ -493,7 +521,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let addr = SocketAddr::new(host, port);
-    let serve_res = dicom_lance::api::serve_with_config_metrics_and_shutdown(
+    let serve_res = dicom_lance::api::serve_with_config_metrics_audit_and_shutdown(
         addr,
         store_arc,
         Some(static_dir),
@@ -501,6 +529,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         server_config,
         metrics,
         jobs,
+        audit,
         shutdown_rx,
     )
     .await;

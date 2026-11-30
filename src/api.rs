@@ -47,11 +47,12 @@ use crate::jobs::{JobCancelError, JobKind, JobManager};
 use crate::metrics::{
     audit_auth_failure, audit_auth_forbidden, audit_bulk_tags_updated, audit_cohort_export,
     audit_compaction, audit_directory_ingest_blocked, audit_ingest, audit_job_event, audit_reembed,
-    audit_series_tags_updated, audit_study_deleted, classify_http_route, AppMetrics,
-    PROMETHEUS_CONTENT_TYPE,
+    audit_series_tags_updated, audit_study_archive_export, audit_study_deleted,
+    classify_http_route, AppMetrics, PROMETHEUS_CONTENT_TYPE,
 };
 use crate::part10::{
-    encode_reconstructed_part10, negotiate_wado_instance_accept, Part10TransferSyntax,
+    build_zip_archive, encode_reconstructed_part10, negotiate_wado_instance_accept,
+    Part10TransferSyntax, ZipEntryInput,
 };
 use crate::phantom::{generate_phantom_dicom_files, PhantomError};
 use crate::qido::{
@@ -485,22 +486,40 @@ pub fn build_router_with_metrics_and_jobs(
     metrics: Arc<AppMetrics>,
     jobs: Arc<JobManager>,
 ) -> Router {
-    let parsed_origins = parse_cors_origins(&config.cors_origins)
-        .expect("CORS origins should be validated at server startup");
-    let has_cors_allowlist = !parsed_origins.is_empty();
     let audit = match &config.audit_log_path {
         Some(path) => AuditSink::open(path).unwrap_or_else(|e| {
             panic!("failed to open durable audit log {}: {e}", path.display())
         }),
         None => AuditSink::noop(),
     };
+    build_router_with_metrics_jobs_and_audit(
+        store,
+        static_dir,
+        config,
+        metrics,
+        jobs,
+        Arc::new(audit),
+    )
+}
+
+pub fn build_router_with_metrics_jobs_and_audit(
+    store: Arc<DicomLanceStore>,
+    static_dir: Option<PathBuf>,
+    config: ServerConfig,
+    metrics: Arc<AppMetrics>,
+    jobs: Arc<JobManager>,
+    audit: Arc<AuditSink>,
+) -> Router {
+    let parsed_origins = parse_cors_origins(&config.cors_origins)
+        .expect("CORS origins should be validated at server startup");
+    let has_cors_allowlist = !parsed_origins.is_empty();
     let config_arc = Arc::new(config);
     let state = AppState {
         store,
         config: config_arc,
         metrics: Arc::clone(&metrics),
         jobs,
-        audit: Arc::new(audit),
+        audit,
     };
 
     let protected_router = Router::new()
@@ -514,6 +533,7 @@ pub fn build_router_with_metrics_and_jobs(
         .route("/api/search", get(search_get).post(search_post))
         .route("/api/search/by-image", post(search_by_image))
         .route("/api/studies/{study}", delete(delete_study))
+        .route("/api/studies/{study}/archive.zip", get(download_study_zip))
         .route("/api/maintenance/compact", post(compact_datasets))
         .route("/api/maintenance/reembed", post(reembed_datasets))
         .route("/api/jobs", get(list_jobs))
@@ -913,6 +933,117 @@ async fn delete_study(
         }),
     );
     Ok(Json(report))
+}
+
+fn sanitize_archive_component(raw: &str, fallback: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        fallback.to_string()
+    } else {
+        cleaned
+    }
+}
+
+async fn download_study_zip(
+    State(state): State<AppState>,
+    auth_ext: Option<Extension<AuthContext>>,
+    AxumPath(study): AxumPath<String>,
+) -> Result<Response, ApiError> {
+    let (dataset, handles) = state
+        .store
+        .resolve_instance_handles(&study, None, None)
+        .await?;
+    if handles.is_empty() {
+        return Err(ApiError::NotFound(format!("study not found: {study}")));
+    }
+
+    let mut series_dirs: BTreeMap<String, usize> = BTreeMap::new();
+    let mut manifest_entries = Vec::with_capacity(handles.len());
+    let mut zip_entries = Vec::with_capacity(handles.len() + 1);
+    let total_instances = handles.len();
+
+    for (idx, handle) in handles.iter().enumerate() {
+        let next_idx = series_dirs.len() + 1;
+        let series_num = *series_dirs
+            .entry(handle.series_instance_uid.clone())
+            .or_insert(next_idx);
+        let sop_name = sanitize_archive_component(&handle.sop_instance_uid, &format!("inst_{idx}"));
+        let entry_path = format!("series_{series_num:04}/{sop_name}.dcm");
+
+        let input = DicomLanceStore::read_resolved_instance(&dataset, handle).await?;
+        let dcm_bytes = tokio::task::spawn_blocking(move || {
+            encode_reconstructed_part10(&input, Part10TransferSyntax::ExplicitVrLittleEndian)
+        })
+        .await
+        .map_err(|e| ApiError::BadRequest(e.to_string()))?
+        .map_err(ApiError::BadRequest)?;
+
+        manifest_entries.push(serde_json::json!({
+            "series_instance_uid": handle.series_instance_uid,
+            "sop_instance_uid": handle.sop_instance_uid,
+            "sop_class_uid": handle.sop_class_uid,
+            "instance_number": handle.instance_number,
+            "path": entry_path,
+        }));
+        zip_entries.push(ZipEntryInput {
+            path: entry_path,
+            bytes: dcm_bytes,
+        });
+    }
+
+    let manifest_bytes = serde_json::to_vec_pretty(&serde_json::json!({
+        "study_instance_uid": study,
+        "instance_count": total_instances,
+        "series_count": series_dirs.len(),
+        "instances": manifest_entries,
+    }))
+    .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+
+    let mut ordered_entries = Vec::with_capacity(zip_entries.len() + 1);
+    ordered_entries.push(ZipEntryInput {
+        path: "manifest.json".to_string(),
+        bytes: manifest_bytes,
+    });
+    ordered_entries.extend(zip_entries);
+
+    let zip_bytes = tokio::task::spawn_blocking(move || build_zip_archive(&ordered_entries))
+        .await
+        .map_err(|e| ApiError::BadRequest(e.to_string()))?
+        .map_err(ApiError::BadRequest)?;
+
+    let safe_study = sanitize_archive_component(&study, "study");
+    audit_study_archive_export(&study, total_instances, zip_bytes.len());
+    state.audit.record(
+        "study_archive_export",
+        "ok",
+        auth_ext.as_ref().map(|Extension(c)| c),
+        serde_json::json!({
+            "study_instance_uid": study,
+            "instances": total_instances,
+            "bytes": zip_bytes.len(),
+        }),
+    );
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "application/zip")
+        .header(
+            CONTENT_DISPOSITION,
+            format!("attachment; filename=\"dicom-lance-study-{safe_study}.zip\""),
+        )
+        .header(CACHE_CONTROL, "no-store")
+        .body(Body::from(zip_bytes))
+        .map_err(|e| ApiError::BadRequest(e.to_string()))
 }
 
 async fn compact_datasets(
@@ -2589,6 +2720,36 @@ pub async fn serve_with_config_metrics_and_shutdown(
     config: ServerConfig,
     metrics: Arc<AppMetrics>,
     jobs: Arc<JobManager>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let audit = match &config.audit_log_path {
+        Some(path) => Arc::new(AuditSink::open(path)?),
+        None => Arc::new(AuditSink::noop()),
+    };
+    serve_with_config_metrics_audit_and_shutdown(
+        addr,
+        store,
+        static_dir,
+        seed_on_start,
+        config,
+        metrics,
+        jobs,
+        audit,
+        shutdown,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_with_config_metrics_audit_and_shutdown(
+    addr: SocketAddr,
+    store: Arc<DicomLanceStore>,
+    static_dir: Option<PathBuf>,
+    seed_on_start: bool,
+    config: ServerConfig,
+    metrics: Arc<AppMetrics>,
+    jobs: Arc<JobManager>,
+    audit: Arc<AuditSink>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     parse_cors_origins(&config.cors_origins)?;
@@ -2605,6 +2766,17 @@ pub async fn serve_with_config_metrics_and_shutdown(
                 report.series_ingested,
                 report.frames_ingested,
             );
+            audit.record(
+                "ingest",
+                "ok",
+                None,
+                serde_json::json!({
+                    "source": "seed_on_start",
+                    "deidentify": deid_enabled,
+                    "series": report.series_ingested,
+                    "frames": report.frames_ingested,
+                }),
+            );
             tracing::info!(
                 series = report.series_ingested,
                 frames = report.frames_ingested,
@@ -2613,8 +2785,14 @@ pub async fn serve_with_config_metrics_and_shutdown(
         }
     }
 
-    let router =
-        build_router_with_metrics_and_jobs(store, static_dir, config, metrics, Arc::clone(&jobs));
+    let router = build_router_with_metrics_jobs_and_audit(
+        store,
+        static_dir,
+        config,
+        metrics,
+        Arc::clone(&jobs),
+        audit,
+    );
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(%addr, "dicom-lance server listening");
     axum::serve(listener, router)

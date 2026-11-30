@@ -5348,3 +5348,189 @@ async fn test_v09_scoped_rbac_and_durable_audit_sink() {
     .unwrap();
     assert!(metrics_body.contains("dicom_lance_auth_forbidden_total 4"));
 }
+
+#[tokio::test]
+async fn test_v09_dimse_cmove_durable_audit_and_study_zip_export() {
+    let primary_dir = tempfile::tempdir().unwrap();
+    let dest_dir = tempfile::tempdir().unwrap();
+    let audit_path = primary_dir.path().join("shared-audit.ndjson");
+
+    let primary_store = Arc::new(DicomLanceStore::new(primary_dir.path()));
+    let dest_store = Arc::new(DicomLanceStore::new(dest_dir.path()));
+    seed_phantoms_into_store(&primary_store).await.unwrap();
+
+    // Destination DICOM SCP receiving C-STORE sub-operations triggered by C-MOVE
+    let dest_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dest_addr = dest_listener.local_addr().unwrap();
+    let (_dest_tx, dest_rx) = tokio::sync::watch::channel(false);
+    let dest_cfg = DimseConfig {
+        ae_title: "DEST_AE".to_string(),
+        strict_ae_title: true,
+        ..DimseConfig::default()
+    };
+    let dest_handle = tokio::spawn(dicom_lance::dimse::serve_dimse_scp_with_shutdown(
+        dest_listener,
+        dest_store.clone(),
+        dest_cfg,
+        Arc::new(AppMetrics::new()),
+        dest_rx,
+    ));
+
+    // Shared AuditSink between primary DIMSE SCP and Axum HTTP router
+    let audit = Arc::new(dicom_lance::audit::AuditSink::open(&audit_path).unwrap());
+    let primary_metrics = Arc::new(AppMetrics::new());
+    let mut move_dests = std::collections::BTreeMap::new();
+    move_dests.insert("DEST_AE".to_string(), dest_addr.to_string());
+
+    let primary_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let primary_addr = primary_listener.local_addr().unwrap();
+    let (primary_tx, primary_rx) = tokio::sync::watch::channel(false);
+    let primary_dimse_cfg = DimseConfig {
+        ae_title: "PRIMARY_AE".to_string(),
+        strict_ae_title: true,
+        move_destinations: move_dests,
+        ..DimseConfig::default()
+    };
+    let primary_handle = tokio::spawn(dicom_lance::dimse::serve_dimse_scp_with_audit_and_shutdown(
+        primary_listener,
+        primary_store.clone(),
+        primary_dimse_cfg,
+        Arc::clone(&primary_metrics),
+        Arc::clone(&audit),
+        primary_rx,
+    ));
+
+    // 1. Unknown MoveDestination AE returns 0xA801
+    let unknown_res = dicom_lance::dimse::send_c_move(
+        primary_addr,
+        "SCU_AE",
+        "PRIMARY_AE",
+        "UNKNOWN_AE",
+        dicom_lance::dimse::STUDY_ROOT_QR_MOVE_UID,
+        &[
+            (tags::QUERY_RETRIEVE_LEVEL, "STUDY"),
+            (tags::STUDY_INSTANCE_UID, MR_STUDY_UID),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        unknown_res.status,
+        dicom_lance::dimse::DIMSE_STATUS_REFUSED_MOVE_DEST_UNKNOWN
+    );
+
+    // 2. Valid C-MOVE for Brain MR study forwards all MR slices to DEST_AE via C-STORE
+    let ok_res = dicom_lance::dimse::send_c_move(
+        primary_addr,
+        "SCU_AE",
+        "PRIMARY_AE",
+        "DEST_AE",
+        dicom_lance::dimse::STUDY_ROOT_QR_MOVE_UID,
+        &[
+            (tags::QUERY_RETRIEVE_LEVEL, "STUDY"),
+            (tags::STUDY_INSTANCE_UID, MR_STUDY_UID),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok_res.status, 0x0000);
+    assert_eq!(ok_res.completed as usize, MR_SLICES);
+    assert_eq!(ok_res.failed, 0);
+
+    let dest_mr_instances = dest_store
+        .query_instances(Some(MR_STUDY_UID), Some(MR_SERIES_UID), None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(dest_mr_instances.len(), MR_SLICES);
+
+    // 3. HTTP ZIP study download returns valid PKZIP with manifest.json + DICOM Part-10 files
+    let cfg = ServerConfig {
+        audit_log_path: Some(audit_path.clone()),
+        ..ServerConfig::default()
+    };
+    let app = dicom_lance::api::build_router_with_metrics_jobs_and_audit(
+        primary_store.clone(),
+        None,
+        cfg,
+        Arc::clone(&primary_metrics),
+        Arc::new(dicom_lance::jobs::JobManager::new()),
+        Arc::clone(&audit),
+    );
+    let zip_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/studies/{MR_STUDY_UID}/archive.zip"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(zip_res.status(), StatusCode::OK);
+    assert_eq!(
+        zip_res.headers().get(header::CONTENT_TYPE).unwrap(),
+        "application/zip"
+    );
+    let zip_bytes = zip_res.into_body().collect().await.unwrap().to_bytes();
+    let entries = dicom_lance::part10::parse_zip_and_verify(&zip_bytes).unwrap();
+    assert_eq!(entries.len(), 1 + MR_SLICES);
+    assert_eq!(entries[0].0, "manifest.json");
+    let manifest: serde_json::Value = serde_json::from_slice(&entries[0].1).unwrap();
+    assert_eq!(manifest["study_instance_uid"], MR_STUDY_UID);
+    assert_eq!(manifest["instance_count"], MR_SLICES);
+    for (name, bytes) in &entries[1..] {
+        assert!(name.ends_with(".dcm"));
+        let obj = from_reader(bytes.as_slice()).unwrap();
+        assert_eq!(
+            obj.element(tags::STUDY_INSTANCE_UID).unwrap().to_str().unwrap(),
+            MR_STUDY_UID
+        );
+    }
+
+    // 4. Shared AuditSink contains BOTH DIMSE C-MOVE and HTTP study_archive_export in one intact SHA-256 chain
+    let audit_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/audit?limit=100")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(audit_res.status(), StatusCode::OK);
+    let audit_json: serde_json::Value = serde_json::from_slice(
+        &audit_res.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(audit_json["chain_valid"], true);
+    let events = audit_json["entries"].as_array().unwrap();
+    assert!(events
+        .iter()
+        .any(|e| e["event"] == "dimse_command" && e["details"]["command"] == "c_move"));
+    assert!(events
+        .iter()
+        .any(|e| e["event"] == "study_archive_export" && e["outcome"] == "ok"));
+    assert_eq!(
+        dicom_lance::audit::verify_audit_file(&audit_path).unwrap(),
+        audit_json["total_entries"].as_u64().unwrap() as usize
+    );
+
+    let metrics_res = app
+        .clone()
+        .oneshot(Request::builder().uri("/metrics").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let metrics_text = String::from_utf8(
+        metrics_res.into_body().collect().await.unwrap().to_bytes().to_vec(),
+    )
+    .unwrap();
+    assert!(metrics_text.contains(&format!(
+        "dicom_lance_dimse_c_move_instances_sent_total {MR_SLICES}"
+    )));
+
+    let _ = primary_tx.send(true);
+    let _ = _dest_tx.send(true);
+    let _ = primary_handle.await;
+    let _ = dest_handle.await;
+}
