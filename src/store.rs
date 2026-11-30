@@ -648,6 +648,44 @@ pub fn validate_sql_literal(value: &str, field: &str) -> Result<String, StoreErr
 }
 
 pub const MAX_COHORT_TAGS_PER_SERIES: usize = 32;
+pub const MAX_BULK_TAG_TARGETS: usize = 10_000;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SeriesKey {
+    pub study_instance_uid: String,
+    pub series_instance_uid: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BulkTagReport {
+    pub series_matched: usize,
+    pub series_updated: usize,
+    pub series_missing: usize,
+    pub series_version: u64,
+    pub added_tags: Vec<String>,
+    pub removed_tags: Vec<String>,
+}
+
+/// Applies normalized `remove_tags` then `add_tags` to existing tags, enforcing the per-series cap.
+pub fn apply_cohort_tag_delta(
+    existing: &[String],
+    add_tags: &[String],
+    remove_tags: &[String],
+) -> Result<Vec<String>, StoreError> {
+    let mut set: BTreeSet<String> = existing.iter().cloned().collect();
+    for tag in remove_tags {
+        set.remove(tag);
+    }
+    for tag in add_tags {
+        set.insert(tag.clone());
+    }
+    if set.len() > MAX_COHORT_TAGS_PER_SERIES {
+        return Err(StoreError::InvalidInput(format!(
+            "series cannot have more than {MAX_COHORT_TAGS_PER_SERIES} cohort tags"
+        )));
+    }
+    Ok(set.into_iter().collect())
+}
 
 /// Validates and normalizes a single cohort tag (`[a-z0-9][a-z0-9._-]{0,47}`).
 pub fn validate_cohort_tag(raw: &str) -> Result<String, StoreError> {
@@ -3330,39 +3368,9 @@ impl DicomLanceStore {
         Ok(())
     }
 
-    /// Updates persistent cohort tags on a single series without rewriting pixel blobs or embeddings.
-    pub async fn update_series_tags(
-        &self,
-        study_uid: &str,
-        series_uid: &str,
-        raw_tags: &[String],
-    ) -> Result<Vec<String>, StoreError> {
-        let study_uid = study_uid.to_string();
-        let series_uid = series_uid.to_string();
-        let raw_tags = raw_tags.to_vec();
-        Box::pin(self.update_series_tags_inner(&study_uid, &series_uid, &raw_tags)).await
-    }
-
-    async fn update_series_tags_inner(
-        &self,
-        study_uid: &str,
-        series_uid: &str,
-        raw_tags: &[String],
-    ) -> Result<Vec<String>, StoreError> {
-        let safe_study = validate_sql_literal(study_uid, "study_instance_uid")?;
-        let safe_series = validate_sql_literal(series_uid, "series_instance_uid")?;
-        let normalized = normalize_cohort_tags(raw_tags)?;
-
-        let _guard = self.write_lock.lock().await;
-
-        let Some(mut ds) = self.open_opt(&self.series_uri()).await? else {
-            return Err(StoreError::NotFound(format!(
-                "series not found: {safe_study}/{safe_series}"
-            )));
-        };
-
-        Self::ensure_optional_utf8_column(&mut ds, "cohort_tags", "study_instance_uid").await?;
-
+    async fn read_cohort_tags_map(
+        ds: &Dataset,
+    ) -> Result<HashMap<(String, String), Option<String>>, StoreError> {
         let mut scan = ds.scan();
         scan.project(&["study_instance_uid", "series_instance_uid", "cohort_tags"])?;
         let batches: Vec<RecordBatch> = scan.try_into_stream().await?.try_collect().await?;
@@ -3388,24 +3396,13 @@ impl DicomLanceStore {
                 );
             }
         }
+        Ok(by_key)
+    }
 
-        let target_key = (safe_study.clone(), safe_series.clone());
-        if !by_key.contains_key(&target_key) {
-            return Err(StoreError::NotFound(format!(
-                "series not found: {safe_study}/{safe_series}"
-            )));
-        }
-
-        let encoded = encode_cohort_tags(&normalized);
-        by_key.insert(
-            target_key,
-            if encoded.is_empty() {
-                None
-            } else {
-                Some(encoded)
-            },
-        );
-
+    async fn rewrite_cohort_tags_column(
+        ds: &mut Dataset,
+        by_key: HashMap<(String, String), Option<String>>,
+    ) -> Result<(), StoreError> {
         ds.drop_columns(&["cohort_tags"]).await?;
         let field = ArrowField::new("cohort_tags", DataType::Utf8, true);
         let output_schema = Arc::new(ArrowSchema::new(vec![field]));
@@ -3441,9 +3438,180 @@ impl DicomLanceStore {
             None,
         )
         .await?;
+        Ok(())
+    }
+
+    /// Updates persistent cohort tags on a single series without rewriting pixel blobs or embeddings.
+    pub async fn update_series_tags(
+        &self,
+        study_uid: &str,
+        series_uid: &str,
+        raw_tags: &[String],
+    ) -> Result<Vec<String>, StoreError> {
+        let study_uid = study_uid.to_string();
+        let series_uid = series_uid.to_string();
+        let raw_tags = raw_tags.to_vec();
+        Box::pin(self.update_series_tags_inner(&study_uid, &series_uid, &raw_tags)).await
+    }
+
+    async fn update_series_tags_inner(
+        &self,
+        study_uid: &str,
+        series_uid: &str,
+        raw_tags: &[String],
+    ) -> Result<Vec<String>, StoreError> {
+        let safe_study = validate_sql_literal(study_uid, "study_instance_uid")?;
+        let safe_series = validate_sql_literal(series_uid, "series_instance_uid")?;
+        let normalized = normalize_cohort_tags(raw_tags)?;
+
+        let _guard = self.write_lock.lock().await;
+
+        let Some(mut ds) = self.open_opt(&self.series_uri()).await? else {
+            return Err(StoreError::NotFound(format!(
+                "series not found: {safe_study}/{safe_series}"
+            )));
+        };
+
+        Self::ensure_optional_utf8_column(&mut ds, "cohort_tags", "study_instance_uid").await?;
+        let mut by_key = Self::read_cohort_tags_map(&ds).await?;
+
+        let target_key = (safe_study.clone(), safe_series.clone());
+        if !by_key.contains_key(&target_key) {
+            return Err(StoreError::NotFound(format!(
+                "series not found: {safe_study}/{safe_series}"
+            )));
+        }
+
+        let encoded = encode_cohort_tags(&normalized);
+        by_key.insert(
+            target_key,
+            if encoded.is_empty() {
+                None
+            } else {
+                Some(encoded)
+            },
+        );
+
+        Self::rewrite_cohort_tags_column(&mut ds, by_key).await?;
 
         *self.series_cache.write().await = Some(Arc::new(ds));
         Ok(normalized)
+    }
+
+    /// Atomically adds and/or removes normalized cohort tags across multiple series in one column rewrite.
+    pub async fn bulk_update_series_tags(
+        &self,
+        targets: &[SeriesKey],
+        raw_add_tags: &[String],
+        raw_remove_tags: &[String],
+    ) -> Result<BulkTagReport, StoreError> {
+        let targets = targets.to_vec();
+        let raw_add_tags = raw_add_tags.to_vec();
+        let raw_remove_tags = raw_remove_tags.to_vec();
+        Box::pin(self.bulk_update_series_tags_inner(&targets, &raw_add_tags, &raw_remove_tags))
+            .await
+    }
+
+    async fn bulk_update_series_tags_inner(
+        &self,
+        targets: &[SeriesKey],
+        raw_add_tags: &[String],
+        raw_remove_tags: &[String],
+    ) -> Result<BulkTagReport, StoreError> {
+        if targets.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "series list must not be empty".to_string(),
+            ));
+        }
+        if targets.len() > MAX_BULK_TAG_TARGETS {
+            return Err(StoreError::InvalidInput(format!(
+                "cannot bulk-tag more than {MAX_BULK_TAG_TARGETS} series in one request"
+            )));
+        }
+
+        let mut unique_targets = BTreeSet::new();
+        for target in targets {
+            let safe_study =
+                validate_sql_literal(&target.study_instance_uid, "study_instance_uid")?;
+            let safe_series =
+                validate_sql_literal(&target.series_instance_uid, "series_instance_uid")?;
+            unique_targets.insert((safe_study, safe_series));
+        }
+
+        let add_tags = normalize_cohort_tags(raw_add_tags)?;
+        let remove_tags = normalize_cohort_tags(raw_remove_tags)?;
+        if add_tags.is_empty() && remove_tags.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "provide at least one tag in add_tags or remove_tags".to_string(),
+            ));
+        }
+        let overlaps: Vec<String> = add_tags
+            .iter()
+            .filter(|tag| remove_tags.contains(*tag))
+            .cloned()
+            .collect();
+        if !overlaps.is_empty() {
+            return Err(StoreError::InvalidInput(format!(
+                "add_tags and remove_tags must not overlap: {}",
+                overlaps.join(", ")
+            )));
+        }
+
+        let _guard = self.write_lock.lock().await;
+
+        let Some(mut ds) = self.open_opt(&self.series_uri()).await? else {
+            return Ok(BulkTagReport {
+                series_matched: 0,
+                series_updated: 0,
+                series_missing: unique_targets.len(),
+                series_version: 0,
+                added_tags: add_tags,
+                removed_tags: remove_tags,
+            });
+        };
+
+        Self::ensure_optional_utf8_column(&mut ds, "cohort_tags", "study_instance_uid").await?;
+        let mut by_key = Self::read_cohort_tags_map(&ds).await?;
+
+        let mut series_matched = 0usize;
+        let mut series_updated = 0usize;
+        let mut series_missing = 0usize;
+
+        for key in unique_targets {
+            let Some(existing_opt) = by_key.get(&key).cloned() else {
+                series_missing += 1;
+                continue;
+            };
+            series_matched += 1;
+            let existing_tags = decode_cohort_tags(existing_opt.as_deref());
+            let updated_tags = apply_cohort_tag_delta(&existing_tags, &add_tags, &remove_tags)?;
+            let encoded = encode_cohort_tags(&updated_tags);
+            let new_opt = if encoded.is_empty() {
+                None
+            } else {
+                Some(encoded)
+            };
+            if new_opt != existing_opt {
+                by_key.insert(key, new_opt);
+                series_updated += 1;
+            }
+        }
+
+        if series_updated > 0 {
+            Self::rewrite_cohort_tags_column(&mut ds, by_key).await?;
+        }
+
+        let series_version = ds.version().version;
+        *self.series_cache.write().await = Some(Arc::new(ds));
+
+        Ok(BulkTagReport {
+            series_matched,
+            series_updated,
+            series_missing,
+            series_version,
+            added_tags: add_tags,
+            removed_tags: remove_tags,
+        })
     }
 
     /// Deletes all series and frame rows belonging to a study across both Lance datasets.

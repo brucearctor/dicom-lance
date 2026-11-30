@@ -1,5 +1,11 @@
 """Python / AI ecosystem interop package for dicom-lance datasets."""
 
+from dicom_lance_embed.dataset import (
+    LanceCohortDataset,
+    assign_patient_split,
+    assign_patient_splits,
+    decode_cohort_tags,
+)
 from dicom_lance_embed.embedders import (
     EMBEDDING_DIM,
     PIXEL_DIMS,
@@ -30,10 +36,14 @@ __all__ = [
     "PIXEL_DIMS",
     "TEXT_DIMS",
     "BioMedClipEmbedder",
+    "LanceCohortDataset",
     "OpenAICompatibleEmbedder",
     "RadiomicsEmbedder",
     "UpdateReport",
     "__version__",
+    "assign_patient_split",
+    "assign_patient_splits",
+    "decode_cohort_tags",
     "decode_frame_pixels",
     "invalidate_server_cache",
     "iter_lance_frames",

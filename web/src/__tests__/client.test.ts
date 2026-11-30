@@ -3,6 +3,7 @@ import {
   buildCohortExportUrl,
   buildSearchUrl,
   buildWadoImageId,
+  bulkUpdateSeriesTags,
   cancelJob,
   compactDatasets,
   computeVoiRange,
@@ -18,6 +19,7 @@ import {
   getAuthToken,
   getPresetsForModality,
   parseContentDispositionFilename,
+  parseTagListInput,
   reembedDatasets,
   searchByImage,
   type SegmentationMetadata,
@@ -877,6 +879,47 @@ describe('DICOM Lance API helpers', () => {
     expect(fetchMock.mock.calls[0][1].body).toBe('{"tags":["lung-rads-4b","baseline"]}');
     expect(new Headers(fetchMock.mock.calls[0][1].headers).get('Authorization')).toBe(
       'Bearer tag-tok',
+    );
+  });
+
+  it('parses comma/pipe/whitespace tag inputs and POSTs bulk tag updates', async () => {
+    expect(parseTagListInput('')).toEqual([]);
+    expect(parseTagListInput(' Lung-RADS , BASELINE | lung-rads  ml_v1 ')).toEqual([
+      'baseline',
+      'lung-rads',
+      'ml_v1',
+    ]);
+
+    setAuthToken('bulk-tok');
+    const mockReport = {
+      series_matched: 2,
+      series_updated: 2,
+      series_missing: 0,
+      series_version: 5,
+      added_tags: ['ml-cohort'],
+      removed_tags: ['draft'],
+    };
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      new Response(JSON.stringify(mockReport), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const report = await bulkUpdateSeriesTags({
+      series: [
+        { study_instance_uid: '1.2.3', series_instance_uid: '1.2.3.1' },
+        { study_instance_uid: '1.2.4', series_instance_uid: '1.2.4.1' },
+      ],
+      add_tags: ['ml-cohort'],
+      remove_tags: ['draft'],
+    });
+    expect(report).toEqual(mockReport);
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/tags/bulk');
+    expect(fetchMock.mock.calls[0][1].method).toBe('POST');
+    expect(new Headers(fetchMock.mock.calls[0][1].headers).get('Authorization')).toBe(
+      'Bearer bulk-tok',
     );
   });
 

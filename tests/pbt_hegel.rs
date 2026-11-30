@@ -2330,3 +2330,48 @@ fn pbt_cohort_tag_normalization_and_validation(tc: TestCase) {
         "/api/studies/{study}/series/{series}/tags"
     );
 }
+
+#[hegel::test]
+fn pbt_bulk_tag_set_algebra_and_route(tc: TestCase) {
+    let n_existing = tc.draw(gs::integers::<usize>().min_value(0).max_value(8));
+    let n_add = tc.draw(gs::integers::<usize>().min_value(0).max_value(6));
+    let n_remove = tc.draw(gs::integers::<usize>().min_value(0).max_value(6));
+
+    let mut existing_raw = Vec::with_capacity(n_existing);
+    for _ in 0..n_existing {
+        existing_raw.push(tc.draw(gs::from_regex(r"[a-z0-9][a-z0-9._-]{0,12}")));
+    }
+    let existing = normalize_cohort_tags(&existing_raw).unwrap();
+
+    let mut add_raw = Vec::with_capacity(n_add);
+    for _ in 0..n_add {
+        add_raw.push(tc.draw(gs::from_regex(r"[a-z0-9][a-z0-9._-]{0,12}")));
+    }
+    let add_tags = normalize_cohort_tags(&add_raw).unwrap();
+
+    let mut remove_raw = Vec::with_capacity(n_remove);
+    for _ in 0..n_remove {
+        remove_raw.push(tc.draw(gs::from_regex(r"[a-z0-9][a-z0-9._-]{0,12}")));
+    }
+    let remove_tags: Vec<String> = normalize_cohort_tags(&remove_raw)
+        .unwrap()
+        .into_iter()
+        .filter(|t| !add_tags.contains(t))
+        .collect();
+
+    let once = dicom_lance::store::apply_cohort_tag_delta(&existing, &add_tags, &remove_tags)
+        .unwrap();
+    let twice =
+        dicom_lance::store::apply_cohort_tag_delta(&once, &add_tags, &remove_tags).unwrap();
+
+    assert_eq!(once, twice, "bulk tag delta must be idempotent");
+    assert!(once.len() <= MAX_COHORT_TAGS_PER_SERIES);
+    assert!(once.windows(2).all(|w| w[0] < w[1]));
+    for t in &add_tags {
+        assert!(once.contains(t), "added tag {t} missing from result");
+    }
+    for t in &remove_tags {
+        assert!(!once.contains(t), "removed tag {t} remained in result");
+    }
+    assert_eq!(classify_http_route("/api/tags/bulk"), "/api/tags/bulk");
+}

@@ -41,9 +41,10 @@ use crate::export::{
 };
 use crate::jobs::{JobCancelError, JobKind, JobManager};
 use crate::metrics::{
-    audit_auth_failure, audit_cohort_export, audit_compaction, audit_directory_ingest_blocked,
-    audit_ingest, audit_job_event, audit_reembed, audit_series_tags_updated, audit_study_deleted,
-    classify_http_route, AppMetrics, PROMETHEUS_CONTENT_TYPE,
+    audit_auth_failure, audit_bulk_tags_updated, audit_cohort_export, audit_compaction,
+    audit_directory_ingest_blocked, audit_ingest, audit_job_event, audit_reembed,
+    audit_series_tags_updated, audit_study_deleted, classify_http_route, AppMetrics,
+    PROMETHEUS_CONTENT_TYPE,
 };
 use crate::part10::{
     encode_reconstructed_part10, negotiate_wado_instance_accept, Part10TransferSyntax,
@@ -61,7 +62,8 @@ use crate::sr::{build_tid1500_measurement_sr, MeasurementSrRequest};
 use crate::store::{
     validate_cohort_tag, validate_sql_literal, DicomLanceStore, IngestReport, MaintenanceOptions,
     ProgressCallback, ReembedOptions, RenderedFrameBlob, ResolvedFrameHandle,
-    ResolvedInstanceHandle, SearchFilters, SearchMode, StoreError, StoreStats, StudySummary,
+    ResolvedInstanceHandle, SearchFilters, SearchMode, SeriesKey, StoreError, StoreStats,
+    StudySummary,
 };
 
 const WADO_BOUNDARY: &str = "dicom-lance-boundary";
@@ -293,6 +295,15 @@ pub struct UpdateSeriesTagsResponse {
     pub cohort_tags: Vec<String>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct BulkUpdateTagsRequest {
+    pub series: Vec<SeriesKey>,
+    #[serde(default)]
+    pub add_tags: Vec<String>,
+    #[serde(default)]
+    pub remove_tags: Vec<String>,
+}
+
 #[derive(Debug, Deserialize, Default)]
 pub struct SimilarParams {
     pub limit: Option<usize>,
@@ -438,6 +449,7 @@ pub fn build_router_with_metrics_and_jobs(
             "/api/studies/{study}/series/{series}/tags",
             put(update_series_tags),
         )
+        .route("/api/tags/bulk", post(bulk_update_series_tags))
         .route(
             "/api/studies/{study}/series/{series}/instances/{sop}/frames/{frame}/similar",
             get(similar_frames),
@@ -991,6 +1003,24 @@ async fn update_series_tags(
         series_instance_uid: series,
         cohort_tags: tags,
     }))
+}
+
+async fn bulk_update_series_tags(
+    State(state): State<AppState>,
+    Json(req): Json<BulkUpdateTagsRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let report = state
+        .store
+        .bulk_update_series_tags(&req.series, &req.add_tags, &req.remove_tags)
+        .await?;
+    audit_bulk_tags_updated(
+        report.series_matched,
+        report.series_updated,
+        report.series_missing,
+        &report.added_tags,
+        &report.removed_tags,
+    );
+    Ok(Json(report))
 }
 
 async fn search_get(

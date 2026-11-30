@@ -4903,3 +4903,250 @@ async fn test_v08_cohort_tagging_search_export_and_legacy_evolution() {
         .unwrap();
     assert_eq!(mr_summary.cohort_tags, vec!["neuro-followup"]);
 }
+
+#[tokio::test]
+async fn test_v09_bulk_cohort_tagging_single_commit_and_validation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(DicomLanceStore::new(tmp.path()));
+    seed_phantoms_into_store(&store).await.unwrap();
+    let app = build_router(store.clone(), None);
+
+    let stats_before_res = app
+        .clone()
+        .oneshot(Request::builder().uri("/api/stats").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(stats_before_res.status(), StatusCode::OK);
+    let stats_before: serde_json::Value = serde_json::from_slice(
+        &stats_before_res.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    let v_series_before = stats_before["series_dataset"]["version"].as_u64().unwrap();
+    let v_frames_before = stats_before["frames_dataset"]["version"].as_u64().unwrap();
+
+    let search_res = app
+        .clone()
+        .oneshot(Request::builder().uri("/api/search").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(search_res.status(), StatusCode::OK);
+    let search_json: serde_json::Value = serde_json::from_slice(
+        &search_res.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    let mut targets = Vec::new();
+    for study in search_json["studies"].as_array().unwrap() {
+        for series in study["series"].as_array().unwrap() {
+            targets.push(serde_json::json!({
+                "study_instance_uid": series["study_instance_uid"],
+                "series_instance_uid": series["series_instance_uid"],
+            }));
+        }
+    }
+    let seeded_series_count = targets.len();
+    assert!(seeded_series_count >= 3);
+
+    // Include one nonexistent series to verify partial-missing reporting
+    let mut targets_with_missing = targets.clone();
+    targets_with_missing.push(serde_json::json!({
+        "study_instance_uid": "1.2.999.1",
+        "series_instance_uid": "1.2.999.1.1",
+    }));
+
+    // 1. Bulk add tags across all N series in one constant column-rewrite operation
+    let bulk_payload = serde_json::json!({
+        "series": targets_with_missing,
+        "add_tags": ["Pneumo-Cohort", "train_batch_1"]
+    });
+    let bulk_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/tags/bulk")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(bulk_payload.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bulk_res.status(), StatusCode::OK);
+    let bulk_report: serde_json::Value = serde_json::from_slice(
+        &bulk_res.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(bulk_report["series_matched"], seeded_series_count);
+    assert_eq!(bulk_report["series_updated"], seeded_series_count);
+    assert_eq!(bulk_report["series_missing"], 1);
+    assert_eq!(
+        bulk_report["added_tags"],
+        serde_json::json!(["pneumo-cohort", "train_batch_1"])
+    );
+    assert_eq!(bulk_report["removed_tags"], serde_json::json!([]));
+    let v_series_after = bulk_report["series_version"].as_u64().unwrap();
+    assert!(v_series_after > v_series_before);
+    assert!(
+        v_series_after - v_series_before <= 2,
+        "bulk tag update across {seeded_series_count} series used {} versions",
+        v_series_after - v_series_before
+    );
+
+    let stats_after_res = app
+        .clone()
+        .oneshot(Request::builder().uri("/api/stats").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let stats_after: serde_json::Value = serde_json::from_slice(
+        &stats_after_res.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(stats_after["frames_dataset"]["version"], v_frames_before);
+    assert_eq!(stats_after["series_dataset"]["version"], v_series_after);
+
+    // 2. Idempotent repeat performs 0 commits (series_updated == 0, series_version unchanged)
+    let noop_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/tags/bulk")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(bulk_payload.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(noop_res.status(), StatusCode::OK);
+    let noop_report: serde_json::Value = serde_json::from_slice(
+        &noop_res.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(noop_report["series_updated"], 0);
+    assert_eq!(noop_report["series_version"], v_series_after);
+
+    // 3. Combined add_tags + remove_tags delta across CT + MR series
+    let delta_payload = serde_json::json!({
+        "series": [
+            { "study_instance_uid": CT_STUDY_UID, "series_instance_uid": CT_SERIES_UID },
+            { "study_instance_uid": MR_STUDY_UID, "series_instance_uid": MR_SERIES_UID },
+        ],
+        "add_tags": ["validated"],
+        "remove_tags": ["train_batch_1"],
+    });
+    let delta_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/tags/bulk")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(delta_payload.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(delta_res.status(), StatusCode::OK);
+    let delta_report: serde_json::Value = serde_json::from_slice(
+        &delta_res.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(delta_report["series_matched"], 2);
+    assert_eq!(delta_report["series_updated"], 2);
+    assert_eq!(delta_report["series_missing"], 0);
+
+    let validated_search = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/search?tag=validated")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(validated_search.status(), StatusCode::OK);
+    let validated_json: serde_json::Value = serde_json::from_slice(
+        &validated_search.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(validated_json["studies"].as_array().unwrap().len(), 2);
+
+    let csv_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/export/series?tag=validated&format=csv")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(csv_res.status(), StatusCode::OK);
+    let csv_text =
+        String::from_utf8(csv_res.into_body().collect().await.unwrap().to_bytes().to_vec())
+            .unwrap();
+    let records = parse_csv_records_rfc4180(&csv_text);
+    assert_eq!(records.len(), 3);
+    assert!(records.iter().skip(1).all(|r| r[22] == "pneumo-cohort;validated"));
+
+    // 4. Validation errors return 400 BAD_REQUEST and never partially mutate
+    for invalid_body in [
+        serde_json::json!({ "series": [], "add_tags": ["a"] }),
+        serde_json::json!({ "series": targets }),
+        serde_json::json!({ "series": targets, "add_tags": ["Dup"], "remove_tags": ["dup"] }),
+        serde_json::json!({ "series": targets, "add_tags": ["bad tag!"] }),
+    ] {
+        let bad_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tags/bulk")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(invalid_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_res.status(), StatusCode::BAD_REQUEST);
+    }
+
+    // 5. Per-series 32-tag cap failure rejects the whole batch before touching MR
+    let thirty_two_tags: Vec<String> = (0..32).map(|i| format!("cap-{i:02}")).collect();
+    store
+        .update_series_tags(CT_STUDY_UID, CT_SERIES_UID, &thirty_two_tags)
+        .await
+        .unwrap();
+    let mr_before = store
+        .get_series_summary(MR_STUDY_UID, MR_SERIES_UID)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let overflow_payload = serde_json::json!({
+        "series": [
+            { "study_instance_uid": MR_STUDY_UID, "series_instance_uid": MR_SERIES_UID },
+            { "study_instance_uid": CT_STUDY_UID, "series_instance_uid": CT_SERIES_UID },
+        ],
+        "add_tags": ["overflow-tag"],
+    });
+    let overflow_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/tags/bulk")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(overflow_payload.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(overflow_res.status(), StatusCode::BAD_REQUEST);
+    let mr_after = store
+        .get_series_summary(MR_STUDY_UID, MR_SERIES_UID)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(mr_after.cohort_tags, mr_before.cohort_tags);
+}

@@ -130,6 +130,50 @@ export interface UpdateSeriesTagsResponse {
   cohort_tags: string[];
 }
 
+export interface BulkTagSeriesTarget {
+  study_instance_uid: string;
+  series_instance_uid: string;
+}
+
+export interface BulkTagRequest {
+  series: BulkTagSeriesTarget[];
+  add_tags?: string[];
+  remove_tags?: string[];
+}
+
+export interface BulkTagReport {
+  series_matched: number;
+  series_updated: number;
+  series_missing: number;
+  series_version: number;
+  added_tags: string[];
+  removed_tags: string[];
+}
+
+export function parseTagListInput(raw: string): string[] {
+  const unique = new Set<string>();
+  for (const part of raw.split(/[\s,|]+/)) {
+    const cleaned = part.trim().toLowerCase();
+    if (cleaned) {
+      unique.add(cleaned);
+    }
+  }
+  return Array.from(unique).sort();
+}
+
+export async function bulkUpdateSeriesTags(req: BulkTagRequest): Promise<BulkTagReport> {
+  const res = await apiFetch('/api/tags/bulk', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(req),
+  });
+  if (!res.ok) {
+    const msg = await res.text();
+    throw new Error(`Bulk tag update failed (${res.status}): ${msg}`);
+  }
+  return (await res.json()) as BulkTagReport;
+}
+
 export interface VisualSearchQueryInfo {
   source_kind: string;
   width: number;

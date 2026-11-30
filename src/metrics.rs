@@ -36,6 +36,7 @@ pub fn classify_http_route(path: &str) -> &'static str {
         "/api/export/series" => "/api/export/series",
         "/api/export/frames" => "/api/export/frames",
         "/api/search" => "/api/search",
+        "/api/tags/bulk" => "/api/tags/bulk",
         "/api/search/by-image" => "/api/search/by-image",
         "/api/maintenance/compact" => "/api/maintenance/compact",
         "/api/maintenance/reembed" => "/api/maintenance/reembed",
@@ -754,5 +755,24 @@ pub fn audit_series_tags_updated(study_uid: &str, series_uid: &str, tags: &[Stri
         tag_count = tags.len(),
         tags = %tags.join(","),
         "updated persistent cohort tags on series"
+    );
+}
+
+pub fn audit_bulk_tags_updated(
+    matched: usize,
+    updated: usize,
+    missing: usize,
+    added: &[String],
+    removed: &[String],
+) {
+    tracing::info!(
+        target: "audit",
+        event = "bulk_tags_updated",
+        series_matched = matched,
+        series_updated = updated,
+        series_missing = missing,
+        added = %added.join(","),
+        removed = %removed.join(","),
+        "bulk updated persistent cohort tags across matching series"
     );
 }

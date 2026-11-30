@@ -44,13 +44,42 @@ uv run python -m dicom_lance_embed.bench --frames 2048 --dim 512 --batch-size 32
 2. **Columnar schema evolution (`writer.py`)**: Evolves ONLY `frame_embedding` / `series_embedding` via `drop_columns` + `add_columns(BatchUDF)`, leaving **`BlobKind::Packed`** `pixel_frame_blob` sidecar files untouched.
 3. **Live cache reload**: Sends `POST /api/cache/invalidate` to the running Axum server so WADO-RS, Hybrid RRF Search, and **Similar Slices** immediately query the updated Lance versions.
 
-## Reproducible Time-Travel Cohort Loading (CPU)
+## Reproducible Time-Travel Cohort Loading & Patient-Stratified ML Splits (CPU)
 
-Export a reproducible training cohort manifest from the server (or via **Export Cohort** in the UI) and pin exact `Lance` dataset versions in Python without scanning pixel blobs twice:
+Filter curated cohorts directly by persistent `cohort_tags`, modality, and pinned `Lance` dataset versions with deterministic `patient_id`-grouped `train`/`val`/`test` splitting (zero patient/slice leakage across splits):
 
 ```python
-from dicom_lance_embed import list_lance_versions, load_cohort_manifest, open_lance_dataset
+from dicom_lance_embed import (
+    LanceCohortDataset,
+    assign_patient_splits,
+    list_lance_versions,
+    load_cohort_manifest,
+    open_lance_dataset,
+)
 
+# Zero-copy, patient-stratified ML Dataset (duck-types torch.utils.data.Dataset)
+train_ds = LanceCohortDataset(
+    "../../data",
+    tags=["pneumo-cohort", "validated"],
+    split="train",
+    split_ratios=(0.8, 0.1, 0.1),
+    split_seed=42,
+    series_version=2,  # optional pinned historical dataset version
+)
+val_ds = LanceCohortDataset(
+    "../../data",
+    tags=["pneumo-cohort", "validated"],
+    split="val",
+    split_ratios=(0.8, 0.1, 0.1),
+    split_seed=42,
+    series_version=2,
+)
+assert train_ds.patient_ids().isdisjoint(val_ds.patient_ids())
+
+for batch in train_ds.iter_batches(batch_size=16, shuffle=True, seed=0):
+    imgs = [sample["pixels"] for sample in batch]
+
+# Or load exported CSV / NDJSON cohort manifests directly:
 rows = load_cohort_manifest("cohort_frames_v1.ndjson")
 versions = list_lance_versions("../../data/lance/dicom_frames.lance")
 ds_v1 = open_lance_dataset("../../data/lance/dicom_frames.lance", version=1)

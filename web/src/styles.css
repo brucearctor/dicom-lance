@@ -1255,6 +1255,27 @@ select.text-input {
   padding-bottom: 0.25rem;
 }
 
+.sidebar-cohort-bar {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.sidebar-cohort-bar .status-banner {
+  flex: 1;
+  margin: 0;
+}
+
+.bulk-tag-error {
+  padding: 0.5rem 0.65rem;
+  border-radius: 0.4rem;
+  border: 1px solid var(--danger-text);
+  background-color: var(--bg-elevated);
+  color: var(--danger-text);
+  font-size: 0.84rem;
+  font-weight: 600;
+}
+
 .visual-search-dialog {
   width: min(580px, 94vw);
   max-height: 85vh;

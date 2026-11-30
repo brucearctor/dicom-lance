@@ -252,6 +252,21 @@ test.describe('Live Rust + Lance v2.2 + Cornerstone3D WebGL2 E2E', () => {
     await page.getByRole('button', { name: 'Clear Search' }).click();
     await expect(page.getByText('Chen^Marcus')).toBeVisible();
 
+    await page.getByRole('button', { name: 'Tag Matching' }).click();
+    const bulkDialog = page.getByRole('dialog', { name: 'Bulk Tag Matching Series' });
+    await expect(bulkDialog).toBeVisible();
+    await bulkDialog.getByLabel('Add tags (comma-separated)').fill('bulk-live-v1');
+    await bulkDialog.getByRole('button', { name: 'Apply Bulk Tags' }).click();
+    await expect(bulkDialog).toBeHidden();
+    await expect(page.getByText(/Bulk tagged \d+\/\d+ series \(series v\d+\)\./)).toBeVisible({
+      timeout: 10_000,
+    });
+    await expect(
+      page.getByRole('button', {
+        name: /Axial Lung 2\.5mm RUL Spiculated Nodule.*bulk-live-v1/i,
+      }),
+    ).toBeVisible();
+
     const compareBtn = page.getByRole('button', { name: 'Compare', exact: true });
     await expect(compareBtn).toBeEnabled({ timeout: 15_000 });
     await compareBtn.click();

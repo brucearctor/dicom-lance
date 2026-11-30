@@ -848,6 +848,35 @@ test.describe('DICOM on Lance Workstation (Hermetic Tier-2 E2E)', () => {
       });
     });
 
+    await page.route('**/api/tags/bulk', async (route) => {
+      const body = route.request().postDataJSON() as {
+        series?: Array<{ study_instance_uid: string; series_instance_uid: string }>;
+        add_tags?: string[];
+        remove_tags?: string[];
+      };
+      const addSet = (body.add_tags ?? []).map((t) => t.trim().toLowerCase()).filter(Boolean);
+      const removeSet = new Set(
+        (body.remove_tags ?? []).map((t) => t.trim().toLowerCase()).filter(Boolean),
+      );
+      const merged = new Set(ctTags2);
+      for (const t of removeSet) merged.delete(t);
+      for (const t of addSet) merged.add(t);
+      ctTags2 = Array.from(merged).sort();
+      const matched = body.series?.length ?? 0;
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          series_matched: matched,
+          series_updated: matched,
+          series_missing: 0,
+          series_version: 4,
+          added_tags: addSet,
+          removed_tags: Array.from(removeSet),
+        }),
+      });
+    });
+
     await page.route('**/api/search**', (route) => {
       const url = new URL(route.request().url());
       const tag = url.searchParams.get('tag')?.trim().toLowerCase();
@@ -889,6 +918,26 @@ test.describe('DICOM on Lance Workstation (Hermetic Tier-2 E2E)', () => {
     await expect(tagsPanel.getByRole('button', { name: 'Remove tag baseline' })).toBeHidden();
     await tagsPanel.getByRole('button', { name: 'Close' }).click();
     await expect(tagsPanel).toBeHidden();
+
+    // 1b. Bulk Tag Matching Series modal + Axe WCAG 2.2 AA
+    await page.getByRole('button', { name: 'Tag Matching' }).click();
+    const bulkDialog = page.getByRole('dialog', { name: 'Bulk Tag Matching Series' });
+    await expect(bulkDialog).toBeVisible();
+    const bulkA11y = await new AxeBuilder({ page })
+      .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'])
+      .options({ rules: { 'target-size': { enabled: true } } })
+      .analyze();
+    expect(bulkA11y.violations).toEqual([]);
+
+    await bulkDialog.getByLabel('Add tags (comma-separated)').fill('batch-v1');
+    await bulkDialog.getByRole('button', { name: 'Apply Bulk Tags' }).click();
+    await expect(bulkDialog).toBeHidden();
+    await expect(page.getByText(/Bulk tagged 2\/2 series \(series v4\)\./)).toBeVisible();
+    await expect(
+      page.getByRole('button', {
+        name: /Axial Lung 2\.5mm RUL Spiculated Nodule.*batch-v1/i,
+      }),
+    ).toBeVisible();
 
     // 2. 2-Up Compare view mode + sync toggles + Axe WCAG 2.2 AA
     const compareBtn = page.getByRole('button', { name: 'Compare', exact: true });
