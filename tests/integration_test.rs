@@ -21,8 +21,9 @@ use dicom_lance::deid::DeidConfig;
 use dicom_lance::dicom_ingest::IngestedSeries;
 use dicom_lance::dimse::{
     send_c_echo, send_c_find, send_c_get, send_c_store_part10_batch, serve_dimse_scp,
-    serve_dimse_scp_with_metrics, DimseConfig, DimseError, DIMSE_STATUS_WARNING_SUBOPS_FAILURES,
-    PATIENT_ROOT_QR_FIND_UID, STUDY_ROOT_QR_FIND_UID, STUDY_ROOT_QR_GET_UID,
+    serve_dimse_scp_with_metrics, serve_dimse_scp_with_shutdown, DimseConfig, DimseError,
+    DIMSE_STATUS_WARNING_SUBOPS_FAILURES, PATIENT_ROOT_QR_FIND_UID, STUDY_ROOT_QR_FIND_UID,
+    STUDY_ROOT_QR_GET_UID,
 };
 use dicom_lance::embedding::{BoxFuture, EmbedError, Embedder, HttpEmbedder, LocalMultimodalEmbedder};
 use dicom_lance::export::parse_csv_records_rfc4180;
@@ -4444,4 +4445,247 @@ async fn test_v08_facets_visual_search_provenance_and_legacy_evolution() {
     let evolved_stats = reopened_store.get_stats().await.unwrap();
     assert_eq!(evolved_stats.embedding_provenance.stale_series_count, 0);
     assert_eq!(evolved_stats.embedding_provenance.stale_frames_count, 0);
+}
+
+struct SlowTestEmbedder {
+    inner: LocalMultimodalEmbedder,
+    delay: std::time::Duration,
+}
+
+impl Embedder for SlowTestEmbedder {
+    fn name(&self) -> &'static str {
+        "slow-test-embedder-768"
+    }
+
+    fn embed_text<'a>(&'a self, text: &'a str) -> BoxFuture<'a, Result<Vec<f32>, EmbedError>> {
+        self.inner.embed_text(text)
+    }
+
+    fn embed_frame<'a>(
+        &'a self,
+        frame: &'a FrameRecord,
+        series_text: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<f32>, EmbedError>> {
+        Box::pin(async move {
+            tokio::time::sleep(self.delay).await;
+            self.inner.embed_frame(frame, series_text).await
+        })
+    }
+
+    fn embed_series<'a>(
+        &'a self,
+        series: &'a SeriesRecord,
+        frames: &'a [FrameRecord],
+    ) -> BoxFuture<'a, Result<Vec<f32>, EmbedError>> {
+        self.inner.embed_series(series, frames)
+    }
+}
+
+async fn poll_job_until_terminal(app: &Router, job_id: &str) -> serde_json::Value {
+    for _ in 0..200 {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/jobs/{job_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let json: serde_json::Value =
+            serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let st = json["status"].as_str().unwrap();
+        if matches!(st, "succeeded" | "failed" | "cancelled") {
+            return json;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!("timed out waiting for job {job_id} to reach terminal status");
+}
+
+#[tokio::test]
+async fn test_v08_async_jobs_progress_cancel_and_graceful_shutdown() {
+    let tmp = TempDir::new().unwrap();
+    let metrics = Arc::new(AppMetrics::new());
+    let store = Arc::new(DicomLanceStore::new(tmp.path()));
+    seed_phantoms_into_store(&store).await.unwrap();
+    let app = build_router_with_metrics(store.clone(), None, ServerConfig::default(), metrics.clone());
+
+    // 1. Async re-embed returns 202 Accepted + Location and reaches succeeded
+    let reembed_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/maintenance/reembed?async=true")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{\"batch_size\":32}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reembed_res.status(), StatusCode::ACCEPTED);
+    let loc = reembed_res
+        .headers()
+        .get(header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let queued_job: serde_json::Value = serde_json::from_slice(
+        &reembed_res.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    let job_id = queued_job["id"].as_str().unwrap().to_string();
+    assert_eq!(loc, format!("/api/jobs/{job_id}"));
+
+    let done_reembed = poll_job_until_terminal(&app, &job_id).await;
+    assert_eq!(done_reembed["status"], "succeeded");
+    assert_eq!(done_reembed["progress"]["percent"], 100);
+    assert_eq!(done_reembed["result"]["series_reembedded"], 4);
+
+    // Cancelling already-finished job returns 409 Conflict
+    let conflict_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/jobs/{job_id}/cancel"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(conflict_res.status(), StatusCode::CONFLICT);
+
+    // 2. Async compaction succeeds + Prometheus tracks job metrics
+    let compact_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/maintenance/compact?async=true")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{\"retain_versions\":1}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(compact_res.status(), StatusCode::ACCEPTED);
+    let queued_compact: serde_json::Value = serde_json::from_slice(
+        &compact_res.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    let compact_id = queued_compact["id"].as_str().unwrap();
+    let done_compact = poll_job_until_terminal(&app, compact_id).await;
+    assert_eq!(done_compact["status"], "succeeded");
+
+    let list_res = app
+        .clone()
+        .oneshot(Request::builder().uri("/api/jobs").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(list_res.status(), StatusCode::OK);
+    let list_json: serde_json::Value =
+        serde_json::from_slice(&list_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(list_json["jobs"].as_array().unwrap().len() >= 2);
+
+    // 3. Cooperative cancellation aborts SlowTestEmbedder before committing Lance versions
+    let slow_store = Arc::new(DicomLanceStore::new(tmp.path()).with_embedder(Arc::new(
+        SlowTestEmbedder {
+            inner: LocalMultimodalEmbedder,
+            delay: std::time::Duration::from_millis(25),
+        },
+    )));
+    let before_cancel_stats = slow_store.get_stats().await.unwrap();
+    let slow_app = build_router_with_metrics(
+        slow_store.clone(),
+        None,
+        ServerConfig::default(),
+        metrics.clone(),
+    );
+
+    let slow_start = slow_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/maintenance/reembed?async=true")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{\"batch_size\":4}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(slow_start.status(), StatusCode::ACCEPTED);
+    let slow_job: serde_json::Value = serde_json::from_slice(
+        &slow_start.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    let slow_id = slow_job["id"].as_str().unwrap().to_string();
+
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    let cancel_res = slow_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/jobs/{slow_id}/cancel"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cancel_res.status(), StatusCode::OK);
+
+    let cancelled_job = poll_job_until_terminal(&slow_app, &slow_id).await;
+    assert_eq!(cancelled_job["status"], "cancelled");
+
+    let after_cancel_stats = slow_store.get_stats().await.unwrap();
+    assert_eq!(
+        after_cancel_stats.series_dataset.version,
+        before_cancel_stats.series_dataset.version
+    );
+    assert_eq!(
+        after_cancel_stats.frames_dataset.version,
+        before_cancel_stats.frames_dataset.version
+    );
+
+    let prom_res = slow_app
+        .clone()
+        .oneshot(Request::builder().uri("/metrics").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let prom_text = String::from_utf8(
+        prom_res.into_body().collect().await.unwrap().to_bytes().to_vec(),
+    )
+    .unwrap();
+    assert!(prom_text.contains("dicom_lance_jobs_active 0"));
+    assert!(prom_text.contains("dicom_lance_jobs_total{kind=\"reembed\",status=\"succeeded\"} 1"));
+    assert!(prom_text.contains("dicom_lance_jobs_total{kind=\"compact\",status=\"succeeded\"} 1"));
+    assert!(prom_text.contains("dicom_lance_jobs_total{kind=\"reembed\",status=\"cancelled\"} 1"));
+
+    // 4. Graceful DIMSE SCP shutdown test
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dimse_addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let dimse_handle = tokio::spawn(serve_dimse_scp_with_shutdown(
+        listener,
+        store,
+        DimseConfig::default(),
+        metrics,
+        shutdown_rx,
+    ));
+
+    let echo_status = send_c_echo(dimse_addr, "TESTSCU", "DICOMLANCE").await.unwrap();
+    assert_eq!(echo_status, 0x0000);
+
+    let _ = shutdown_tx.send(true);
+    let joined = tokio::time::timeout(std::time::Duration::from_secs(3), dimse_handle)
+        .await
+        .expect("DIMSE server exited promptly on shutdown")
+        .unwrap();
+    assert!(joined.is_ok());
 }

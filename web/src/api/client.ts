@@ -239,6 +239,33 @@ export interface ReembedReport {
   duration_ms: number;
 }
 
+export type JobKind = 'reembed' | 'compact';
+export type JobStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled';
+
+export interface JobProgress {
+  phase: string;
+  completed: number;
+  total: number;
+  percent: number | null;
+}
+
+export interface JobRecord {
+  id: string;
+  kind: JobKind;
+  status: JobStatus;
+  created_at_ms: number;
+  started_at_ms: number | null;
+  finished_at_ms: number | null;
+  progress: JobProgress;
+  result: unknown;
+  error: string | null;
+}
+
+export interface JobListResponse {
+  jobs: JobRecord[];
+  active_count: number;
+}
+
 export interface MeasurementSrInput {
   tool: 'Length' | 'Bidirectional' | 'EllipticalROI';
   label: string;
@@ -535,6 +562,65 @@ export async function reembedDatasets(opts?: ReembedOptions): Promise<ReembedRep
     throw new Error(`Re-embedding failed (${res.status}): ${body}`);
   }
   return (await res.json()) as ReembedReport;
+}
+
+export async function startReembedJob(opts?: ReembedOptions): Promise<JobRecord> {
+  const res = await apiFetch('/api/maintenance/reembed?async=true', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(opts ?? {}),
+  });
+  if (!res.ok) {
+    const body = await res.text();
+    throw new Error(`Async re-embedding failed (${res.status}): ${body}`);
+  }
+  return (await res.json()) as JobRecord;
+}
+
+export async function startCompactJob(opts?: {
+  retain_versions?: number;
+  delete_unverified?: boolean;
+  materialize_deletions_threshold?: number;
+}): Promise<JobRecord> {
+  const res = await apiFetch('/api/maintenance/compact?async=true', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(opts ?? {}),
+  });
+  if (!res.ok) {
+    const body = await res.text();
+    throw new Error(`Async compaction failed (${res.status}): ${body}`);
+  }
+  return (await res.json()) as JobRecord;
+}
+
+export async function fetchJobs(limit = 20): Promise<JobListResponse> {
+  const res = await apiFetch(`/api/jobs?limit=${Math.max(1, Math.floor(limit))}`);
+  if (!res.ok) {
+    const body = await res.text();
+    throw new Error(`Fetch jobs failed (${res.status}): ${body}`);
+  }
+  return (await res.json()) as JobListResponse;
+}
+
+export async function fetchJob(jobId: string): Promise<JobRecord> {
+  const res = await apiFetch(`/api/jobs/${encodeURIComponent(jobId)}`);
+  if (!res.ok) {
+    const body = await res.text();
+    throw new Error(`Fetch job failed (${res.status}): ${body}`);
+  }
+  return (await res.json()) as JobRecord;
+}
+
+export async function cancelJob(jobId: string): Promise<JobRecord> {
+  const res = await apiFetch(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, {
+    method: 'POST',
+  });
+  if (!res.ok) {
+    const body = await res.text();
+    throw new Error(`Cancel job failed (${res.status}): ${body}`);
+  }
+  return (await res.json()) as JobRecord;
 }
 
 export function buildCohortExportUrl(opts: CohortExportOptions): string {

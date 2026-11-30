@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use arrow_array::builder::{FixedSizeListBuilder, Float32Builder, StringBuilder};
@@ -120,7 +120,11 @@ pub enum StoreError {
     InvalidInput(String),
     #[error("not found: {0}")]
     NotFound(String),
+    #[error("operation cancelled: {0}")]
+    Cancelled(String),
 }
+
+pub type ProgressCallback = Arc<dyn Fn(&str, usize, usize) + Send + Sync>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StorageRoot {
@@ -3283,18 +3287,50 @@ impl DicomLanceStore {
         })
     }
 
+    fn is_cancelled(cancel: Option<&Arc<AtomicBool>>) -> bool {
+        cancel.is_some_and(|flag| flag.load(Ordering::SeqCst))
+    }
+
+    fn emit_progress(progress: Option<&ProgressCallback>, phase: &str, completed: usize, total: usize) {
+        if let Some(cb) = progress {
+            cb(phase, completed, total);
+        }
+    }
+
     /// Compacts deleted/fragmented Lance files and prunes old versions/unreferenced Blob V2 files.
     pub async fn compact_and_cleanup(
         &self,
         opts: &MaintenanceOptions,
     ) -> Result<MaintenanceReport, StoreError> {
+        self.compact_and_cleanup_with_progress(opts, None, None)
+            .await
+    }
+
+    pub async fn compact_and_cleanup_with_progress(
+        &self,
+        opts: &MaintenanceOptions,
+        progress: Option<ProgressCallback>,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<MaintenanceReport, StoreError> {
+        if Self::is_cancelled(cancel.as_ref()) {
+            return Err(StoreError::Cancelled("compaction cancelled before start".to_string()));
+        }
         let _guard = self.write_lock.lock().await;
+        if Self::is_cancelled(cancel.as_ref()) {
+            return Err(StoreError::Cancelled("compaction cancelled".to_string()));
+        }
+        Self::emit_progress(progress.as_ref(), "compacting_series", 0, 2);
         let series = self
             .maintain_dataset(&self.series_uri(), &self.series_cache, true, opts)
             .await?;
+        if Self::is_cancelled(cancel.as_ref()) {
+            return Err(StoreError::Cancelled("compaction cancelled before frames".to_string()));
+        }
+        Self::emit_progress(progress.as_ref(), "compacting_frames", 1, 2);
         let frames = self
             .maintain_dataset(&self.frames_uri(), &self.frames_cache, false, opts)
             .await?;
+        Self::emit_progress(progress.as_ref(), "completed", 2, 2);
         Ok(MaintenanceReport { series, frames })
     }
 
@@ -3410,13 +3446,34 @@ impl DicomLanceStore {
         &self,
         opts: &ReembedOptions,
     ) -> Result<ReembedReport, StoreError> {
-        Box::pin(self.reembed_datasets_inner(opts)).await
+        self.reembed_datasets_with_progress(opts, None, None).await
+    }
+
+    pub async fn reembed_datasets_with_progress(
+        &self,
+        opts: &ReembedOptions,
+        progress: Option<ProgressCallback>,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<ReembedReport, StoreError> {
+        Box::pin(self.reembed_datasets_inner(opts, progress, cancel)).await
     }
 
     async fn reembed_datasets_inner(
         &self,
         opts: &ReembedOptions,
+        progress: Option<ProgressCallback>,
+        cancel: Option<Arc<AtomicBool>>,
     ) -> Result<ReembedReport, StoreError> {
+        let check_cancel = || -> Result<(), StoreError> {
+            if Self::is_cancelled(cancel.as_ref()) {
+                Err(StoreError::Cancelled("re-embedding cancelled".to_string()))
+            } else {
+                Ok(())
+            }
+        };
+        check_cancel()?;
+        Self::emit_progress(progress.as_ref(), "scanning_datasets", 0, 0);
+
         let started = std::time::Instant::now();
         let target_study = match opts.study_uid.as_deref().map(str::trim).filter(|s| !s.is_empty())
         {
@@ -3601,6 +3658,18 @@ impl DicomLanceStore {
             HashMap::new();
         let mut target_counts_by_series: HashMap<(String, String), usize> = HashMap::new();
 
+        let mut total_work = 0usize;
+        let mut target_series_to_embed = 0usize;
+        for (_, rec, _, existing_model) in &series_entries {
+            if target_study
+                .as_deref()
+                .is_none_or(|t| t == rec.study_instance_uid)
+                && (!opts.only_stale || existing_model.as_deref() != Some(&active_model))
+            {
+                target_series_to_embed += 1;
+            }
+        }
+
         if let Some(frames_ds) = self.open_opt(&self.frames_uri()).await? {
             if frames_ds.count_rows(None).await? > 0 {
                 let has_frame_emb = frames_ds.schema().field("frame_embedding").is_some();
@@ -3747,12 +3816,17 @@ impl DicomLanceStore {
                     }
                 }
 
+                total_work = (target_frames.len() + target_series_to_embed.max(1)).max(1);
+                Self::emit_progress(progress.as_ref(), "embedding_frames", 0, total_work);
+
                 let frames_arc = Arc::new(frames_ds);
                 let mut seen_by_series: HashMap<(String, String), usize> = HashMap::new();
                 for chunk in target_frames.chunks_mut(batch_size) {
+                    check_cancel()?;
                     let row_ids: Vec<u64> = chunk.iter().map(|(rid, _)| *rid).collect();
                     let blobs = frames_arc.take_blobs(&row_ids, "pixel_frame_blob").await?;
                     for ((rid, frame), blob_opt) in chunk.iter_mut().zip(blobs) {
+                        check_cancel()?;
                         if let Some(blob) = blob_opt {
                             frame.pixel_bytes = blob.read().await?.to_vec();
                         }
@@ -3781,7 +3855,14 @@ impl DicomLanceStore {
                             frame.pixel_bytes.shrink_to(0);
                         }
                     }
+                    Self::emit_progress(
+                        progress.as_ref(),
+                        "embedding_frames",
+                        frames_reembedded,
+                        total_work,
+                    );
                 }
+                check_cancel()?;
                 let mut frames_ds = Arc::try_unwrap(frames_arc).map_err(|_| {
                     StoreError::Io(std::io::Error::other(
                         "unexpected outstanding reference to frames dataset",
@@ -3789,6 +3870,12 @@ impl DicomLanceStore {
                 })?;
 
                 if frames_reembedded > 0 {
+                    Self::emit_progress(
+                        progress.as_ref(),
+                        "committing_frames",
+                        frames_reembedded,
+                        total_work,
+                    );
                     Self::replace_embedding_and_model_columns(
                         &mut frames_ds,
                         "frame_embedding",
@@ -3803,9 +3890,13 @@ impl DicomLanceStore {
             }
         }
 
+        if total_work == 0 {
+            total_work = target_series_to_embed.max(1);
+        }
         let mut series_vecs_by_rowid: RowVecModelMap = HashMap::new();
         let mut series_reembedded = 0usize;
         for (rid, rec, existing_emb, existing_model) in &series_entries {
+            check_cancel()?;
             let key = (
                 rec.study_instance_uid.clone(),
                 rec.series_instance_uid.clone(),
@@ -3831,9 +3922,22 @@ impl DicomLanceStore {
             let vec = self.embedder.embed_series(rec, sampled).await?;
             series_vecs_by_rowid.insert(*rid, (vec, Some(active_model.clone())));
             series_reembedded += 1;
+            Self::emit_progress(
+                progress.as_ref(),
+                "embedding_series",
+                frames_reembedded + series_reembedded,
+                total_work,
+            );
         }
 
+        check_cancel()?;
         if series_reembedded > 0 {
+            Self::emit_progress(
+                progress.as_ref(),
+                "committing_series",
+                frames_reembedded + series_reembedded,
+                total_work,
+            );
             Self::replace_embedding_and_model_columns(
                 &mut series_ds,
                 "series_embedding",
@@ -3843,6 +3947,7 @@ impl DicomLanceStore {
             .await?;
             Self::ensure_series_indexes(&mut series_ds, true).await?;
         }
+        Self::emit_progress(progress.as_ref(), "completed", total_work, total_work);
         let series_version = series_ds.version().version;
         *self.series_cache.write().await = Some(Arc::new(series_ds));
 

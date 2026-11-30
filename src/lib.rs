@@ -5,6 +5,7 @@ pub mod dicom_ingest;
 pub mod dimse;
 pub mod embedding;
 pub mod export;
+pub mod jobs;
 pub mod metrics;
 pub mod onnx_embed;
 pub mod part10;

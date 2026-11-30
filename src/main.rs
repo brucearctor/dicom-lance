@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use dicom_lance::api::{parse_cors_origins, ServerConfig};
 use dicom_lance::deid::DeidConfig;
-use dicom_lance::dimse::{serve_dimse_scp_with_metrics, validate_ae_title, DimseConfig};
+use dicom_lance::dimse::{serve_dimse_scp_with_shutdown, validate_ae_title, DimseConfig};
 #[cfg(feature = "onnx")]
 use dicom_lance::embedding::Embedder;
 use dicom_lance::embedding::HttpEmbedder;
@@ -377,11 +377,41 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let store_arc = Arc::new(store);
     let metrics = Arc::new(AppMetrics::new());
-    if let (Some(d_port), Some(ae)) = (dimse_port, validated_ae) {
+    let jobs = Arc::new(dicom_lance::jobs::JobManager::new());
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+    let sig_tx = shutdown_tx.clone();
+    tokio::spawn(async move {
+        let ctrl_c = async {
+            let _ = tokio::signal::ctrl_c().await;
+        };
+        #[cfg(unix)]
+        let terminate = async {
+            if let Ok(mut sig) =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            {
+                sig.recv().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        #[cfg(not(unix))]
+        let terminate = std::future::pending::<()>();
+
+        tokio::select! {
+            _ = ctrl_c => {}
+            _ = terminate => {}
+        }
+        tracing::info!("shutdown signal received; initiating graceful drain");
+        let _ = sig_tx.send(true);
+    });
+
+    let dimse_handle = if let (Some(d_port), Some(ae)) = (dimse_port, validated_ae) {
         let d_addr = SocketAddr::new(dimse_host.unwrap_or(host), d_port);
         let d_listener = tokio::net::TcpListener::bind(d_addr).await?;
         let d_store = Arc::clone(&store_arc);
         let d_metrics = Arc::clone(&metrics);
+        let d_shutdown = shutdown_rx.clone();
         let d_cfg = DimseConfig {
             ae_title: ae.clone(),
             strict_ae_title: dimse_strict_ae,
@@ -394,22 +424,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             strict_ae = dimse_strict_ae,
             "DIMSE C-ECHO/C-STORE/C-FIND/C-GET SCP listening"
         );
-        tokio::spawn(async move {
-            if let Err(err) = serve_dimse_scp_with_metrics(d_listener, d_store, d_cfg, d_metrics).await
+        Some(tokio::spawn(async move {
+            if let Err(err) =
+                serve_dimse_scp_with_shutdown(d_listener, d_store, d_cfg, d_metrics, d_shutdown)
+                    .await
             {
                 tracing::error!(%err, "DIMSE SCP stopped with error");
             }
-        });
-    }
+        }))
+    } else {
+        None
+    };
 
     let addr = SocketAddr::new(host, port);
-    dicom_lance::api::serve_with_config_and_metrics(
+    let serve_res = dicom_lance::api::serve_with_config_metrics_and_shutdown(
         addr,
         store_arc,
         Some(static_dir),
         seed_on_start,
         server_config,
         metrics,
+        jobs,
+        shutdown_rx,
     )
-    .await
+    .await;
+
+    let _ = shutdown_tx.send(true);
+    if let Some(handle) = dimse_handle {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(12), handle).await;
+    }
+    serve_res
 }

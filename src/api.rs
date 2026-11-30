@@ -3,6 +3,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -38,10 +39,11 @@ use crate::export::{
     format_cohort_ndjson, format_frames_cohort_csv, format_series_cohort_csv,
     negotiate_cohort_format, CohortFormat,
 };
+use crate::jobs::{JobCancelError, JobKind, JobManager};
 use crate::metrics::{
     audit_auth_failure, audit_cohort_export, audit_compaction, audit_directory_ingest_blocked,
-    audit_ingest, audit_reembed, audit_study_deleted, classify_http_route, AppMetrics,
-    PROMETHEUS_CONTENT_TYPE,
+    audit_ingest, audit_job_event, audit_reembed, audit_study_deleted, classify_http_route,
+    AppMetrics, PROMETHEUS_CONTENT_TYPE,
 };
 use crate::part10::{
     encode_reconstructed_part10, negotiate_wado_instance_accept, Part10TransferSyntax,
@@ -57,9 +59,9 @@ use crate::render::{
 };
 use crate::sr::{build_tid1500_measurement_sr, MeasurementSrRequest};
 use crate::store::{
-    DicomLanceStore, IngestReport, MaintenanceOptions, ReembedOptions, RenderedFrameBlob,
-    ResolvedFrameHandle, ResolvedInstanceHandle, SearchFilters, SearchMode, StoreError, StoreStats,
-    StudySummary,
+    validate_sql_literal, DicomLanceStore, IngestReport, MaintenanceOptions, ProgressCallback,
+    ReembedOptions, RenderedFrameBlob, ResolvedFrameHandle, ResolvedInstanceHandle, SearchFilters,
+    SearchMode, StoreError, StoreStats, StudySummary,
 };
 
 const WADO_BOUNDARY: &str = "dicom-lance-boundary";
@@ -93,6 +95,7 @@ pub struct AppState {
     pub store: Arc<DicomLanceStore>,
     pub config: Arc<ServerConfig>,
     pub metrics: Arc<AppMetrics>,
+    pub jobs: Arc<JobManager>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -107,6 +110,8 @@ pub enum ApiError {
     NotFound(String),
     #[error("{0}")]
     NotAcceptable(String),
+    #[error("{0}")]
+    Conflict(String),
     #[error("store error: {0}")]
     Store(#[from] StoreError),
     #[error("ingest error: {0}")]
@@ -152,8 +157,10 @@ impl IntoResponse for ApiError {
             ApiError::Forbidden(m) => (StatusCode::FORBIDDEN, m),
             ApiError::NotFound(m) => (StatusCode::NOT_FOUND, m),
             ApiError::NotAcceptable(m) => (StatusCode::NOT_ACCEPTABLE, m),
+            ApiError::Conflict(m) => (StatusCode::CONFLICT, m),
             ApiError::Store(StoreError::NotFound(m)) => (StatusCode::NOT_FOUND, m),
             ApiError::Store(StoreError::InvalidInput(m)) => (StatusCode::BAD_REQUEST, m),
+            ApiError::Store(StoreError::Cancelled(m)) => (StatusCode::CONFLICT, m),
             ApiError::Ingest(IngestError::Invalid(m)) => (StatusCode::BAD_REQUEST, m),
             ApiError::Ingest(IngestError::Parse(e)) => (StatusCode::BAD_REQUEST, e.to_string()),
             ApiError::Ingest(IngestError::PixelDecode(e)) => (StatusCode::BAD_REQUEST, e.to_string()),
@@ -319,6 +326,17 @@ pub struct ReembedRequest {
     pub only_stale: Option<bool>,
 }
 
+#[derive(Debug, Deserialize, Default)]
+pub struct AsyncJobQuery {
+    #[serde(rename = "async")]
+    pub run_async: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct ListJobsQuery {
+    pub limit: Option<usize>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct ApiStatsResponse {
     #[serde(flatten)]
@@ -349,6 +367,22 @@ pub fn build_router_with_metrics(
     config: ServerConfig,
     metrics: Arc<AppMetrics>,
 ) -> Router {
+    build_router_with_metrics_and_jobs(
+        store,
+        static_dir,
+        config,
+        metrics,
+        Arc::new(JobManager::new()),
+    )
+}
+
+pub fn build_router_with_metrics_and_jobs(
+    store: Arc<DicomLanceStore>,
+    static_dir: Option<PathBuf>,
+    config: ServerConfig,
+    metrics: Arc<AppMetrics>,
+    jobs: Arc<JobManager>,
+) -> Router {
     let parsed_origins = parse_cors_origins(&config.cors_origins)
         .expect("CORS origins should be validated at server startup");
     let has_cors_allowlist = !parsed_origins.is_empty();
@@ -357,6 +391,7 @@ pub fn build_router_with_metrics(
         store,
         config: config_arc,
         metrics: Arc::clone(&metrics),
+        jobs,
     };
 
     let protected_router = Router::new()
@@ -371,6 +406,9 @@ pub fn build_router_with_metrics(
         .route("/api/studies/{study}", delete(delete_study))
         .route("/api/maintenance/compact", post(compact_datasets))
         .route("/api/maintenance/reembed", post(reembed_datasets))
+        .route("/api/jobs", get(list_jobs))
+        .route("/api/jobs/{id}", get(get_job))
+        .route("/api/jobs/{id}/cancel", post(cancel_job))
         .route(
             "/api/studies/{study}/series/{series}/frames-manifest",
             get(get_frames_manifest),
@@ -677,8 +715,9 @@ async fn delete_study(
 
 async fn compact_datasets(
     State(state): State<AppState>,
+    Query(job_query): Query<AsyncJobQuery>,
     body: Option<Json<MaintenanceRequest>>,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<Response, ApiError> {
     let defaults = MaintenanceOptions::default();
     let req = body.map(|Json(v)| v).unwrap_or_default();
     let opts = MaintenanceOptions {
@@ -691,6 +730,71 @@ async fn compact_datasets(
             .materialize_deletions_threshold
             .unwrap_or(defaults.materialize_deletions_threshold),
     };
+
+    if job_query.run_async == Some(true) {
+        let (job, cancel) = state.jobs.create_job(JobKind::Compact, "queued");
+        let job_id = job.id.clone();
+        audit_job_event(&job_id, JobKind::Compact.as_str(), "queued", "compact requested");
+
+        let state_bg = state.clone();
+        tokio::spawn(async move {
+            let _active_guard = state_bg.metrics.enter_active_job();
+            if cancel.load(Ordering::SeqCst) {
+                state_bg.jobs.mark_cancelled(&job_id, "cancelled");
+                state_bg
+                    .metrics
+                    .record_job_outcome(JobKind::Compact.as_str(), "cancelled");
+                audit_job_event(&job_id, JobKind::Compact.as_str(), "cancelled", "cancelled while queued");
+                return;
+            }
+            state_bg.jobs.mark_running(&job_id, "compacting_series");
+            let jobs_cb = Arc::clone(&state_bg.jobs);
+            let cb_id = job_id.clone();
+            let progress: ProgressCallback = Arc::new(move |phase, completed, total| {
+                jobs_cb.update_progress(&cb_id, phase, completed, total);
+            });
+
+            match state_bg
+                .store
+                .compact_and_cleanup_with_progress(&opts, Some(progress), Some(cancel))
+                .await
+            {
+                Ok(report) => {
+                    state_bg.metrics.record_compaction();
+                    audit_compaction(
+                        report.series.version,
+                        report.frames.version,
+                        report.series.bytes_removed + report.frames.bytes_removed,
+                    );
+                    let val = serde_json::to_value(&report).unwrap_or(serde_json::Value::Null);
+                    state_bg.jobs.mark_succeeded(&job_id, val);
+                    state_bg
+                        .metrics
+                        .record_job_outcome(JobKind::Compact.as_str(), "succeeded");
+                    audit_job_event(&job_id, JobKind::Compact.as_str(), "succeeded", "compaction finished");
+                }
+                Err(StoreError::Cancelled(msg)) => {
+                    state_bg.jobs.mark_cancelled(&job_id, "cancelled");
+                    state_bg
+                        .metrics
+                        .record_job_outcome(JobKind::Compact.as_str(), "cancelled");
+                    audit_job_event(&job_id, JobKind::Compact.as_str(), "cancelled", &msg);
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    state_bg.jobs.mark_failed(&job_id, msg.clone());
+                    state_bg
+                        .metrics
+                        .record_job_outcome(JobKind::Compact.as_str(), "failed");
+                    audit_job_event(&job_id, JobKind::Compact.as_str(), "failed", &msg);
+                }
+            }
+        });
+
+        let loc = format!("/api/jobs/{}", job.id);
+        return Ok((StatusCode::ACCEPTED, [("location", loc)], Json(job)).into_response());
+    }
+
     let report = state.store.compact_and_cleanup(&opts).await?;
     state.metrics.record_compaction();
     audit_compaction(
@@ -698,13 +802,14 @@ async fn compact_datasets(
         report.frames.version,
         report.series.bytes_removed + report.frames.bytes_removed,
     );
-    Ok(Json(report))
+    Ok(Json(report).into_response())
 }
 
 async fn reembed_datasets(
     State(state): State<AppState>,
+    Query(job_query): Query<AsyncJobQuery>,
     body: Option<Json<ReembedRequest>>,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<Response, ApiError> {
     let defaults = ReembedOptions::default();
     let req = body.map(|Json(v)| v).unwrap_or_default();
     let opts = ReembedOptions {
@@ -712,6 +817,76 @@ async fn reembed_datasets(
         batch_size: req.batch_size.unwrap_or(defaults.batch_size).clamp(1, 256),
         only_stale: req.only_stale.unwrap_or(defaults.only_stale),
     };
+
+    if job_query.run_async == Some(true) {
+        if let Some(raw) = opts.study_uid.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            validate_sql_literal(raw, "study_instance_uid")?;
+        }
+        let (job, cancel) = state.jobs.create_job(JobKind::Reembed, "queued");
+        let job_id = job.id.clone();
+        audit_job_event(&job_id, JobKind::Reembed.as_str(), "queued", "reembed requested");
+
+        let state_bg = state.clone();
+        tokio::spawn(async move {
+            let _active_guard = state_bg.metrics.enter_active_job();
+            if cancel.load(Ordering::SeqCst) {
+                state_bg.jobs.mark_cancelled(&job_id, "cancelled");
+                state_bg
+                    .metrics
+                    .record_job_outcome(JobKind::Reembed.as_str(), "cancelled");
+                audit_job_event(&job_id, JobKind::Reembed.as_str(), "cancelled", "cancelled while queued");
+                return;
+            }
+            state_bg.jobs.mark_running(&job_id, "scanning_datasets");
+            let jobs_cb = Arc::clone(&state_bg.jobs);
+            let cb_id = job_id.clone();
+            let progress: ProgressCallback = Arc::new(move |phase, completed, total| {
+                jobs_cb.update_progress(&cb_id, phase, completed, total);
+            });
+
+            match state_bg
+                .store
+                .reembed_datasets_with_progress(&opts, Some(progress), Some(cancel))
+                .await
+            {
+                Ok(report) => {
+                    state_bg.metrics.record_reembed();
+                    audit_reembed(
+                        &report.embedder,
+                        report.study_uid.as_deref(),
+                        report.series_reembedded,
+                        report.frames_reembedded,
+                        report.duration_ms,
+                    );
+                    let val = serde_json::to_value(&report).unwrap_or(serde_json::Value::Null);
+                    state_bg.jobs.mark_succeeded(&job_id, val);
+                    state_bg
+                        .metrics
+                        .record_job_outcome(JobKind::Reembed.as_str(), "succeeded");
+                    audit_job_event(&job_id, JobKind::Reembed.as_str(), "succeeded", "reembed finished");
+                }
+                Err(StoreError::Cancelled(msg)) => {
+                    state_bg.jobs.mark_cancelled(&job_id, "cancelled");
+                    state_bg
+                        .metrics
+                        .record_job_outcome(JobKind::Reembed.as_str(), "cancelled");
+                    audit_job_event(&job_id, JobKind::Reembed.as_str(), "cancelled", &msg);
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    state_bg.jobs.mark_failed(&job_id, msg.clone());
+                    state_bg
+                        .metrics
+                        .record_job_outcome(JobKind::Reembed.as_str(), "failed");
+                    audit_job_event(&job_id, JobKind::Reembed.as_str(), "failed", &msg);
+                }
+            }
+        });
+
+        let loc = format!("/api/jobs/{}", job.id);
+        return Ok((StatusCode::ACCEPTED, [("location", loc)], Json(job)).into_response());
+    }
+
     let report = state.store.reembed_datasets(&opts).await?;
     state.metrics.record_reembed();
     audit_reembed(
@@ -721,7 +896,56 @@ async fn reembed_datasets(
         report.frames_reembedded,
         report.duration_ms,
     );
-    Ok(Json(report))
+    Ok(Json(report).into_response())
+}
+
+async fn list_jobs(
+    State(state): State<AppState>,
+    Query(query): Query<ListJobsQuery>,
+) -> impl IntoResponse {
+    let jobs = state.jobs.list_jobs(query.limit.unwrap_or(20));
+    Json(serde_json::json!({
+        "jobs": jobs,
+        "active_count": state.jobs.active_count(),
+    }))
+}
+
+async fn get_job(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let job = state
+        .jobs
+        .get_job(&id)
+        .ok_or_else(|| ApiError::NotFound(format!("job not found: {id}")))?;
+    Ok(Json(job))
+}
+
+async fn cancel_job(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    match state.jobs.request_cancel(&id) {
+        Ok(job) => {
+            audit_job_event(
+                &job.id,
+                job.kind.as_str(),
+                job.status.as_str(),
+                "cancellation requested",
+            );
+            if job.status.as_str() == "cancelled" {
+                state
+                    .metrics
+                    .record_job_outcome(job.kind.as_str(), "cancelled");
+            }
+            Ok(Json(job))
+        }
+        Err(JobCancelError::NotFound(id)) => Err(ApiError::NotFound(format!("job not found: {id}"))),
+        Err(JobCancelError::AlreadyFinished(st)) => Err(ApiError::Conflict(format!(
+            "job already finished with status {}",
+            st.as_str()
+        ))),
+    }
 }
 
 async fn search_get(
@@ -1981,6 +2205,31 @@ pub async fn serve_with_config_and_metrics(
     config: ServerConfig,
     metrics: Arc<AppMetrics>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    serve_with_config_metrics_and_shutdown(
+        addr,
+        store,
+        static_dir,
+        seed_on_start,
+        config,
+        metrics,
+        Arc::new(JobManager::new()),
+        rx,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_with_config_metrics_and_shutdown(
+    addr: SocketAddr,
+    store: Arc<DicomLanceStore>,
+    static_dir: Option<PathBuf>,
+    seed_on_start: bool,
+    config: ServerConfig,
+    metrics: Arc<AppMetrics>,
+    jobs: Arc<JobManager>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Result<(), Box<dyn std::error::Error>> {
     parse_cors_origins(&config.cors_origins)?;
     if seed_on_start {
         let stats = store.get_stats().await?;
@@ -2003,10 +2252,31 @@ pub async fn serve_with_config_and_metrics(
         }
     }
 
-    let router = build_router_with_metrics(store, static_dir, config, metrics);
+    let router =
+        build_router_with_metrics_and_jobs(store, static_dir, config, metrics, Arc::clone(&jobs));
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(%addr, "dicom-lance server listening");
-    axum::serve(listener, router).await?;
+    axum::serve(listener, router)
+        .with_graceful_shutdown(async move {
+            let _ = shutdown.wait_for(|v| *v).await;
+            tracing::info!("HTTP server shutdown requested; draining active connections");
+        })
+        .await?;
+
+    let remaining = jobs.active_count();
+    if remaining > 0 {
+        tracing::info!(
+            active_jobs = remaining,
+            "waiting for background maintenance jobs to finish before exit"
+        );
+        let drained = jobs.wait_idle(std::time::Duration::from_secs(15)).await;
+        if !drained {
+            tracing::warn!(
+                active_jobs = jobs.active_count(),
+                "timed out waiting for background maintenance jobs to drain"
+            );
+        }
+    }
     Ok(())
 }
 

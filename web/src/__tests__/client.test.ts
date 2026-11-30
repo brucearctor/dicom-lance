@@ -3,6 +3,7 @@ import {
   buildCohortExportUrl,
   buildSearchUrl,
   buildWadoImageId,
+  cancelJob,
   compactDatasets,
   computeVoiRange,
   createMeasurementSrDicom,
@@ -10,6 +11,8 @@ import {
   deleteStudy,
   downloadCohortExport,
   fetchDatasetVersions,
+  fetchJob,
+  fetchJobs,
   type FrameDescriptor,
   getAuthHeaders,
   getAuthToken,
@@ -19,6 +22,8 @@ import {
   searchByImage,
   type SegmentationMetadata,
   setAuthToken,
+  startCompactJob,
+  startReembedJob,
   stowDicomParts,
   uploadDicomFiles,
 } from '../api/client';
@@ -769,6 +774,76 @@ describe('DICOM Lance API helpers', () => {
     expect(fd.get('modality')).toBe('CT');
     expect(fd.get('limit')).toBe('6');
     expect(new Headers(init.headers).get('Authorization')).toBe('Bearer secret-tok');
+  });
+
+  it('manages async maintenance job lifecycle helpers with Bearer auth', async () => {
+    setAuthToken('job-tok');
+    const mockJob = {
+      id: 'job-000001',
+      kind: 'reembed',
+      status: 'running',
+      created_at_ms: 1,
+      started_at_ms: 2,
+      finished_at_ms: null,
+      progress: { phase: 'embedding_frames', completed: 4, total: 8, percent: 50 },
+      result: null,
+      error: null,
+    };
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(mockJob), {
+          status: 202,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ ...mockJob, id: 'job-000002', kind: 'compact' }), {
+          status: 202,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ jobs: [mockJob], active_count: 1 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(mockJob), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ ...mockJob, status: 'cancelled' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const rJob = await startReembedJob({ only_stale: true, batch_size: 16 });
+    expect(rJob.id).toBe('job-000001');
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/maintenance/reembed?async=true');
+    expect(fetchMock.mock.calls[0][1].body).toBe('{"only_stale":true,"batch_size":16}');
+
+    const cJob = await startCompactJob({ retain_versions: 2 });
+    expect(cJob.id).toBe('job-000002');
+    expect(fetchMock.mock.calls[1][0]).toBe('/api/maintenance/compact?async=true');
+
+    const listed = await fetchJobs(10);
+    expect(listed.active_count).toBe(1);
+    expect(fetchMock.mock.calls[2][0]).toBe('/api/jobs?limit=10');
+
+    const single = await fetchJob('job-000001');
+    expect(single.progress.percent).toBe(50);
+    expect(fetchMock.mock.calls[3][0]).toBe('/api/jobs/job-000001');
+
+    const cancelled = await cancelJob('job-000001');
+    expect(cancelled.status).toBe('cancelled');
+    expect(fetchMock.mock.calls[4][0]).toBe('/api/jobs/job-000001/cancel');
+    expect(fetchMock.mock.calls[4][1].method).toBe('POST');
   });
 
   afterEach(() => {

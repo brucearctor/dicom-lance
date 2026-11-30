@@ -39,12 +39,20 @@ pub fn classify_http_route(path: &str) -> &'static str {
         "/api/search/by-image" => "/api/search/by-image",
         "/api/maintenance/compact" => "/api/maintenance/compact",
         "/api/maintenance/reembed" => "/api/maintenance/reembed",
+        "/api/jobs" => "/api/jobs",
         "/api/ingest/seed-phantoms" => "/api/ingest/seed-phantoms",
         "/api/ingest/upload" => "/api/ingest/upload",
         "/api/ingest/directory" => "/api/ingest/directory",
         "/dicomweb/studies" => "/dicomweb/studies",
         "/dicomweb/series" => "/dicomweb/series",
         "/dicomweb/instances" => "/dicomweb/instances",
+        p if p.starts_with("/api/jobs/") => {
+            if p.ends_with("/cancel") {
+                "/api/jobs/{id}/cancel"
+            } else {
+                "/api/jobs/{id}"
+            }
+        }
         p if p.starts_with("/api/studies/") => {
             if p.ends_with("/frames-manifest") {
                 "/api/studies/{study}/series/{series}/frames-manifest"
@@ -142,6 +150,16 @@ impl Drop for DimseActiveGuard {
     }
 }
 
+pub struct ActiveJobGuard {
+    metrics: Arc<AppMetrics>,
+}
+
+impl Drop for ActiveJobGuard {
+    fn drop(&mut self) {
+        self.metrics.jobs_active.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 #[derive(Debug)]
 pub struct AppMetrics {
     started_at: Instant,
@@ -155,6 +173,8 @@ pub struct AppMetrics {
     studies_deleted_total: AtomicU64,
     compactions_total: AtomicU64,
     reembeds_total: AtomicU64,
+    jobs_active: AtomicI64,
+    jobs_completed: RwLock<BTreeMap<(&'static str, &'static str), u64>>,
     dimse_assoc_accepted_total: AtomicU64,
     dimse_assoc_rejected_total: AtomicU64,
     dimse_assoc_active: AtomicI64,
@@ -182,6 +202,8 @@ impl AppMetrics {
             studies_deleted_total: AtomicU64::new(0),
             compactions_total: AtomicU64::new(0),
             reembeds_total: AtomicU64::new(0),
+            jobs_active: AtomicI64::new(0),
+            jobs_completed: RwLock::new(BTreeMap::new()),
             dimse_assoc_accepted_total: AtomicU64::new(0),
             dimse_assoc_rejected_total: AtomicU64::new(0),
             dimse_assoc_active: AtomicI64::new(0),
@@ -236,6 +258,19 @@ impl AppMetrics {
 
     pub fn record_reembed(&self) {
         self.reembeds_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn enter_active_job(self: &Arc<Self>) -> ActiveJobGuard {
+        self.jobs_active.fetch_add(1, Ordering::Relaxed);
+        ActiveJobGuard {
+            metrics: Arc::clone(self),
+        }
+    }
+
+    pub fn record_job_outcome(&self, kind: &'static str, status: &'static str) {
+        if let Ok(mut map) = self.jobs_completed.write() {
+            *map.entry((kind, status)).or_insert(0) += 1;
+        }
     }
 
     pub fn record_dimse_rejected(&self) {
@@ -405,6 +440,31 @@ impl AppMetrics {
             "dicom_lance_reembeds_total {}",
             self.reembeds_total.load(Ordering::Relaxed)
         );
+
+        let _ = writeln!(
+            out,
+            "# HELP dicom_lance_jobs_active Currently running or queued async maintenance jobs."
+        );
+        let _ = writeln!(out, "# TYPE dicom_lance_jobs_active gauge");
+        let _ = writeln!(
+            out,
+            "dicom_lance_jobs_active {}",
+            self.jobs_active.load(Ordering::Relaxed).max(0)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP dicom_lance_jobs_total Total async maintenance jobs completed by kind and outcome."
+        );
+        let _ = writeln!(out, "# TYPE dicom_lance_jobs_total counter");
+        if let Ok(map) = self.jobs_completed.read() {
+            for ((kind, status), count) in map.iter() {
+                let _ = writeln!(
+                    out,
+                    "dicom_lance_jobs_total{{kind=\"{kind}\",status=\"{status}\"}} {count}"
+                );
+            }
+        }
 
         let _ = writeln!(
             out,
@@ -668,5 +728,17 @@ pub fn audit_reembed(
         frames = frames,
         duration_ms = duration_ms,
         "completed in-place Lance re-embedding without pixel blob rewrite"
+    );
+}
+
+pub fn audit_job_event(job_id: &str, kind: &str, status: &str, detail: &str) {
+    tracing::info!(
+        target: "audit",
+        event = "async_maintenance_job",
+        job_id = %job_id,
+        kind = %kind,
+        status = %status,
+        detail = %detail,
+        "async maintenance job state transition"
     );
 }

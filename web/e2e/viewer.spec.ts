@@ -431,8 +431,59 @@ test.describe('DICOM on Lance Workstation (Hermetic Tier-2 E2E)', () => {
       }),
     );
 
-    await page.route('**/api/maintenance/reembed', (route) =>
+    let jobsList: Array<Record<string, unknown>> = [];
+    await page.route('**/api/jobs?**', (route) =>
       route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          jobs: jobsList,
+          active_count: jobsList.filter((j) => j.status === 'queued' || j.status === 'running')
+            .length,
+        }),
+      }),
+    );
+
+    await page.route('**/api/jobs/job-000001/cancel', (route) => {
+      jobsList = jobsList.map((j) =>
+        j.id === 'job-000001'
+          ? {
+              ...j,
+              status: 'cancelled',
+              progress: { phase: 'cancelled', completed: 1, total: 2, percent: 50 },
+            }
+          : j,
+      );
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify(jobsList[0]),
+      });
+    });
+
+    await page.route('**/api/maintenance/reembed**', (route) => {
+      const url = new URL(route.request().url());
+      if (url.searchParams.get('async') === 'true') {
+        const job = {
+          id: 'job-000001',
+          kind: 'reembed',
+          status: 'running',
+          created_at_ms: 1,
+          started_at_ms: 2,
+          finished_at_ms: null,
+          progress: { phase: 'embedding_frames', completed: 1, total: 2, percent: 50 },
+          result: null,
+          error: null,
+        };
+        jobsList = [job];
+        return route.fulfill({
+          status: 202,
+          contentType: 'application/json',
+          headers: { Location: '/api/jobs/job-000001' },
+          body: JSON.stringify(job),
+        });
+      }
+      return route.fulfill({
         status: 200,
         contentType: 'application/json',
         body: JSON.stringify({
@@ -444,8 +495,8 @@ test.describe('DICOM on Lance Workstation (Hermetic Tier-2 E2E)', () => {
           frames_version: 3,
           duration_ms: 15,
         }),
-      }),
-    );
+      });
+    });
 
     await page.route('**/api/maintenance/compact', (route) =>
       route.fulfill({
@@ -649,12 +700,29 @@ test.describe('DICOM on Lance Workstation (Hermetic Tier-2 E2E)', () => {
       .analyze();
     expect(maintA11y.violations).toEqual([]);
 
-    const reembedReqPromise = page.waitForRequest(
-      (req) => req.url().includes('/api/maintenance/reembed') && req.method() === 'POST',
-    );
     await maintDialog
       .getByRole('checkbox', { name: /Only re-embed stale vectors/i })
       .check();
+
+    // Launch background job -> progress bar renders -> Axe WCAG 2.2 AA check -> cancel
+    await maintDialog.getByRole('button', { name: 'Run in Background' }).click();
+    const jobCard = maintDialog.locator('.job-card').first();
+    await expect(jobCard).toBeVisible();
+    await expect(jobCard.getByRole('progressbar')).toHaveAttribute('value', '50');
+    const jobsA11y = await new AxeBuilder({ page })
+      .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'])
+      .options({ rules: { 'target-size': { enabled: true } } })
+      .analyze();
+    expect(jobsA11y.violations).toEqual([]);
+    await jobCard.getByRole('button', { name: 'Cancel' }).click();
+    await expect(jobCard.getByText('cancelled', { exact: true })).toBeVisible();
+
+    const reembedReqPromise = page.waitForRequest(
+      (req) =>
+        req.url().includes('/api/maintenance/reembed') &&
+        !req.url().includes('async=true') &&
+        req.method() === 'POST',
+    );
     await maintDialog.getByRole('button', { name: 'Re-embed Vectors' }).click();
     const reembedReq = await reembedReqPromise;
     expect(reembedReq.postDataJSON()).toMatchObject({ only_stale: true });

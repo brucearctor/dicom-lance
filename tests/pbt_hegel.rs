@@ -32,6 +32,7 @@ use dicom_lance::export::{
     escape_csv_field, format_cohort_ndjson, format_series_cohort_csv, negotiate_cohort_format,
     parse_csv_row_rfc4180, CohortFormat,
 };
+use dicom_lance::jobs::{JobCancelError, JobKind, JobManager, JobStatus};
 use dicom_lance::metrics::{
     classify_http_route, escape_prom_label_value, AppMetrics, LATENCY_BUCKETS_SECS,
 };
@@ -2236,4 +2237,48 @@ fn pbt_study_date_validation_and_query_image_decoding(tc: TestCase) {
     assert_eq!(decoded.frame.columns, w as i32);
     assert_eq!(decoded.frame.photometric_interpretation, "MONOCHROME2");
     assert_eq!(decoded.frame.pixel_bytes.len(), (w * h) as usize);
+}
+
+#[hegel::test]
+fn pbt_job_manager_lifecycle_and_route_normalization(tc: TestCase) {
+    let cap = tc.draw(gs::integers::<usize>().min_value(1).max_value(16));
+    let total_created = tc.draw(gs::integers::<usize>().min_value(1).max_value(32));
+    let mgr = JobManager::with_capacity(cap);
+
+    let mut seen_ids = std::collections::HashSet::new();
+    for i in 0..total_created {
+        let kind = if i % 2 == 0 {
+            JobKind::Reembed
+        } else {
+            JobKind::Compact
+        };
+        let (job, _) = mgr.create_job(kind, "queued");
+        assert!(seen_ids.insert(job.id.clone()));
+        assert_eq!(
+            classify_http_route(&format!("/api/jobs/{}", job.id)),
+            "/api/jobs/{id}"
+        );
+        assert_eq!(
+            classify_http_route(&format!("/api/jobs/{}/cancel", job.id)),
+            "/api/jobs/{id}/cancel"
+        );
+        assert!(mgr.list_jobs(cap * 2).len() <= cap);
+
+        if i % 3 == 0 {
+            mgr.mark_running(&job.id, "running");
+            mgr.update_progress(&job.id, "scanning", 0, 0);
+            assert_eq!(mgr.get_job(&job.id).unwrap().progress.percent, None);
+            let done = tc.draw(gs::integers::<usize>().min_value(0).max_value(200));
+            let total = tc.draw(gs::integers::<usize>().min_value(1).max_value(100));
+            mgr.update_progress(&job.id, "working", done, total);
+            let pct = mgr.get_job(&job.id).unwrap().progress.percent.unwrap();
+            assert!(pct <= 100);
+            mgr.mark_succeeded(&job.id, serde_json::json!({ "ok": true }));
+            assert_eq!(
+                mgr.request_cancel(&job.id),
+                Err(JobCancelError::AlreadyFinished(JobStatus::Succeeded))
+            );
+        }
+    }
+    assert!(mgr.list_jobs(cap + 5).len() <= cap);
 }

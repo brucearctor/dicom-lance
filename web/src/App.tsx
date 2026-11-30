@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import {
   apiFetch,
   ApiUnauthorizedError,
+  cancelJob,
   type CohortExportFormat,
   type CohortScope,
   compactDatasets,
@@ -9,9 +10,11 @@ import {
   deleteStudy,
   downloadCohortExport,
   fetchDatasetVersions,
+  fetchJobs,
   fetchStats,
   getAuthToken,
   ingestDirectory,
+  type JobRecord,
   reembedDatasets,
   searchByImage,
   type SearchFacetFilters,
@@ -20,6 +23,8 @@ import {
   seedPhantoms,
   setAuthToken,
   type SimilarFrameHit,
+  startCompactJob,
+  startReembedJob,
   uploadDicomFiles,
   type SeriesSummary,
   type StoreStats,
@@ -124,6 +129,9 @@ export function App() {
   const [reembedOnlyStale, setReembedOnlyStale] = useState(false);
   const [compactRetainVersions, setCompactRetainVersions] = useState('1');
   const [compactDeleteUnverified, setCompactDeleteUnverified] = useState(false);
+  const [jobs, setJobs] = useState<JobRecord[]>([]);
+  const [activeJobCount, setActiveJobCount] = useState(0);
+  const seenTerminalJobIdsRef = useRef<Set<string>>(new Set());
 
   const imageSearchDialogRef = useRef<HTMLDialogElement | null>(null);
   const visualFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -476,6 +484,122 @@ export function App() {
     if (dialog && !dialog.open) {
       dialog.showModal();
     }
+    void fetchJobs(20)
+      .then((res) => {
+        for (const j of res.jobs) {
+          if (j.status === 'succeeded' || j.status === 'failed' || j.status === 'cancelled') {
+            seenTerminalJobIdsRef.current.add(j.id);
+          }
+        }
+        setJobs(res.jobs);
+        setActiveJobCount(res.active_count);
+      })
+      .catch(() => {
+        // Optional background job history may not be present in minimal mocks
+      });
+  };
+
+  useEffect(() => {
+    if (activeJobCount === 0 || authRequired) return;
+    let cancelled = false;
+    const timer = window.setInterval(() => {
+      void fetchJobs(20)
+        .then(async (res) => {
+          if (cancelled) return;
+          setJobs(res.jobs);
+          setActiveJobCount(res.active_count);
+          for (const job of res.jobs) {
+            const isTerminal =
+              job.status === 'succeeded' ||
+              job.status === 'failed' ||
+              job.status === 'cancelled';
+            if (!isTerminal || seenTerminalJobIdsRef.current.has(job.id)) continue;
+            seenTerminalJobIdsRef.current.add(job.id);
+            if (job.status === 'succeeded') {
+              await refreshData(query, modality, searchMode, {
+                bodyPart,
+                studyDateFrom,
+                studyDateTo,
+              });
+              setStatusMessage(`Background ${job.kind} job ${job.id} completed.`);
+            } else if (job.status === 'failed') {
+              setStatusMessage(
+                `Background ${job.kind} job ${job.id} failed: ${job.error ?? 'unknown error'}`,
+              );
+            } else if (job.status === 'cancelled') {
+              setStatusMessage(`Background ${job.kind} job ${job.id} cancelled.`);
+            }
+          }
+        })
+        .catch(() => {
+          // Transient poll failures will retry next tick
+        });
+    }, 400);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [activeJobCount, authRequired, bodyPart, modality, query, refreshData, searchMode, studyDateFrom, studyDateTo]);
+
+  const handleStartAsyncReembed = async () => {
+    setBusy(true);
+    try {
+      const parsedBatch = Number.parseInt(reembedBatchSize.trim(), 10);
+      const batchSize =
+        Number.isFinite(parsedBatch) && parsedBatch >= 1 ? Math.min(256, parsedBatch) : 32;
+      const targetStudy = reembedScope === 'study' ? reembedStudyUid.trim() || null : null;
+      const job = await startReembedJob({
+        ...(targetStudy ? { study_uid: targetStudy } : {}),
+        batch_size: batchSize,
+        only_stale: reembedOnlyStale,
+      });
+      setJobs((prev) => [job, ...prev.filter((existing) => existing.id !== job.id)]);
+      if (job.status === 'queued' || job.status === 'running') {
+        setActiveJobCount((prev) => Math.max(prev, 1));
+      }
+      setStatusMessage(`Started background re-embedding job ${job.id}.`);
+    } catch (err) {
+      handleApiError(err, 'Async re-embedding failed');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleStartAsyncCompact = async () => {
+    setBusy(true);
+    try {
+      const parsedRetain = Number.parseInt(compactRetainVersions.trim(), 10);
+      const retainVersions =
+        Number.isFinite(parsedRetain) && parsedRetain >= 1 ? parsedRetain : 1;
+      const job = await startCompactJob({
+        retain_versions: retainVersions,
+        delete_unverified: compactDeleteUnverified,
+      });
+      setJobs((prev) => [job, ...prev.filter((existing) => existing.id !== job.id)]);
+      if (job.status === 'queued' || job.status === 'running') {
+        setActiveJobCount((prev) => Math.max(prev, 1));
+      }
+      setStatusMessage(`Started background compaction job ${job.id}.`);
+    } catch (err) {
+      handleApiError(err, 'Async compaction failed');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCancelJob = async (jobId: string) => {
+    try {
+      const updated = await cancelJob(jobId);
+      setJobs((prev) => prev.map((j) => (j.id === updated.id ? updated : j)));
+      if (updated.status === 'cancelled') {
+        seenTerminalJobIdsRef.current.add(updated.id);
+        setStatusMessage(`Cancelled job ${updated.id}.`);
+      } else {
+        setStatusMessage(`Cancellation requested for job ${updated.id}.`);
+      }
+    } catch (err) {
+      handleApiError(err, 'Cancel job failed');
+    }
   };
 
   const handleMaintDialogClose = () => {
@@ -653,6 +777,9 @@ export function App() {
             )}
             {stats?.dimse_enabled && stats?.dimse_port && (
               <span className="pill">DIMSE :{stats.dimse_port}</span>
+            )}
+            {activeJobCount > 0 && (
+              <span className="pill pill-warn">Jobs: {activeJobCount} active</span>
             )}
           </div>
         </div>
@@ -1460,6 +1587,14 @@ export function App() {
           </div>
 
           <div className="dialog-actions">
+            <button
+              type="button"
+              className="btn"
+              disabled={busy}
+              onClick={() => void handleStartAsyncReembed()}
+            >
+              Run in Background
+            </button>
             <button type="submit" className="btn btn-primary" disabled={busy}>
               Re-embed Vectors
             </button>
@@ -1513,11 +1648,73 @@ export function App() {
             >
               Close
             </button>
+            <button
+              type="button"
+              className="btn"
+              disabled={busy}
+              onClick={() => void handleStartAsyncCompact()}
+            >
+              Compact in Background
+            </button>
             <button type="submit" className="btn" disabled={busy}>
               Compact Storage
             </button>
           </div>
         </form>
+
+        <section className="maint-section" aria-labelledby="maint-jobs-heading">
+          <h3 id="maint-jobs-heading" className="maint-section-title">
+            Background Jobs
+          </h3>
+          {jobs.length === 0 ? (
+            <p className="study-meta">No background maintenance jobs recorded yet.</p>
+          ) : (
+            <ul className="job-list" aria-label="Maintenance background jobs">
+              {jobs.map((job) => {
+                const isActive = job.status === 'queued' || job.status === 'running';
+                const showProgress = isActive || job.status === 'succeeded';
+                const progressLabel = `${job.progress.phase}${
+                  job.progress.total > 0
+                    ? ` (${job.progress.completed}/${job.progress.total})`
+                    : ''
+                }`;
+                return (
+                  <li key={job.id} className="job-card">
+                    <div className="job-header">
+                      <span className="job-title">
+                        {job.id} · {job.kind}
+                      </span>
+                      <span className={isActive ? 'pill pill-warn' : 'pill'}>{job.status}</span>
+                    </div>
+                    <label htmlFor={`job-progress-${job.id}`} className="job-progress-label">
+                      {progressLabel}
+                    </label>
+                    {showProgress && (
+                      <progress
+                        id={`job-progress-${job.id}`}
+                        className="job-progress"
+                        max={100}
+                        value={job.progress.percent ?? undefined}
+                      />
+                    )}
+                    {isActive && (
+                      <div className="dialog-actions">
+                        <button
+                          type="button"
+                          className="btn btn-danger-outline"
+                          onClick={() => void handleCancelJob(job.id)}
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    )}
+                    {job.error && <p className="study-meta">{job.error}</p>}
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </section>
       </dialog>
     </div>
   );

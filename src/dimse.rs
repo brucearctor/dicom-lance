@@ -2212,6 +2212,17 @@ async fn handle_association(
     }
 }
 
+async fn wait_for_shutdown(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow_and_update() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
 /// Starts an asynchronous DICOM DIMSE-C (`C-ECHO` / `C-STORE` / `C-FIND` / `C-GET`) SCP listener writing to/reading from `DicomLanceStore`.
 pub async fn serve_dimse_scp(
     listener: TcpListener,
@@ -2228,29 +2239,62 @@ pub async fn serve_dimse_scp_with_metrics(
     config: DimseConfig,
     metrics: Arc<AppMetrics>,
 ) -> Result<(), DimseError> {
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    serve_dimse_scp_with_shutdown(listener, store, config, metrics, rx).await
+}
+
+/// Starts an asynchronous DIMSE SCP listener that drains in-flight associations on shutdown signal.
+pub async fn serve_dimse_scp_with_shutdown(
+    listener: TcpListener,
+    store: Arc<DicomLanceStore>,
+    config: DimseConfig,
+    metrics: Arc<AppMetrics>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Result<(), DimseError> {
     let _ = validate_ae_title(&config.ae_title)?;
-    let semaphore = Arc::new(Semaphore::new(config.max_concurrent_associations.max(1)));
+    let max_permits = config.max_concurrent_associations.max(1);
+    let semaphore = Arc::new(Semaphore::new(max_permits));
     let config_arc = Arc::new(config);
 
     loop {
-        let (stream, peer) = listener.accept().await?;
-        let permit = Arc::clone(&semaphore).acquire_owned().await;
-        let Ok(permit) = permit else {
-            return Ok(());
-        };
-        let store_cloned = Arc::clone(&store);
-        let cfg_cloned = (*config_arc).clone();
-        let metrics_cloned = Arc::clone(&metrics);
-
-        tokio::spawn(async move {
-            let _permit = permit;
-            if let Err(err) =
-                handle_association(stream, peer, store_cloned, cfg_cloned, metrics_cloned).await
-            {
-                tracing::debug!(%peer, %err, "DIMSE association ended");
+        tokio::select! {
+            biased;
+            () = wait_for_shutdown(&mut shutdown) => {
+                break;
             }
-        });
+            accept_res = listener.accept() => {
+                let (stream, peer) = accept_res?;
+                let permit = Arc::clone(&semaphore).acquire_owned().await;
+                let Ok(permit) = permit else {
+                    break;
+                };
+                let store_cloned = Arc::clone(&store);
+                let cfg_cloned = (*config_arc).clone();
+                let metrics_cloned = Arc::clone(&metrics);
+
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    if let Err(err) =
+                        handle_association(stream, peer, store_cloned, cfg_cloned, metrics_cloned).await
+                    {
+                        tracing::debug!(%peer, %err, "DIMSE association ended");
+                    }
+                });
+            }
+        }
     }
+
+    tracing::info!("DIMSE SCP shutdown requested; draining active associations");
+    match tokio::time::timeout(
+        Duration::from_secs(10),
+        semaphore.acquire_many(max_permits as u32),
+    )
+    .await
+    {
+        Ok(_) => tracing::info!("DIMSE SCP drained cleanly"),
+        Err(_) => tracing::warn!("DIMSE SCP association drain timed out"),
+    }
+    Ok(())
 }
 
 async fn scu_open_association(

@@ -265,13 +265,27 @@ test.describe('Live Rust + Lance v2.2 + Cornerstone3D WebGL2 E2E', () => {
       timeout: 10_000,
     });
 
-    // 7. Live Lance Maintenance in-place re-embedding without Blob V2 rewrite
+    // 7. Live Lance Maintenance: background job (incremental only_stale) + synchronous full re-embedding
     await page.getByRole('button', { name: 'Maintenance' }).click();
     const maintDialog = page.getByRole('dialog', {
       name: /Lance Maintenance & Embeddings/i,
     });
     await expect(maintDialog).toBeVisible();
     await expect(maintDialog.getByText(/All fresh/)).toBeVisible();
+
+    const onlyStaleCheckbox = maintDialog.getByRole('checkbox', {
+      name: /Only re-embed stale vectors/i,
+    });
+    await onlyStaleCheckbox.check();
+    await maintDialog.getByRole('button', { name: 'Run in Background' }).click();
+    const liveJobCard = maintDialog.locator('.job-card').first();
+    await expect(liveJobCard).toBeVisible();
+    await expect(liveJobCard.getByText('succeeded', { exact: true })).toBeVisible({
+      timeout: 15_000,
+    });
+    await expect(liveJobCard.getByRole('progressbar')).toHaveAttribute('value', '100');
+
+    await onlyStaleCheckbox.uncheck();
     await maintDialog.getByRole('button', { name: 'Re-embed Vectors' }).click();
     await expect(maintDialog).toBeHidden({ timeout: 25_000 });
     await expect(
