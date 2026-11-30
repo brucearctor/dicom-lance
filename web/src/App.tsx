@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   apiFetch,
   ApiUnauthorizedError,
@@ -98,6 +98,7 @@ export function App() {
   const [bodyPart, setBodyPart] = useState('');
   const [studyDateFrom, setStudyDateFrom] = useState('');
   const [studyDateTo, setStudyDateTo] = useState('');
+  const [cohortTag, setCohortTag] = useState('');
   const [pendingSliceIndex, setPendingSliceIndex] = useState<number | null>(null);
   const [statusMessage, setStatusMessage] = useState('Initializing Lance v2.2 catalog...');
   const [busy, setBusy] = useState(false);
@@ -120,6 +121,7 @@ export function App() {
   const [exportVersion, setExportVersion] = useState('');
   const [exportModality, setExportModality] = useState('ALL');
   const [exportStudyUid, setExportStudyUid] = useState('');
+  const [exportTag, setExportTag] = useState('');
   const [exportLimit, setExportLimit] = useState('');
 
   const maintDialogRef = useRef<HTMLDialogElement | null>(null);
@@ -247,6 +249,7 @@ export function App() {
     bodyPart,
     studyDateFrom,
     studyDateTo,
+    tag: cohortTag,
   });
 
   const handleTokenUnlock = async (e: FormEvent<HTMLFormElement>) => {
@@ -677,6 +680,7 @@ export function App() {
         version: parsedVer && Number.isFinite(parsedVer) && parsedVer >= 1 ? parsedVer : null,
         modality: exportModality,
         studyUid: exportStudyUid,
+        tag: exportScope === 'series' ? exportTag : undefined,
         limit: parsedLim && Number.isFinite(parsedLim) && parsedLim >= 1 ? parsedLim : null,
       });
 
@@ -742,6 +746,13 @@ export function App() {
 
   const selectedStudy =
     studies.find((st) => st.study_instance_uid === selectedSeries?.study_instance_uid) ?? null;
+  const allImagingSeries = useMemo(
+    () =>
+      studies
+        .flatMap((st) => st.series)
+        .filter((ser) => ser.frame_count > 0 && ser.modality !== 'SEG'),
+    [studies],
+  );
   const scoreBadgePrefix =
     searchMode === 'bm25' ? 'BM25' : searchMode === 'vector' ? 'Vec' : 'RRF';
   const staleSeriesCount = stats?.embedding_provenance?.stale_series_count ?? 0;
@@ -929,12 +940,35 @@ export function App() {
                       onChange={(e) => setStudyDateTo(e.target.value)}
                     />
                   </div>
+                  <div className="field-group">
+                    <label htmlFor="facet-tag" className="search-label">
+                      Cohort tag
+                    </label>
+                    <input
+                      id="facet-tag"
+                      name="tag"
+                      type="text"
+                      list="available-cohort-tags"
+                      className="text-input"
+                      placeholder="e.g. baseline, lung-rads-4b"
+                      value={cohortTag}
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      onChange={(e) => setCohortTag(e.target.value)}
+                    />
+                    <datalist id="available-cohort-tags">
+                      {(stats?.available_tags ?? []).map((t) => (
+                        <option key={t} value={t} />
+                      ))}
+                    </datalist>
+                  </div>
                   <button type="submit" className="btn btn-primary" disabled={busy}>
                     Apply Filters
                   </button>
                 </div>
               </details>
-              {(query || bodyPart || studyDateFrom || studyDateTo) && (
+              {(query || bodyPart || studyDateFrom || studyDateTo || cohortTag) && (
                 <button
                   type="button"
                   className="btn"
@@ -943,6 +977,7 @@ export function App() {
                     setBodyPart('');
                     setStudyDateFrom('');
                     setStudyDateTo('');
+                    setCohortTag('');
                     void refreshData('', modality, searchMode, {});
                   }}
                 >
@@ -1063,6 +1098,15 @@ export function App() {
                               ? `${ser.frame_count} frames · ${ser.rows}×${ser.columns}`
                               : 'Structured Report'}
                           </span>
+                          {(ser.cohort_tags?.length ?? 0) > 0 && (
+                            <span className="series-tag-row">
+                              {ser.cohort_tags!.map((tag) => (
+                                <span key={tag} className="tag-chip">
+                                  {tag}
+                                </span>
+                              ))}
+                            </span>
+                          )}
                         </div>
                       </button>
                     );
@@ -1077,6 +1121,8 @@ export function App() {
           <DicomWorkspace
             series={selectedSeries}
             siblingSeries={selectedStudy?.series ?? []}
+            allImagingSeries={allImagingSeries}
+            availableTags={stats?.available_tags ?? []}
             onSelectSeries={setSelectedSeries}
             onNavigateToSlice={handleNavigateToSlice}
             requestedSliceIndex={pendingSliceIndex}
@@ -1323,6 +1369,25 @@ export function App() {
               onChange={(e) => setExportStudyUid(e.target.value)}
             />
           </div>
+
+          {exportScope === 'series' && (
+            <div className="field-group">
+              <label htmlFor="export-tag">Cohort tag filter (optional)</label>
+              <input
+                id="export-tag"
+                name="tag"
+                type="text"
+                list="available-cohort-tags"
+                className="text-input"
+                placeholder="All tags"
+                value={exportTag}
+                autoCorrect="off"
+                autoCapitalize="none"
+                spellCheck={false}
+                onChange={(e) => setExportTag(e.target.value)}
+              />
+            </div>
+          )}
 
           <div className="field-group">
             <label htmlFor="export-limit">Max rows (optional)</label>

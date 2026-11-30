@@ -94,6 +94,7 @@ const MOCK_STUDIES = [
         window_width_default: 1500,
         is_volumetric: false,
         sr_text: '',
+        cohort_tags: ['baseline'],
         thumbnail_url: `/api/series/${STUDY_UID}/${CT_SERIES_UID}/thumbnail`,
         score: 4.12,
       },
@@ -120,6 +121,7 @@ const MOCK_STUDIES = [
         window_width_default: 400,
         is_volumetric: false,
         sr_text: 'Assessment: Lung-RADS 4B - Suspicious pulmonary malignancy.',
+        cohort_tags: [],
         thumbnail_url: null,
         score: 3.9,
       },
@@ -129,6 +131,8 @@ const MOCK_STUDIES = [
 
 test.describe('DICOM on Lance Workstation (Hermetic Tier-2 E2E)', () => {
   test.beforeEach(async ({ page }) => {
+    let ctTags = ['baseline'];
+
     await page.route('**/api/stats', (route) =>
       route.fulfill({
         status: 200,
@@ -139,6 +143,7 @@ test.describe('DICOM on Lance Workstation (Hermetic Tier-2 E2E)', () => {
           blob_v2_kind_sample: 'Packed',
           blob_v2_inline_threshold_bytes: 4096,
           available_body_parts: ['CHEST'],
+          available_tags: [...ctTags],
           embedding_provenance: {
             active_embedder: 'local-multimodal-768',
             series_by_model: { unknown: 1, 'local-multimodal-768': 1 },
@@ -166,19 +171,23 @@ test.describe('DICOM on Lance Workstation (Hermetic Tier-2 E2E)', () => {
       }),
     );
 
-    await page.route('**/api/search**', (route) => {
+    await page.route('**/api/studies/*/series/*/tags', async (route) => {
       const url = new URL(route.request().url());
-      const mod = url.searchParams.get('modality');
-      const filtered = mod
-        ? MOCK_STUDIES.map((st) => ({
-            ...st,
-            series: st.series.filter((s) => s.modality === mod),
-          })).filter((st) => st.series.length > 0)
-        : MOCK_STUDIES;
+      const parts = url.pathname.split('/');
+      const studyUid = decodeURIComponent(parts[3] ?? '');
+      const seriesUid = decodeURIComponent(parts[5] ?? '');
+      const body = route.request().postDataJSON() as { tags?: string[] };
+      ctTags = Array.from(
+        new Set((body.tags ?? []).map((t) => t.trim().toLowerCase()).filter(Boolean)),
+      ).sort();
       return route.fulfill({
         status: 200,
         contentType: 'application/json',
-        body: JSON.stringify({ studies: filtered }),
+        body: JSON.stringify({
+          study_instance_uid: studyUid,
+          series_instance_uid: seriesUid,
+          cohort_tags: ctTags,
+        }),
       });
     });
 
@@ -342,7 +351,6 @@ test.describe('DICOM on Lance Workstation (Hermetic Tier-2 E2E)', () => {
       return route.continue();
     });
 
-    await page.unroute('**/api/search**');
     await page.route('**/api/search**', (route) => {
       if (deleted) {
         return route.fulfill({
@@ -353,12 +361,21 @@ test.describe('DICOM on Lance Workstation (Hermetic Tier-2 E2E)', () => {
       }
       const url = new URL(route.request().url());
       const mod = url.searchParams.get('modality');
-      const filtered = mod
-        ? MOCK_STUDIES.map((st) => ({
-            ...st,
-            series: st.series.filter((s) => s.modality === mod),
-          })).filter((st) => st.series.length > 0)
-        : MOCK_STUDIES;
+      const tag = url.searchParams.get('tag')?.trim().toLowerCase();
+      const liveStudies = MOCK_STUDIES.map((st) => ({
+        ...st,
+        series: st.series.map((ser) =>
+          ser.series_instance_uid === CT_SERIES_UID ? { ...ser, cohort_tags: [...ctTags] } : ser,
+        ),
+      }));
+      const filtered = liveStudies
+        .map((st) => ({
+          ...st,
+          series: st.series.filter(
+            (s) => (!mod || s.modality === mod) && (!tag || (s.cohort_tags ?? []).includes(tag)),
+          ),
+        }))
+        .filter((st) => st.series.length > 0);
       return route.fulfill({
         status: 200,
         contentType: 'application/json',
@@ -754,6 +771,152 @@ test.describe('DICOM on Lance Workstation (Hermetic Tier-2 E2E)', () => {
     }));
     expect(storageCounts).toEqual({ local: 0, session: 0 });
 
+    expect(errors).toEqual([]);
+  });
+
+  test('renders Cohort Tags drawer and 2-Up Compare view mode with sync toggles, Axe WCAG 2.2 AA, and Zero Browser Storage', async ({
+    page,
+  }) => {
+    const MR_STUDY_UID = '1.2.826.0.1.3680043.10.5432.2001';
+    const MR_SERIES_UID = '1.2.826.0.1.3680043.10.5432.2001.1';
+    let ctTags2 = ['baseline'];
+    const buildTwoStudies = () => [
+      ...MOCK_STUDIES.map((st) => ({
+        ...st,
+        series: st.series.map((ser) =>
+          ser.series_instance_uid === CT_SERIES_UID ? { ...ser, cohort_tags: [...ctTags2] } : ser,
+        ),
+      })),
+      {
+        study_instance_uid: MR_STUDY_UID,
+        patient_id: 'PAT-NEURO-002',
+        patient_name: 'Chen^Marcus',
+        accession_number: 'ACC-MR-2026-0819',
+        study_date: '20261118',
+        study_description: 'MRI Brain w/o+w/ Contrast - Glioblastoma Surveillance',
+        modalities: ['MR'],
+        max_score: 3.5,
+        series: [
+          {
+            study_instance_uid: MR_STUDY_UID,
+            series_instance_uid: MR_SERIES_UID,
+            patient_id: 'PAT-NEURO-002',
+            patient_name: 'Chen^Marcus',
+            accession_number: 'ACC-MR-2026-0819',
+            study_date: '20261118',
+            study_description: 'MRI Brain w/o+w/ Contrast - Glioblastoma Surveillance',
+            modality: 'MR',
+            body_part_examined: 'BRAIN',
+            series_number: 1,
+            series_description: 'Axial T1+C Frontal Lesion',
+            instance_count: 1,
+            frame_count: 1,
+            rows: 64,
+            columns: 64,
+            spacing_x_mm: 1,
+            spacing_y_mm: 1,
+            spacing_z_mm: 2.5,
+            window_center_default: 420,
+            window_width_default: 850,
+            is_volumetric: false,
+            sr_text: '',
+            cohort_tags: ['neuro-followup'],
+            thumbnail_url: `/api/series/${MR_STUDY_UID}/${MR_SERIES_UID}/thumbnail`,
+            score: 3.5,
+          },
+        ],
+      },
+    ];
+
+    await page.route('**/api/studies/*/series/*/tags', async (route) => {
+      const url = new URL(route.request().url());
+      const parts = url.pathname.split('/');
+      const studyUid = decodeURIComponent(parts[3] ?? '');
+      const seriesUid = decodeURIComponent(parts[5] ?? '');
+      const body = route.request().postDataJSON() as { tags?: string[] };
+      ctTags2 = Array.from(
+        new Set((body.tags ?? []).map((t) => t.trim().toLowerCase()).filter(Boolean)),
+      ).sort();
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          study_instance_uid: studyUid,
+          series_instance_uid: seriesUid,
+          cohort_tags: ctTags2,
+        }),
+      });
+    });
+
+    await page.route('**/api/search**', (route) => {
+      const url = new URL(route.request().url());
+      const tag = url.searchParams.get('tag')?.trim().toLowerCase();
+      const filtered = tag
+        ? buildTwoStudies()
+            .map((st) => ({
+              ...st,
+              series: st.series.filter((s) => (s.cohort_tags ?? []).includes(tag)),
+            }))
+            .filter((st) => st.series.length > 0)
+        : buildTwoStudies();
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ studies: filtered }),
+      });
+    });
+
+    const errors = collectErrors(page);
+    await page.goto('/');
+
+    // 1. Cohort Tags drawer: add tag, remove tag, verify sidebar tag chip, Axe WCAG 2.2 AA
+    const tagsBtn = page.getByRole('button', { name: /Tags \(1\)/i });
+    await expect(tagsBtn).toBeVisible({ timeout: 15_000 });
+    await tagsBtn.click();
+    const tagsPanel = page.getByRole('complementary', { name: 'Cohort Tags' });
+    await expect(tagsPanel).toBeVisible();
+    await tagsPanel.locator('#cohort-tag-input').fill('lung-rads-4b');
+    await tagsPanel.getByRole('button', { name: 'Add Tag' }).click();
+    await expect(tagsPanel.getByText('lung-rads-4b')).toBeVisible();
+
+    const tagsA11y = await new AxeBuilder({ page })
+      .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'])
+      .options({ rules: { 'target-size': { enabled: true } } })
+      .analyze();
+    expect(tagsA11y.violations).toEqual([]);
+
+    await tagsPanel.getByRole('button', { name: 'Remove tag baseline' }).click();
+    await expect(tagsPanel.getByRole('button', { name: 'Remove tag baseline' })).toBeHidden();
+    await tagsPanel.getByRole('button', { name: 'Close' }).click();
+    await expect(tagsPanel).toBeHidden();
+
+    // 2. 2-Up Compare view mode + sync toggles + Axe WCAG 2.2 AA
+    const compareBtn = page.getByRole('button', { name: 'Compare', exact: true });
+    await expect(compareBtn).toBeEnabled({ timeout: 15_000 });
+    await compareBtn.click();
+
+    await expect(page.getByRole('region', { name: '2-Up Comparison Controls' })).toBeVisible();
+    await expect(page.getByRole('region', { name: 'Primary Comparison Viewport' })).toBeVisible();
+    await expect(page.getByRole('region', { name: 'Secondary Comparison Viewport' })).toBeVisible();
+
+    const syncScrollBtn = page.getByRole('button', { name: 'Sync Scroll', exact: true });
+    const syncWlBtn = page.getByRole('button', { name: 'Sync W/L', exact: true });
+    await expect(syncScrollBtn).toHaveAttribute('aria-pressed', 'true');
+    await expect(syncWlBtn).toHaveAttribute('aria-pressed', 'false');
+    await syncWlBtn.click();
+    await expect(syncWlBtn).toHaveAttribute('aria-pressed', 'true');
+
+    const compareA11y = await new AxeBuilder({ page })
+      .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'])
+      .options({ rules: { 'target-size': { enabled: true } } })
+      .analyze();
+    expect(compareA11y.violations).toEqual([]);
+
+    const storageCounts = await page.evaluate(() => ({
+      local: window.localStorage.length,
+      session: window.sessionStorage.length,
+    }));
+    expect(storageCounts).toEqual({ local: 0, session: 0 });
     expect(errors).toEqual([]);
   });
 });

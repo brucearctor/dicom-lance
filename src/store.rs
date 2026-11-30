@@ -34,7 +34,8 @@ use crate::dicom_ingest::IngestedSeries;
 use crate::embedding::{rrf_fuse, EmbedError, Embedder, LocalMultimodalEmbedder};
 use crate::part10::InstanceReconstructionInput;
 use crate::schema::{
-    build_frames_batch, build_series_batch, FrameRecord, SchemaError, SeriesRecord, EMBEDDING_DIM,
+    build_frames_batch, build_series_batch, decode_cohort_tags, encode_cohort_tags, FrameRecord,
+    SchemaError, SeriesRecord, EMBEDDING_DIM,
 };
 use crate::seg::{parse_segmentation_from_dicom_json, SegmentationMetadata, SEGMENTATION_STORAGE_UID};
 
@@ -273,6 +274,8 @@ pub struct SeriesSummary {
     pub window_width_default: f64,
     pub is_volumetric: bool,
     pub sr_text: String,
+    #[serde(default)]
+    pub cohort_tags: Vec<String>,
     pub thumbnail_url: Option<String>,
     pub score: Option<f32>,
 }
@@ -481,6 +484,7 @@ pub struct SearchFilters<'a> {
     pub body_part: Option<&'a str>,
     pub study_date_from: Option<&'a str>,
     pub study_date_to: Option<&'a str>,
+    pub tag: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -496,6 +500,7 @@ pub struct StoreStats {
     pub frames_dataset: DatasetStats,
     pub embedding_provenance: EmbeddingProvenance,
     pub available_body_parts: Vec<String>,
+    pub available_tags: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -640,6 +645,44 @@ pub fn validate_sql_literal(value: &str, field: &str) -> Result<String, StoreErr
         )));
     }
     Ok(value.to_string())
+}
+
+pub const MAX_COHORT_TAGS_PER_SERIES: usize = 32;
+
+/// Validates and normalizes a single cohort tag (`[a-z0-9][a-z0-9._-]{0,47}`).
+pub fn validate_cohort_tag(raw: &str) -> Result<String, StoreError> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed.len() > 48 {
+        return Err(StoreError::InvalidInput(
+            "cohort tag must be between 1 and 48 characters".to_string(),
+        ));
+    }
+    let bytes = trimmed.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric()
+        || !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(StoreError::InvalidInput(format!(
+            "invalid cohort tag {raw:?}: allowed pattern is [a-z0-9][a-z0-9._-]{{0,47}}"
+        )));
+    }
+    Ok(trimmed)
+}
+
+/// Validates, normalizes, deduplicates, and sorts a list of cohort tags (up to 32 per series).
+pub fn normalize_cohort_tags(raw: &[String]) -> Result<Vec<String>, StoreError> {
+    let mut set = BTreeSet::new();
+    for item in raw {
+        let normalized = validate_cohort_tag(item)?;
+        set.insert(normalized);
+        if set.len() > MAX_COHORT_TAGS_PER_SERIES {
+            return Err(StoreError::InvalidInput(format!(
+                "series cannot have more than {MAX_COHORT_TAGS_PER_SERIES} cohort tags"
+            )));
+        }
+    }
+    Ok(set.into_iter().collect())
 }
 
 fn format_blob_kind(kind: BlobKind) -> &'static str {
@@ -789,14 +832,15 @@ impl DicomLanceStore {
         }
     }
 
-    async fn ensure_embedding_model_column(
+    async fn ensure_optional_utf8_column(
         ds: &mut Dataset,
+        col_name: &str,
         anchor_column: &str,
     ) -> Result<(), StoreError> {
-        if ds.schema().field("embedding_model").is_some() {
+        if ds.schema().field(col_name).is_some() {
             return Ok(());
         }
-        let field = ArrowField::new("embedding_model", DataType::Utf8, true);
+        let field = ArrowField::new(col_name, DataType::Utf8, true);
         let output_schema = Arc::new(ArrowSchema::new(vec![field]));
         let mapper_schema = Arc::clone(&output_schema);
         let udf = BatchUDF {
@@ -817,6 +861,14 @@ impl DicomLanceStore {
         Ok(())
     }
 
+    fn series_projection_for(ds: &Dataset) -> Vec<&'static str> {
+        let mut proj = SERIES_PROJECTION.to_vec();
+        if ds.schema().field("cohort_tags").is_some() {
+            proj.push("cohort_tags");
+        }
+        proj
+    }
+
     async fn upsert_dataset(
         &self,
         uri: &str,
@@ -824,12 +876,18 @@ impl DicomLanceStore {
         merge_keys: &[&str],
     ) -> Result<Dataset, StoreError> {
         let uri = uri.to_string();
+        let series_uri = self.series_uri();
         let keys: Vec<String> = merge_keys.iter().map(|s| (*s).to_string()).collect();
         Box::pin(async move {
             match self.open_opt(&uri).await? {
                 Some(mut dataset) => {
                     let anchor = keys.first().map(String::as_str).unwrap_or("study_instance_uid");
-                    Self::ensure_embedding_model_column(&mut dataset, anchor).await?;
+                    Self::ensure_optional_utf8_column(&mut dataset, "embedding_model", anchor)
+                        .await?;
+                    if uri == series_uri {
+                        Self::ensure_optional_utf8_column(&mut dataset, "cohort_tags", anchor)
+                            .await?;
+                    }
 
                     let mut builder = MergeInsertBuilder::try_new(Arc::new(dataset), keys)?;
                     builder
@@ -889,11 +947,13 @@ impl DicomLanceStore {
                 series.series_embedding = Some(emb);
                 series.embedding_model = Some(active_model.clone());
             }
+            if !series.cohort_tags.is_empty() {
+                series.cohort_tags = normalize_cohort_tags(&series.cohort_tags)?;
+            }
             series_records.push(series);
             frame_records.extend(frames);
         }
 
-        let series_batch = build_series_batch(&series_records)?;
         let frames_batch = if !frame_records.is_empty() {
             Some(build_frames_batch(&frame_records)?)
         } else {
@@ -901,6 +961,51 @@ impl DicomLanceStore {
         };
 
         let _guard = self.write_lock.lock().await;
+
+        // Preserve existing cohort_tags on re-ingest unless caller explicitly provided tags.
+        if let Some(existing_ds) = self.open_opt(&self.series_uri()).await? {
+            if existing_ds.schema().field("cohort_tags").is_some()
+                && existing_ds.count_rows(None).await? > 0
+            {
+                let mut tag_scan = existing_ds.scan();
+                tag_scan.project(&[
+                    "study_instance_uid",
+                    "series_instance_uid",
+                    "cohort_tags",
+                ])?;
+                let batches: Vec<RecordBatch> =
+                    tag_scan.try_into_stream().await?.try_collect().await?;
+                let mut existing_tags: HashMap<(String, String), Vec<String>> = HashMap::new();
+                for batch in &batches {
+                    let studies = batch["study_instance_uid"].as_string::<i32>();
+                    let series_uids = batch["series_instance_uid"].as_string::<i32>();
+                    let tags_col = batch["cohort_tags"].as_string::<i32>();
+                    for i in 0..batch.num_rows() {
+                        if !tags_col.is_null(i) {
+                            let decoded = decode_cohort_tags(Some(tags_col.value(i)));
+                            if !decoded.is_empty() {
+                                existing_tags.insert(
+                                    (studies.value(i).to_string(), series_uids.value(i).to_string()),
+                                    decoded,
+                                );
+                            }
+                        }
+                    }
+                }
+                for rec in &mut series_records {
+                    if rec.cohort_tags.is_empty() {
+                        if let Some(prev) = existing_tags.get(&(
+                            rec.study_instance_uid.clone(),
+                            rec.series_instance_uid.clone(),
+                        )) {
+                            rec.cohort_tags = prev.clone();
+                        }
+                    }
+                }
+            }
+        }
+
+        let series_batch = build_series_batch(&series_records)?;
 
         let mut series_ds = self
             .upsert_dataset(
@@ -982,6 +1087,10 @@ impl DicomLanceStore {
             let safe_t = validate_study_date_yyyymmdd(t, "study_date_to")?;
             clauses.push(format!("study_date <= '{safe_t}'"));
         }
+        if let Some(raw_tag) = filters.tag.map(str::trim).filter(|s| !s.is_empty()) {
+            let safe_tag = validate_cohort_tag(raw_tag)?;
+            clauses.push(format!("cohort_tags LIKE '%|{safe_tag}|%'"));
+        }
 
         if clauses.is_empty() {
             Ok(None)
@@ -1019,6 +1128,9 @@ impl DicomLanceStore {
             let wws = batch["window_width_default"].as_primitive::<Float64Type>();
             let is_vols = batch["is_volumetric"].as_boolean();
             let sr_texts = batch["sr_text"].as_string::<i32>();
+            let tags_col = batch
+                .column_by_name("cohort_tags")
+                .map(|c| c.as_string::<i32>());
             let scores = score_column
                 .and_then(|col| batch.column_by_name(col))
                 .map(|c| c.as_primitive::<Float32Type>());
@@ -1032,6 +1144,10 @@ impl DicomLanceStore {
                 } else {
                     None
                 };
+                let cohort_tags = tags_col
+                    .and_then(|col| (!col.is_null(i)).then(|| col.value(i)))
+                    .map(|raw| decode_cohort_tags(Some(raw)))
+                    .unwrap_or_default();
                 let score = scores.map(|s| {
                     let raw = s.value(i);
                     if is_cosine_distance {
@@ -1063,6 +1179,7 @@ impl DicomLanceStore {
                     window_width_default: wws.value(i),
                     is_volumetric: is_vols.value(i),
                     sr_text: sr_texts.value(i).to_string(),
+                    cohort_tags,
                     thumbnail_url,
                     score,
                 });
@@ -1079,7 +1196,7 @@ impl DicomLanceStore {
         limit: usize,
     ) -> Result<Vec<SeriesSummary>, StoreError> {
         let mut scanner = dataset.scan();
-        let mut proj: Vec<&str> = SERIES_PROJECTION.to_vec();
+        let mut proj = Self::series_projection_for(dataset);
         proj.push("_score");
         scanner.project(&proj)?;
         scanner.disable_scoring_autoprojection();
@@ -1109,7 +1226,7 @@ impl DicomLanceStore {
         let q_arr = Float32Array::from(q_vec);
 
         let mut scanner = dataset.scan();
-        let mut proj: Vec<&str> = SERIES_PROJECTION.to_vec();
+        let mut proj = Self::series_projection_for(dataset);
         proj.push("_distance");
         scanner.project(&proj)?;
         scanner.disable_scoring_autoprojection();
@@ -1205,7 +1322,7 @@ impl DicomLanceStore {
         let safe_series = validate_sql_literal(series_uid, "series_instance_uid")?;
 
         let mut scanner = dataset.scan();
-        scanner.project(SERIES_PROJECTION)?;
+        scanner.project(&Self::series_projection_for(&dataset))?;
         scanner.filter(&format!(
             "study_instance_uid = '{safe_study}' AND series_instance_uid = '{safe_series}'"
         ))?;
@@ -1316,7 +1433,7 @@ impl DicomLanceStore {
         }
 
         let mut scanner = dataset.scan();
-        scanner.project(SERIES_PROJECTION)?;
+        scanner.project(&Self::series_projection_for(&dataset))?;
         if !clauses.is_empty() {
             scanner.filter(&clauses.join(" AND "))?;
             scanner.prefilter(true);
@@ -1477,7 +1594,7 @@ impl DicomLanceStore {
                 let mut series_lookup: HashMap<(String, String), SeriesSummary> = HashMap::new();
                 if !in_list.is_empty() {
                     let mut s_scan = series_ds.scan();
-                    s_scan.project(SERIES_PROJECTION)?;
+                    s_scan.project(&Self::series_projection_for(&series_ds))?;
                     s_scan.filter(&format!("study_instance_uid IN ({in_list})"))?;
                     let s_batches: Vec<RecordBatch> =
                         s_scan.try_into_stream().await?.try_collect().await?;
@@ -1638,7 +1755,7 @@ impl DicomLanceStore {
                 .collect::<Vec<_>>()
                 .join(",");
             let mut s_scan = series_ds.scan();
-            s_scan.project(SERIES_PROJECTION)?;
+            s_scan.project(&Self::series_projection_for(&series_ds))?;
             if !in_list.is_empty() {
                 s_scan.filter(&format!("study_instance_uid IN ({in_list})"))?;
             }
@@ -1722,13 +1839,21 @@ impl DicomLanceStore {
         }
 
         let filter = Self::build_series_filter(filters)?;
+        if filters
+            .tag
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+            && dataset.schema().field("cohort_tags").is_none()
+        {
+            return Ok(Vec::new());
+        }
         let limit_clamped = limit.max(1);
         let clean_query = query.map(str::trim).filter(|s| !s.is_empty());
 
         let flat = match (clean_query, mode) {
             (None, _) => {
                 let mut scanner = dataset.scan();
-                scanner.project(SERIES_PROJECTION)?;
+                scanner.project(&Self::series_projection_for(&dataset))?;
                 if let Some(clause) = filter.as_deref() {
                     scanner.filter(clause)?;
                     scanner.prefilter(true);
@@ -2933,6 +3058,27 @@ impl DicomLanceStore {
             }
         }
 
+        let mut available_tags = Vec::new();
+        if let Some(ds) = &series_ds {
+            if ds.count_rows(None).await? > 0 && ds.schema().field("cohort_tags").is_some() {
+                let mut tag_set = BTreeSet::new();
+                let mut scan = ds.scan();
+                scan.project(&["cohort_tags"])?;
+                let mut stream = scan.try_into_stream().await?;
+                while let Some(batch) = stream.try_next().await? {
+                    let col = batch["cohort_tags"].as_string::<i32>();
+                    for i in 0..batch.num_rows() {
+                        if !col.is_null(i) {
+                            for tag in decode_cohort_tags(Some(col.value(i))) {
+                                tag_set.insert(tag);
+                            }
+                        }
+                    }
+                }
+                available_tags = tag_set.into_iter().collect();
+            }
+        }
+
         let blob_v2_kind_sample = if frames_dataset.exists && frames_dataset.row_count > 0 {
             if let Some(ds_arc) = frames_ds {
                 let blobs = ds_arc
@@ -2965,6 +3111,7 @@ impl DicomLanceStore {
             frames_dataset,
             embedding_provenance,
             available_body_parts,
+            available_tags,
         })
     }
 
@@ -3181,6 +3328,122 @@ impl DicomLanceStore {
                 .await?;
         }
         Ok(())
+    }
+
+    /// Updates persistent cohort tags on a single series without rewriting pixel blobs or embeddings.
+    pub async fn update_series_tags(
+        &self,
+        study_uid: &str,
+        series_uid: &str,
+        raw_tags: &[String],
+    ) -> Result<Vec<String>, StoreError> {
+        let study_uid = study_uid.to_string();
+        let series_uid = series_uid.to_string();
+        let raw_tags = raw_tags.to_vec();
+        Box::pin(self.update_series_tags_inner(&study_uid, &series_uid, &raw_tags)).await
+    }
+
+    async fn update_series_tags_inner(
+        &self,
+        study_uid: &str,
+        series_uid: &str,
+        raw_tags: &[String],
+    ) -> Result<Vec<String>, StoreError> {
+        let safe_study = validate_sql_literal(study_uid, "study_instance_uid")?;
+        let safe_series = validate_sql_literal(series_uid, "series_instance_uid")?;
+        let normalized = normalize_cohort_tags(raw_tags)?;
+
+        let _guard = self.write_lock.lock().await;
+
+        let Some(mut ds) = self.open_opt(&self.series_uri()).await? else {
+            return Err(StoreError::NotFound(format!(
+                "series not found: {safe_study}/{safe_series}"
+            )));
+        };
+
+        Self::ensure_optional_utf8_column(&mut ds, "cohort_tags", "study_instance_uid").await?;
+
+        let mut scan = ds.scan();
+        scan.project(&["study_instance_uid", "series_instance_uid", "cohort_tags"])?;
+        let batches: Vec<RecordBatch> = scan.try_into_stream().await?.try_collect().await?;
+        let mut by_key: HashMap<(String, String), Option<String>> = HashMap::new();
+        for batch in &batches {
+            let studies = batch["study_instance_uid"].as_string::<i32>();
+            let series_uids = batch["series_instance_uid"].as_string::<i32>();
+            let tags_col = batch["cohort_tags"].as_string::<i32>();
+            for i in 0..batch.num_rows() {
+                let val = if tags_col.is_null(i) {
+                    None
+                } else {
+                    let trimmed = tags_col.value(i).trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    }
+                };
+                by_key.insert(
+                    (studies.value(i).to_string(), series_uids.value(i).to_string()),
+                    val,
+                );
+            }
+        }
+
+        let target_key = (safe_study.clone(), safe_series.clone());
+        if !by_key.contains_key(&target_key) {
+            return Err(StoreError::NotFound(format!(
+                "series not found: {safe_study}/{safe_series}"
+            )));
+        }
+
+        let encoded = encode_cohort_tags(&normalized);
+        by_key.insert(
+            target_key,
+            if encoded.is_empty() {
+                None
+            } else {
+                Some(encoded)
+            },
+        );
+
+        ds.drop_columns(&["cohort_tags"]).await?;
+        let field = ArrowField::new("cohort_tags", DataType::Utf8, true);
+        let output_schema = Arc::new(ArrowSchema::new(vec![field]));
+        let mapper_schema = Arc::clone(&output_schema);
+        let map_arc = Arc::new(by_key);
+        let udf = BatchUDF {
+            mapper: Box::new(move |batch: &RecordBatch| {
+                let studies = batch["study_instance_uid"].as_string::<i32>();
+                let series_uids = batch["series_instance_uid"].as_string::<i32>();
+                let mut builder = StringBuilder::new();
+                for idx in 0..batch.num_rows() {
+                    let k = (
+                        studies.value(idx).to_string(),
+                        series_uids.value(idx).to_string(),
+                    );
+                    match map_arc.get(&k).and_then(|v| v.as_deref()) {
+                        Some(encoded_val) => builder.append_value(encoded_val),
+                        None => builder.append_null(),
+                    }
+                }
+                RecordBatch::try_new(Arc::clone(&mapper_schema), vec![Arc::new(builder.finish())])
+                    .map_err(lance::Error::from)
+            }),
+            output_schema,
+            result_checkpoint: None,
+        };
+        ds.add_columns(
+            NewColumnTransform::BatchUDF(udf),
+            Some(vec![
+                "study_instance_uid".to_string(),
+                "series_instance_uid".to_string(),
+            ]),
+            None,
+        )
+        .await?;
+
+        *self.series_cache.write().await = Some(Arc::new(ds));
+        Ok(normalized)
     }
 
     /// Deletes all series and frame rows belonging to a study across both Lance datasets.
@@ -3638,6 +3901,7 @@ impl DicomLanceStore {
                     sr_text: sr_texts.value(i).to_string(),
                     searchable_text: searchable,
                     embedding_model: None,
+                    cohort_tags: Vec::new(),
                     series_embedding: None,
                     thumbnail_png: None,
                     updated_at_micros: updated_ats.value(i),

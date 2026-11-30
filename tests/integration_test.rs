@@ -2484,6 +2484,7 @@ async fn streaming_multiframe_wado_rs_matches_individual_frames_byte_for_byte() 
                 thumbnail_png: None,
                 updated_at_micros: 1_764_180_000_000_000,
                 embedding_model: None,
+                cohort_tags: Vec::new(),
             },
             frames: records,
         }])
@@ -2701,6 +2702,7 @@ async fn incremental_multi_batch_ingest_optimizes_indexes_and_preserves_knn() {
                 thumbnail_png: None,
                 updated_at_micros: 1_764_180_000_000_000,
                 embedding_model: None,
+                cohort_tags: Vec::new(),
             },
             frames,
         }
@@ -3760,7 +3762,7 @@ async fn lakehouse_time_travel_versions_and_cohort_export_end_to_end() {
     .unwrap();
     let latest_records = parse_csv_records_rfc4180(&latest_csv);
     assert_eq!(latest_records.len(), 4);
-    assert!(latest_records.iter().skip(1).all(|r| r.len() == 22));
+    assert!(latest_records.iter().skip(1).all(|r| r.len() == 23));
 
     // 4. Time-travel series JSON export at initial_series_ver recovers all 4 series including MR
     let tt_series_res = app
@@ -4688,4 +4690,216 @@ async fn test_v08_async_jobs_progress_cancel_and_graceful_shutdown() {
         .expect("DIMSE server exited promptly on shutdown")
         .unwrap();
     assert!(joined.is_ok());
+}
+
+#[tokio::test]
+async fn test_v08_cohort_tagging_search_export_and_legacy_evolution() {
+    let tmp = TempDir::new().unwrap();
+    let store = Arc::new(DicomLanceStore::new(tmp.path()));
+    seed_phantoms_into_store(&store).await.unwrap();
+    let app = build_router(store.clone(), None);
+
+    // 1. PUT cohort tags on Chest CT series (normalized, sorted, deduplicated)
+    let put_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/studies/{CT_STUDY_UID}/series/{CT_SERIES_UID}/tags"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"tags":["Lung-RADS-4B","baseline","baseline"]}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(put_res.status(), StatusCode::OK);
+    let put_json: serde_json::Value =
+        serde_json::from_slice(&put_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(
+        put_json["cohort_tags"],
+        serde_json::json!(["baseline", "lung-rads-4b"])
+    );
+
+    // Invalid tag rejected (400) and unknown series rejected (404)
+    let bad_tag_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/studies/{CT_STUDY_UID}/series/{CT_SERIES_UID}/tags"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"tags":["invalid tag!"]}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_tag_res.status(), StatusCode::BAD_REQUEST);
+
+    let missing_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/studies/{CT_STUDY_UID}/series/1.2.3.9999/tags"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"tags":["baseline"]}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_res.status(), StatusCode::NOT_FOUND);
+
+    // 2. /api/stats exposes sorted unique available_tags
+    let stats_res = app
+        .clone()
+        .oneshot(Request::builder().uri("/api/stats").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(stats_res.status(), StatusCode::OK);
+    let stats_json: serde_json::Value =
+        serde_json::from_slice(&stats_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(
+        stats_json["available_tags"],
+        serde_json::json!(["baseline", "lung-rads-4b"])
+    );
+
+    // 3. /api/search?tag=... matches exact token only (no partial prefix false positives)
+    let exact_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/search?tag=LUNG-RADS-4B")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(exact_res.status(), StatusCode::OK);
+    let exact_json: serde_json::Value =
+        serde_json::from_slice(&exact_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let studies = exact_json["studies"].as_array().unwrap();
+    assert_eq!(studies.len(), 1);
+    assert_eq!(studies[0]["study_instance_uid"], CT_STUDY_UID);
+    assert_eq!(
+        studies[0]["series"][0]["cohort_tags"],
+        serde_json::json!(["baseline", "lung-rads-4b"])
+    );
+
+    let prefix_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/search?tag=lung")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(prefix_res.status(), StatusCode::OK);
+    let prefix_json: serde_json::Value =
+        serde_json::from_slice(&prefix_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(prefix_json["studies"].as_array().unwrap().is_empty());
+
+    // 4. Cohort export (/api/export/series?tag=...) includes cohort_tags in CSV & JSON
+    let csv_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/export/series?tag=baseline&format=csv")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(csv_res.status(), StatusCode::OK);
+    let csv_text = String::from_utf8(
+        csv_res.into_body().collect().await.unwrap().to_bytes().to_vec(),
+    )
+    .unwrap();
+    let records = parse_csv_records_rfc4180(&csv_text);
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0].len(), 23);
+    assert_eq!(records[0][22], "cohort_tags");
+    assert_eq!(records[1][22], "baseline;lung-rads-4b");
+
+    let json_export_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/export/series?tag=lung-rads-4b&format=json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(json_export_res.status(), StatusCode::OK);
+    let exported_rows: serde_json::Value = serde_json::from_slice(
+        &json_export_res.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(exported_rows.as_array().unwrap().len(), 1);
+    assert_eq!(
+        exported_rows[0]["cohort_tags"],
+        serde_json::json!(["baseline", "lung-rads-4b"])
+    );
+
+    // 5. Re-ingesting DICOM phantoms preserves existing curated cohort_tags
+    seed_phantoms_into_store(&store).await.unwrap();
+    let preserved = store
+        .get_series_summary(CT_STUDY_UID, CT_SERIES_UID)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(preserved.cohort_tags, vec!["baseline", "lung-rads-4b"]);
+
+    // 6. Legacy dataset evolution: drop cohort_tags, verify safe read/search + automatic column restore on PUT
+    drop(app);
+    drop(store);
+    let series_uri = tmp.path().join("lance").join("dicom_series.lance");
+    let mut legacy_series = lance::Dataset::open(series_uri.to_str().unwrap())
+        .await
+        .unwrap();
+    legacy_series.drop_columns(&["cohort_tags"]).await.unwrap();
+
+    let reopened_store = Arc::new(DicomLanceStore::new(tmp.path()));
+    let reopened_app = build_router(reopened_store.clone(), None);
+    let legacy_stats = reopened_store.get_stats().await.unwrap();
+    assert!(legacy_stats.available_tags.is_empty());
+
+    let legacy_search = reopened_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/search?tag=baseline")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(legacy_search.status(), StatusCode::OK);
+    let legacy_search_json: serde_json::Value = serde_json::from_slice(
+        &legacy_search.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert!(legacy_search_json["studies"].as_array().unwrap().is_empty());
+
+    let evolve_put = reopened_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/studies/{MR_STUDY_UID}/series/{MR_SERIES_UID}/tags"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"tags":["neuro-followup"]}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(evolve_put.status(), StatusCode::OK);
+    let mr_summary = reopened_store
+        .get_series_summary(MR_STUDY_UID, MR_SERIES_UID)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(mr_summary.cohort_tags, vec!["neuro-followup"]);
 }

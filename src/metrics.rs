@@ -60,6 +60,8 @@ pub fn classify_http_route(path: &str) -> &'static str {
                 "/api/studies/{study}/series/{series}/segmentations"
             } else if p.ends_with("/measurements/sr") {
                 "/api/studies/{study}/series/{series}/measurements/sr"
+            } else if p.ends_with("/tags") {
+                "/api/studies/{study}/series/{series}/tags"
             } else if p.ends_with("/similar") {
                 "/api/studies/{study}/series/{series}/instances/{sop}/frames/{frame}/similar"
             } else {
@@ -740,5 +742,17 @@ pub fn audit_job_event(job_id: &str, kind: &str, status: &str, detail: &str) {
         status = %status,
         detail = %detail,
         "async maintenance job state transition"
+    );
+}
+
+pub fn audit_series_tags_updated(study_uid: &str, series_uid: &str, tags: &[String]) {
+    tracing::info!(
+        target: "audit",
+        event = "series_tags_updated",
+        study_instance_uid = %study_uid,
+        series_instance_uid = %series_uid,
+        tag_count = tags.len(),
+        tags = %tags.join(","),
+        "updated persistent cohort tags on series"
     );
 }

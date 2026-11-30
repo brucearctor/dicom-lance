@@ -23,6 +23,7 @@ export interface SeriesSummary {
   window_width_default: number;
   is_volumetric: boolean;
   sr_text: string;
+  cohort_tags?: string[];
   thumbnail_url: string | null;
   score: number | null;
 }
@@ -120,6 +121,13 @@ export interface SearchFacetFilters {
   studyDateFrom?: string;
   studyDateTo?: string;
   patientId?: string;
+  tag?: string;
+}
+
+export interface UpdateSeriesTagsResponse {
+  study_instance_uid: string;
+  series_instance_uid: string;
+  cohort_tags: string[];
 }
 
 export interface VisualSearchQueryInfo {
@@ -154,6 +162,7 @@ export interface StoreStats {
   frames_dataset: DatasetStats;
   embedding_provenance?: EmbeddingProvenance;
   available_body_parts?: string[];
+  available_tags?: string[];
 }
 
 export interface IngestReport {
@@ -190,6 +199,7 @@ export interface CohortExportOptions {
   version?: number | null;
   modality?: string;
   studyUid?: string;
+  tag?: string;
   limit?: number | null;
 }
 
@@ -401,6 +411,10 @@ export function buildSearchUrl(
   const patientId = filters?.patientId?.trim() ?? '';
   if (patientId) {
     params.set('patient_id', patientId);
+  }
+  const tag = filters?.tag?.trim().toLowerCase() ?? '';
+  if (tag) {
+    params.set('tag', tag);
   }
   const qs = params.toString();
   return qs ? `/api/search?${qs}` : '/api/search';
@@ -641,6 +655,11 @@ export function buildCohortExportUrl(opts: CohortExportOptions): string {
     params.set('study_uid', trimmedStudyUid);
   }
 
+  const trimmedTag = opts.tag?.trim().toLowerCase() ?? '';
+  if (trimmedTag) {
+    params.set('tag', trimmedTag);
+  }
+
   if (typeof opts.limit === 'number' && Number.isFinite(opts.limit) && opts.limit >= 1) {
     const clamped = Math.min(100_000, Math.floor(opts.limit));
     params.set('limit', String(clamped));
@@ -687,6 +706,26 @@ export async function downloadCohortExport(
   const contentType = res.headers.get('Content-Type') ?? 'application/octet-stream';
   const blob = await res.blob();
   return { blob, filename, datasetVersion, contentType };
+}
+
+export async function updateSeriesTags(
+  studyUid: string,
+  seriesUid: string,
+  tags: string[],
+): Promise<UpdateSeriesTagsResponse> {
+  const res = await apiFetch(
+    `/api/studies/${encodeURIComponent(studyUid)}/series/${encodeURIComponent(seriesUid)}/tags`,
+    {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tags }),
+    },
+  );
+  if (!res.ok) {
+    const body = await res.text();
+    throw new Error(`Update cohort tags failed (${res.status}): ${body}`);
+  }
+  return (await res.json()) as UpdateSeriesTagsResponse;
 }
 
 export async function fetchSeriesMetadata(

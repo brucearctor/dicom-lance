@@ -25,6 +25,7 @@ import {
   startCompactJob,
   startReembedJob,
   stowDicomParts,
+  updateSeriesTags,
   uploadDicomFiles,
 } from '../api/client';
 import {
@@ -72,9 +73,10 @@ describe('DICOM Lance API helpers', () => {
         studyDateFrom: '2026-11-01',
         studyDateTo: '2026-11-30',
         patientId: 'PAT-001',
+        tag: 'Lung-RADS-4B',
       }),
     ).toBe(
-      '/api/search?q=nodule&modality=CT&body_part=CHEST&study_date_from=2026-11-01&study_date_to=2026-11-30&patient_id=PAT-001',
+      '/api/search?q=nodule&modality=CT&body_part=CHEST&study_date_from=2026-11-01&study_date_to=2026-11-30&patient_id=PAT-001&tag=lung-rads-4b',
     );
   });
 
@@ -844,6 +846,38 @@ describe('DICOM Lance API helpers', () => {
     expect(cancelled.status).toBe('cancelled');
     expect(fetchMock.mock.calls[4][0]).toBe('/api/jobs/job-000001/cancel');
     expect(fetchMock.mock.calls[4][1].method).toBe('POST');
+  });
+
+  it('builds tag-filtered cohort export URLs and PUTs series cohort tags', async () => {
+    expect(
+      buildCohortExportUrl({
+        scope: 'series',
+        format: 'csv',
+        tag: 'Baseline',
+      }),
+    ).toBe('/api/export/series?format=csv&tag=baseline');
+
+    setAuthToken('tag-tok');
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          study_instance_uid: '1.2.3',
+          series_instance_uid: '1.2.3.1',
+          cohort_tags: ['baseline', 'lung-rads-4b'],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const res = await updateSeriesTags('1.2.3', '1.2.3.1', ['lung-rads-4b', 'baseline']);
+    expect(res.cohort_tags).toEqual(['baseline', 'lung-rads-4b']);
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/studies/1.2.3/series/1.2.3.1/tags');
+    expect(fetchMock.mock.calls[0][1].method).toBe('PUT');
+    expect(fetchMock.mock.calls[0][1].body).toBe('{"tags":["lung-rads-4b","baseline"]}');
+    expect(new Headers(fetchMock.mock.calls[0][1].headers).get('Authorization')).toBe(
+      'Bearer tag-tok',
+    );
   });
 
   afterEach(() => {

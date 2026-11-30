@@ -1,5 +1,5 @@
 export interface ShortcutContext {
-  viewMode: 'stack' | 'mpr';
+  viewMode: 'stack' | 'mpr' | 'compare';
   isVolumetric: boolean;
   hasSegmentations: boolean;
   hasOpenDrawer: boolean;
@@ -51,10 +51,10 @@ export function resolveWorkstationShortcut(
     return { type: 'closeDrawer' };
   }
 
-  if (key === '[' && ctx.viewMode === 'stack') {
+  if (key === '[' && (ctx.viewMode === 'stack' || ctx.viewMode === 'compare')) {
     return { type: 'sliceDelta', delta: -1 };
   }
-  if (key === ']' && ctx.viewMode === 'stack') {
+  if (key === ']' && (ctx.viewMode === 'stack' || ctx.viewMode === 'compare')) {
     return { type: 'sliceDelta', delta: 1 };
   }
 

@@ -227,6 +227,46 @@ test.describe('Live Rust + Lance v2.2 + Cornerstone3D WebGL2 E2E', () => {
     await page.getByRole('button', { name: 'Clear Search' }).click();
     await expect(page.getByText('Chen^Marcus')).toBeVisible();
 
+    // 5a. Live Persistent Cohort Tagging + reload persistence + 2-Up Compare (Chest CT vs. Brain MRI)
+    await page.getByRole('button', { name: 'Tags', exact: true }).click();
+    const tagsPanel = page.getByRole('complementary', { name: 'Cohort Tags' });
+    await expect(tagsPanel).toBeVisible();
+    await tagsPanel.locator('#cohort-tag-input').fill('lung-rads-4b');
+    await tagsPanel.getByRole('button', { name: 'Add Tag' }).click();
+    await expect(tagsPanel.getByText('lung-rads-4b')).toBeVisible({ timeout: 10_000 });
+    await page.reload();
+    const ctSeriesBtn = page.getByRole('button', {
+      name: /Axial Lung 2\.5mm RUL Spiculated Nodule.*lung-rads-4b/i,
+    });
+    await expect(ctSeriesBtn).toBeVisible({ timeout: 15_000 });
+    await ctSeriesBtn.click();
+    await expect(page.getByRole('button', { name: /Tags \(1\)/i })).toBeVisible({
+      timeout: 10_000,
+    });
+
+    await page.getByText('Date & Body Part Filters').click();
+    await page.getByLabel('Cohort tag', { exact: true }).fill('lung-rads-4b');
+    await page.getByRole('button', { name: 'Apply Filters' }).click();
+    await expect(page.getByText('Rivera^Elena')).toBeVisible();
+    await expect(page.getByText('Chen^Marcus')).toBeHidden();
+    await page.getByRole('button', { name: 'Clear Search' }).click();
+    await expect(page.getByText('Chen^Marcus')).toBeVisible();
+
+    const compareBtn = page.getByRole('button', { name: 'Compare', exact: true });
+    await expect(compareBtn).toBeEnabled({ timeout: 15_000 });
+    await compareBtn.click();
+    await expect(page.getByRole('region', { name: '2-Up Comparison Controls' })).toBeVisible();
+    await expect
+      .poll(
+        async () => {
+          const stats = await sampleCanvasStats(page);
+          return stats.length >= 2 && stats[0].nonBlack > 150 && stats[1].nonBlack > 150;
+        },
+        { timeout: 25_000 },
+      )
+      .toBe(true);
+    await page.getByRole('button', { name: '2D Stack', exact: true }).click();
+
     // 5b. Live Visual Search (Image-to-Archive) modal against POST /api/search/by-image
     await page.getByRole('button', { name: 'Visual Search' }).click();
     const visualDialog = page.getByRole('dialog', {

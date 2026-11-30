@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use arrow_array::builder::{BinaryBuilder, FixedSizeListBuilder, Float32Builder, Float64Builder};
@@ -9,6 +10,30 @@ use lance::blob::{blob_field_with_options, BlobArrayBuilder, BlobFieldOptions};
 use serde::{Deserialize, Serialize};
 
 pub const EMBEDDING_DIM: i32 = 768;
+
+/// Encodes normalized cohort tags into a pipe-delimited canonical string (`|tag1|tag2|`), or empty string if none.
+pub fn encode_cohort_tags(tags: &[String]) -> String {
+    if tags.is_empty() {
+        String::new()
+    } else {
+        format!("|{}|", tags.join("|"))
+    }
+}
+
+/// Decodes persisted `cohort_tags` strings (pipe- or comma-delimited) into sorted, deduplicated lowercase tags.
+pub fn decode_cohort_tags(raw: Option<&str>) -> Vec<String> {
+    let Some(text) = raw else {
+        return Vec::new();
+    };
+    let mut set = BTreeSet::new();
+    for part in text.split(['|', ',']) {
+        let trimmed = part.trim().to_ascii_lowercase();
+        if !trimmed.is_empty() {
+            set.insert(trimmed);
+        }
+    }
+    set.into_iter().collect()
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum SchemaError {
@@ -48,6 +73,8 @@ pub struct SeriesRecord {
     pub updated_at_micros: i64,
     #[serde(default)]
     pub embedding_model: Option<String>,
+    #[serde(default)]
+    pub cohort_tags: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -122,6 +149,7 @@ pub fn dicom_series_schema() -> Arc<Schema> {
         Field::new("thumbnail_png", DataType::Binary, true),
         Field::new("updated_at_micros", DataType::Int64, false),
         Field::new("embedding_model", DataType::Utf8, true),
+        Field::new("cohort_tags", DataType::Utf8, true),
     ]))
 }
 
@@ -238,6 +266,17 @@ pub fn build_series_batch(series: &[SeriesRecord]) -> Result<RecordBatch, Schema
     let updated_at = Int64Array::from_iter_values(series.iter().map(|s| s.updated_at_micros));
     let embedding_models =
         StringArray::from_iter(series.iter().map(|s| s.embedding_model.as_deref()));
+    let encoded_tags: Vec<String> = series
+        .iter()
+        .map(|s| encode_cohort_tags(&s.cohort_tags))
+        .collect();
+    let cohort_tags = StringArray::from_iter(encoded_tags.iter().map(|t| {
+        if t.is_empty() {
+            None
+        } else {
+            Some(t.as_str())
+        }
+    }));
 
     Ok(RecordBatch::try_new(
         schema,
@@ -269,6 +308,7 @@ pub fn build_series_batch(series: &[SeriesRecord]) -> Result<RecordBatch, Schema
             Arc::new(thumbnails),
             Arc::new(updated_at),
             Arc::new(embedding_models),
+            Arc::new(cohort_tags),
         ],
     )?)
 }

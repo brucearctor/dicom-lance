@@ -5,7 +5,7 @@ const executablePath = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
 export default defineConfig({
   testDir: './e2e',
   testMatch: 'viewer.spec.ts',
-  timeout: 45_000,
+  timeout: 60_000,
   retries: 0,
   use: {
     baseURL: 'http://127.0.0.1:5273',

@@ -16,7 +16,7 @@ use axum::http::header::{
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use bytes::Bytes;
 use futures::stream;
@@ -42,8 +42,8 @@ use crate::export::{
 use crate::jobs::{JobCancelError, JobKind, JobManager};
 use crate::metrics::{
     audit_auth_failure, audit_cohort_export, audit_compaction, audit_directory_ingest_blocked,
-    audit_ingest, audit_job_event, audit_reembed, audit_study_deleted, classify_http_route,
-    AppMetrics, PROMETHEUS_CONTENT_TYPE,
+    audit_ingest, audit_job_event, audit_reembed, audit_series_tags_updated, audit_study_deleted,
+    classify_http_route, AppMetrics, PROMETHEUS_CONTENT_TYPE,
 };
 use crate::part10::{
     encode_reconstructed_part10, negotiate_wado_instance_accept, Part10TransferSyntax,
@@ -59,9 +59,9 @@ use crate::render::{
 };
 use crate::sr::{build_tid1500_measurement_sr, MeasurementSrRequest};
 use crate::store::{
-    validate_sql_literal, DicomLanceStore, IngestReport, MaintenanceOptions, ProgressCallback,
-    ReembedOptions, RenderedFrameBlob, ResolvedFrameHandle, ResolvedInstanceHandle, SearchFilters,
-    SearchMode, StoreError, StoreStats, StudySummary,
+    validate_cohort_tag, validate_sql_literal, DicomLanceStore, IngestReport, MaintenanceOptions,
+    ProgressCallback, ReembedOptions, RenderedFrameBlob, ResolvedFrameHandle,
+    ResolvedInstanceHandle, SearchFilters, SearchMode, StoreError, StoreStats, StudySummary,
 };
 
 const WADO_BOUNDARY: &str = "dicom-lance-boundary";
@@ -276,8 +276,21 @@ pub struct SearchParams {
     pub body_part: Option<String>,
     pub study_date_from: Option<String>,
     pub study_date_to: Option<String>,
+    pub tag: Option<String>,
     pub limit: Option<usize>,
     pub mode: Option<SearchMode>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateSeriesTagsRequest {
+    pub tags: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct UpdateSeriesTagsResponse {
+    pub study_instance_uid: String,
+    pub series_instance_uid: String,
+    pub cohort_tags: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -422,6 +435,10 @@ pub fn build_router_with_metrics_and_jobs(
             post(create_measurement_sr),
         )
         .route(
+            "/api/studies/{study}/series/{series}/tags",
+            put(update_series_tags),
+        )
+        .route(
             "/api/studies/{study}/series/{series}/instances/{sop}/frames/{frame}/similar",
             get(similar_frames),
         )
@@ -495,7 +512,13 @@ pub fn build_router_with_metrics_and_jobs(
     let cors = if has_cors_allowlist {
         CorsLayer::new()
             .allow_origin(AllowOrigin::list(parsed_origins))
-            .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
+            .allow_methods([
+                Method::GET,
+                Method::POST,
+                Method::PUT,
+                Method::DELETE,
+                Method::OPTIONS,
+            ])
             .allow_headers([AUTHORIZATION, CONTENT_TYPE, ACCEPT, RANGE])
     } else {
         CorsLayer::new()
@@ -566,6 +589,7 @@ pub struct SeriesExportQuery {
     pub modality: Option<String>,
     pub patient_id: Option<String>,
     pub study_date: Option<String>,
+    pub tag: Option<String>,
     pub limit: Option<usize>,
 }
 
@@ -612,6 +636,10 @@ async fn export_series_cohort(
         .filter(|s| !s.is_empty())
     {
         rows.retain(|r| match_dicom_date_range(date_filter, &r.study_date));
+    }
+    if let Some(tag_raw) = query.tag.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let safe_tag = validate_cohort_tag(tag_raw)?;
+        rows.retain(|r| r.cohort_tags.iter().any(|t| t == &safe_tag));
     }
     if let Some(lim) = query.limit {
         rows.truncate(lim.clamp(1, 100_000));
@@ -948,6 +976,23 @@ async fn cancel_job(
     }
 }
 
+async fn update_series_tags(
+    State(state): State<AppState>,
+    AxumPath((study, series)): AxumPath<(String, String)>,
+    Json(req): Json<UpdateSeriesTagsRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let tags = state
+        .store
+        .update_series_tags(&study, &series, &req.tags)
+        .await?;
+    audit_series_tags_updated(&study, &series, &tags);
+    Ok(Json(UpdateSeriesTagsResponse {
+        study_instance_uid: study,
+        series_instance_uid: series,
+        cohort_tags: tags,
+    }))
+}
+
 async fn search_get(
     State(state): State<AppState>,
     Query(params): Query<SearchParams>,
@@ -959,6 +1004,7 @@ async fn search_get(
         body_part: params.body_part.as_deref(),
         study_date_from: params.study_date_from.as_deref(),
         study_date_to: params.study_date_to.as_deref(),
+        tag: params.tag.as_deref(),
     };
     let studies = state
         .store
@@ -983,6 +1029,7 @@ async fn search_post(
         body_part: params.body_part.as_deref(),
         study_date_from: params.study_date_from.as_deref(),
         study_date_to: params.study_date_to.as_deref(),
+        tag: params.tag.as_deref(),
     };
     let studies = state
         .store

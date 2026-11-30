@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { type FormEvent, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   Enums,
   eventTarget,
@@ -35,7 +35,9 @@ import {
   type SeriesSummary,
   type SimilarFrameHit,
   stowDicomParts,
+  updateSeriesTags,
 } from '../api/client';
+import { getCompareSyncBasis, resolveCompareSliceIndex } from './compareSync';
 import { initCornerstoneOnce, prepareSeriesImageIds, type ToolMode } from './init';
 import {
   collectMeasurementsForSeries,
@@ -56,6 +58,8 @@ import { isEditableEventTarget, resolveWorkstationShortcut } from './workstation
 interface DicomWorkspaceProps {
   series: SeriesSummary | null;
   siblingSeries: SeriesSummary[];
+  allImagingSeries?: SeriesSummary[];
+  availableTags?: string[];
   onSelectSeries: (series: SeriesSummary) => void;
   onNavigateToSlice?: (seriesUid: string, sliceSortIndex: number) => void;
   requestedSliceIndex?: number | null;
@@ -64,7 +68,9 @@ interface DicomWorkspaceProps {
   onCatalogUpdated?: () => Promise<void> | void;
 }
 
-type ViewMode = 'stack' | 'mpr';
+type ViewMode = 'stack' | 'mpr' | 'compare';
+
+const COHORT_TAG_PATTERN = /^[a-z0-9][a-z0-9._-]{0,47}$/;
 
 const TOOL_NAME_BY_MODE: Record<ToolMode, string> = {
   WindowLevel: WindowLevelTool.toolName,
@@ -117,6 +123,8 @@ const EMPTY_SEGMENTATIONS: SegmentationMetadata[] = [];
 export function DicomWorkspace({
   series,
   siblingSeries,
+  allImagingSeries = [],
+  availableTags = [],
   onSelectSeries,
   onNavigateToSlice,
   requestedSliceIndex,
@@ -132,6 +140,11 @@ export function DicomWorkspace({
   const [toolMode, setToolMode] = useState<ToolMode>('WindowLevel');
   const [presetId, setPresetId] = useState<string>('auto');
   const [mipEnabled, setMipEnabled] = useState<boolean>(false);
+  const [compareSeriesUid, setCompareSeriesUid] = useState<string>('');
+  const [syncScroll, setSyncScroll] = useState<boolean>(true);
+  const [syncWl, setSyncWl] = useState<boolean>(false);
+  const [compareFrames, setCompareFrames] = useState<FrameDescriptor[]>(EMPTY_FRAMES);
+  const [compareSliceIndex, setCompareSliceIndex] = useState<number>(0);
   const [seriesData, setSeriesData] = useState<{
     seriesUid: string | null;
     frames: FrameDescriptor[];
@@ -167,10 +180,20 @@ export function DicomWorkspace({
   const [srSaveStatus, setSrSaveStatus] = useState<string | null>(null);
   const [showReports, setShowReports] = useState<boolean>(false);
   const [reportCopyStatus, setReportCopyStatus] = useState<string | null>(null);
+  const [showTags, setShowTags] = useState<boolean>(false);
+  const [localTags, setLocalTags] = useState<string[]>(() => series?.cohort_tags ?? []);
+  const [tagInput, setTagInput] = useState<string>('');
+  const [tagInteracted, setTagInteracted] = useState<boolean>(false);
+  const [tagsSaving, setTagsSaving] = useState<boolean>(false);
+  const [tagError, setTagError] = useState<string | null>(null);
+  const [tagStatus, setTagStatus] = useState<string | null>(null);
   const [mprFocalPoint, setMprFocalPoint] = useState<[number, number, number] | null>(null);
 
   const toolbarRef = useRef<HTMLDivElement | null>(null);
   const stackElRef = useRef<HTMLDivElement | null>(null);
+  const compareLeftElRef = useRef<HTMLDivElement | null>(null);
+  const compareRightElRef = useRef<HTMLDivElement | null>(null);
+  const tagInputRef = useRef<HTMLInputElement | null>(null);
   const segCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const segMaskCacheRef = useRef<Map<string, Uint8Array>>(new Map());
   const axialElRef = useRef<HTMLDivElement | null>(null);
@@ -183,6 +206,43 @@ export function DicomWorkspace({
   const engineRef = useRef<RenderingEngine | null>(null);
   const viewportIdsRef = useRef<string[]>([]);
   const imageIdsRef = useRef<string[]>([]);
+  const compareSyncingRef = useRef<boolean>(false);
+  const syncScrollRef = useRef<boolean>(syncScroll);
+  const syncWlRef = useRef<boolean>(syncWl);
+
+  useEffect(() => {
+    syncScrollRef.current = syncScroll;
+  }, [syncScroll]);
+
+  useEffect(() => {
+    syncWlRef.current = syncWl;
+  }, [syncWl]);
+
+  const compareCandidates = useMemo(
+    () =>
+      allImagingSeries.filter(
+        (s) =>
+          s.frame_count > 0 &&
+          s.modality !== 'SEG' &&
+          s.series_instance_uid !== series?.series_instance_uid,
+      ),
+    [allImagingSeries, series?.series_instance_uid],
+  );
+
+  const compareSeries = useMemo(
+    () =>
+      compareCandidates.find((s) => s.series_instance_uid === compareSeriesUid) ??
+      compareCandidates[0] ??
+      null,
+    [compareCandidates, compareSeriesUid],
+  );
+
+  const activeCompareSeriesUid =
+    viewMode === 'compare' ? (compareSeries?.series_instance_uid ?? '') : '';
+
+  useEffect(() => {
+    setLocalTags(series?.cohort_tags ?? []);
+  }, [series?.series_instance_uid, series?.cohort_tags]);
 
   useEffect(() => {
     if (series && !series.is_volumetric && viewMode === 'mpr') {
@@ -191,12 +251,17 @@ export function DicomWorkspace({
         setToolMode('WindowLevel');
       }
     }
+    if (viewMode === 'compare' && compareCandidates.length === 0) {
+      setViewMode('stack');
+    }
     setPresetId('auto');
     setSeriesData({
       seriesUid: null,
       frames: EMPTY_FRAMES,
       segmentations: EMPTY_SEGMENTATIONS,
     });
+    setCompareFrames(EMPTY_FRAMES);
+    setCompareSliceIndex(0);
     setSliceIndex(0);
     setShowSimilar(false);
     setSimilarHits([]);
@@ -213,11 +278,16 @@ export function DicomWorkspace({
     setSrSaveStatus(null);
     setShowReports(false);
     setReportCopyStatus(null);
+    setShowTags(false);
+    setTagInput('');
+    setTagInteracted(false);
+    setTagError(null);
+    setTagStatus(null);
     setMprFocalPoint(null);
   }, [series?.series_instance_uid]);
 
   useEffect(() => {
-    if (viewMode === 'stack' && toolMode === 'Crosshairs') {
+    if (viewMode !== 'mpr' && toolMode === 'Crosshairs') {
       setToolMode('WindowLevel');
     }
   }, [viewMode, toolMode]);
@@ -352,6 +422,128 @@ export function DicomWorkspace({
           setLoadStatus(
             `2D Stack ready (${imageIds.length} frames from Lance Blob V2)`,
           );
+        } else if (viewMode === 'compare') {
+          if (!compareSeries) {
+            setViewMode('stack');
+            return;
+          }
+          const leftEl = compareLeftElRef.current;
+          const rightEl = compareRightElRef.current;
+          if (!leftEl || !rightEl) return;
+
+          const [cmpMeta, cmpManifest] = await Promise.all([
+            fetchSeriesMetadata(
+              compareSeries.study_instance_uid,
+              compareSeries.series_instance_uid,
+            ),
+            fetchFramesManifest(
+              compareSeries.study_instance_uid,
+              compareSeries.series_instance_uid,
+            ),
+          ]);
+          if (cancelled) return;
+
+          setCompareFrames(cmpManifest);
+          const compareImageIds = prepareSeriesImageIds(
+            window.location.origin,
+            compareSeries.study_instance_uid,
+            compareSeries.series_instance_uid,
+            cmpMeta,
+            cmpManifest,
+          );
+          if (compareImageIds.length === 0) {
+            setLoadError('Comparison series returned zero renderable image IDs.');
+            return;
+          }
+
+          const vpLeft = 'COMPARE_LEFT';
+          const vpRight = 'COMPARE_RIGHT';
+          viewportIdsRef.current = [vpLeft, vpRight];
+
+          engine.setViewports([
+            {
+              viewportId: vpLeft,
+              type: Enums.ViewportType.STACK,
+              element: leftEl,
+              defaultOptions: { background: [0, 0, 0] },
+            },
+            {
+              viewportId: vpRight,
+              type: Enums.ViewportType.STACK,
+              element: rightEl,
+              defaultOptions: { background: [0, 0, 0] },
+            },
+          ]);
+          tg.addViewport(vpLeft, engineId);
+          tg.addViewport(vpRight, engineId);
+          applyActiveTool(toolGroupId, toolMode, 'compare');
+
+          const leftVp = engine.getViewport(vpLeft) as Types.IStackViewport;
+          const rightVp = engine.getViewport(vpRight) as Types.IStackViewport;
+          const initialLeft = Math.min(Math.max(0, sliceIndex), imageIds.length - 1);
+          const initialRight = syncScrollRef.current
+            ? resolveCompareSliceIndex(manifest, initialLeft, cmpManifest)
+            : 0;
+          setSliceIndex(initialLeft);
+          setCompareSliceIndex(initialRight);
+
+          const onLeftNewImage = (evt: Event) => {
+            const detail = (evt as CustomEvent<{ imageIdIndex?: number }>).detail;
+            if (typeof detail?.imageIdIndex !== 'number') return;
+            const nextLeft = detail.imageIdIndex;
+            setSliceIndex(nextLeft);
+            if (!syncScrollRef.current || compareSyncingRef.current) return;
+            const syncedRight = resolveCompareSliceIndex(manifest, nextLeft, cmpManifest);
+            setCompareSliceIndex(syncedRight);
+            compareSyncingRef.current = true;
+            void rightVp.setImageIdIndex(syncedRight).finally(() => {
+              compareSyncingRef.current = false;
+            });
+          };
+
+          const onRightNewImage = (evt: Event) => {
+            const detail = (evt as CustomEvent<{ imageIdIndex?: number }>).detail;
+            if (typeof detail?.imageIdIndex !== 'number') return;
+            const nextRight = detail.imageIdIndex;
+            setCompareSliceIndex(nextRight);
+            if (!syncScrollRef.current || compareSyncingRef.current) return;
+            const syncedLeft = resolveCompareSliceIndex(cmpManifest, nextRight, manifest);
+            setSliceIndex(syncedLeft);
+            compareSyncingRef.current = true;
+            void leftVp.setImageIdIndex(syncedLeft).finally(() => {
+              compareSyncingRef.current = false;
+            });
+          };
+
+          leftEl.addEventListener(Enums.Events.STACK_NEW_IMAGE, onLeftNewImage);
+          rightEl.addEventListener(Enums.Events.STACK_NEW_IMAGE, onRightNewImage);
+          detachMprFocal = () => {
+            leftEl.removeEventListener(Enums.Events.STACK_NEW_IMAGE, onLeftNewImage);
+            rightEl.removeEventListener(Enums.Events.STACK_NEW_IMAGE, onRightNewImage);
+          };
+
+          await Promise.all([
+            leftVp.setStack(imageIds, initialLeft),
+            rightVp.setStack(compareImageIds, initialRight),
+          ]);
+          if (cancelled) return;
+
+          leftVp.setProperties({
+            voiRange: computeVoiRange(
+              activeSeries.window_center_default,
+              activeSeries.window_width_default,
+            ),
+          });
+          rightVp.setProperties({
+            voiRange: computeVoiRange(
+              compareSeries.window_center_default,
+              compareSeries.window_width_default,
+            ),
+          });
+          engine.renderViewports([vpLeft, vpRight]);
+          setLoadStatus(
+            `2-Up Compare ready (${activeSeries.modality} ${imageIds.length} vs ${compareSeries.modality} ${compareImageIds.length} frames)`,
+          );
         } else {
           const axialEl = axialElRef.current;
           const sagittalEl = sagittalElRef.current;
@@ -475,7 +667,7 @@ export function DicomWorkspace({
       engineRef.current = null;
       viewportIdsRef.current = [];
     };
-  }, [series?.series_instance_uid, viewMode, engineId, toolGroupId]);
+  }, [series?.series_instance_uid, viewMode, activeCompareSeriesUid, engineId, toolGroupId]);
 
   useEffect(() => {
     applyActiveTool(toolGroupId, toolMode, viewMode);
@@ -990,6 +1182,7 @@ export function DicomWorkspace({
     if (!series || !activeFrame) return;
     setShowMeasurements(false);
     setShowReports(false);
+    setShowTags(false);
     setShowSimilar(true);
     setSimilarLoading(true);
     setSimilarError(null);
@@ -1013,6 +1206,7 @@ export function DicomWorkspace({
   const handleToggleMeasurements = () => {
     setShowSimilar(false);
     setShowReports(false);
+    setShowTags(false);
     setShowMeasurements((prev) => !prev);
     syncMeasurements();
   };
@@ -1020,8 +1214,89 @@ export function DicomWorkspace({
   const handleToggleReports = () => {
     setShowSimilar(false);
     setShowMeasurements(false);
+    setShowTags(false);
     setReportCopyStatus(null);
     setShowReports((prev) => !prev);
+  };
+
+  const handleToggleTags = () => {
+    setShowSimilar(false);
+    setShowMeasurements(false);
+    setShowReports(false);
+    setTagError(null);
+    setTagStatus(null);
+    setTagInteracted(false);
+    setShowTags((prev) => !prev);
+  };
+
+  const normalizedTagCandidate = tagInput.trim().toLowerCase();
+  const isTagCandidateValid =
+    normalizedTagCandidate.length > 0 && COHORT_TAG_PATTERN.test(normalizedTagCandidate);
+
+  const handleAddTag = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (!series || tagsSaving) return;
+    setTagInteracted(true);
+    if (!isTagCandidateValid) {
+      setTagError(
+        'Enter 1-48 chars starting with [a-z0-9] and using only [a-z0-9._-].',
+      );
+      tagInputRef.current?.focus();
+      return;
+    }
+    if (localTags.includes(normalizedTagCandidate)) {
+      setTagError(null);
+      setTagStatus(`Tag "${normalizedTagCandidate}" is already assigned.`);
+      setTagInput('');
+      setTagInteracted(false);
+      return;
+    }
+    setTagsSaving(true);
+    setTagError(null);
+    setTagStatus(null);
+    try {
+      const nextTags = [...localTags, normalizedTagCandidate];
+      const res = await updateSeriesTags(
+        series.study_instance_uid,
+        series.series_instance_uid,
+        nextTags,
+      );
+      setLocalTags(res.cohort_tags);
+      setTagInput('');
+      setTagInteracted(false);
+      setTagStatus(`Saved ${res.cohort_tags.length} cohort tag(s) to Lance.`);
+      await onCatalogUpdated?.();
+    } catch (err) {
+      setTagError(err instanceof Error ? err.message : 'Failed to save cohort tag');
+    } finally {
+      setTagsSaving(false);
+    }
+  };
+
+  const handleRemoveTag = async (tagToRemove: string) => {
+    if (!series || tagsSaving) return;
+    setTagsSaving(true);
+    setTagError(null);
+    setTagStatus(null);
+    try {
+      const nextTags = localTags.filter((t) => t !== tagToRemove);
+      const res = await updateSeriesTags(
+        series.study_instance_uid,
+        series.series_instance_uid,
+        nextTags,
+      );
+      setLocalTags(res.cohort_tags);
+      setTagStatus(
+        res.cohort_tags.length > 0
+          ? `Removed "${tagToRemove}" (${res.cohort_tags.length} remaining).`
+          : `Removed "${tagToRemove}".`,
+      );
+      await onCatalogUpdated?.();
+    } catch (err) {
+      setTagError(err instanceof Error ? err.message : 'Failed to remove cohort tag');
+    } finally {
+      setTagsSaving(false);
+    }
   };
 
   const handleCopySrReport = async (text: string) => {
@@ -1130,15 +1405,27 @@ export function DicomWorkspace({
       const voiRange = computeVoiRange(wc, ww);
 
       for (const vpId of viewportIdsRef.current) {
+        if (vpId === 'COMPARE_RIGHT' && !syncWlRef.current) {
+          continue;
+        }
         const vp = engineRef.current.getViewport(vpId) as
           | Types.IStackViewport
           | Types.IVolumeViewport
           | undefined;
-        vp?.setProperties({ voiRange });
+        if (vpId === 'COMPARE_RIGHT' && preset.wc === null && compareSeries) {
+          vp?.setProperties({
+            voiRange: computeVoiRange(
+              compareSeries.window_center_default,
+              compareSeries.window_width_default,
+            ),
+          });
+        } else {
+          vp?.setProperties({ voiRange });
+        }
         vp?.render();
       }
     },
-    [activePresets, series],
+    [activePresets, series, compareSeries],
   );
 
   const handleResetView = useCallback(() => {
@@ -1151,7 +1438,14 @@ export function DicomWorkspace({
         | undefined;
       vp?.resetCamera();
       vp?.resetProperties();
-      if (series) {
+      if (vpId === 'COMPARE_RIGHT' && compareSeries) {
+        vp?.setProperties({
+          voiRange: computeVoiRange(
+            compareSeries.window_center_default,
+            compareSeries.window_width_default,
+          ),
+        });
+      } else if (series) {
         vp?.setProperties({
           voiRange: computeVoiRange(
             series.window_center_default,
@@ -1161,17 +1455,40 @@ export function DicomWorkspace({
       }
       vp?.render();
     }
-  }, [series]);
+  }, [series, compareSeries]);
 
-  const handleSliceChange = useCallback(async (nextIdx: number) => {
-    setSliceIndex(nextIdx);
-    const vp = engineRef.current?.getViewport('STACK_AXIAL') as
-      | Types.IStackViewport
-      | undefined;
-    if (vp) {
-      await vp.setImageIdIndex(nextIdx);
-    }
-  }, []);
+  const handleSliceChange = useCallback(
+    async (nextIdx: number) => {
+      setSliceIndex(nextIdx);
+      const primaryVpId = viewMode === 'compare' ? 'COMPARE_LEFT' : 'STACK_AXIAL';
+      const vp = engineRef.current?.getViewport(primaryVpId) as
+        | Types.IStackViewport
+        | undefined;
+      if (viewMode === 'compare' && syncScrollRef.current && compareFrames.length > 0) {
+        const syncedRight = resolveCompareSliceIndex(frames, nextIdx, compareFrames);
+        setCompareSliceIndex(syncedRight);
+        const rightVp = engineRef.current?.getViewport('COMPARE_RIGHT') as
+          | Types.IStackViewport
+          | undefined;
+        compareSyncingRef.current = true;
+        try {
+          if (vp) {
+            await vp.setImageIdIndex(nextIdx);
+          }
+          if (rightVp) {
+            await rightVp.setImageIdIndex(syncedRight);
+          }
+        } finally {
+          compareSyncingRef.current = false;
+        }
+        return;
+      }
+      if (vp) {
+        await vp.setImageIdIndex(nextIdx);
+      }
+    },
+    [viewMode, frames, compareFrames],
+  );
 
   const handleJumpToReportZ = useCallback(
     async (targetZMm: number) => {
@@ -1250,7 +1567,14 @@ export function DicomWorkspace({
       bar.removeEventListener('focusin', onFocusIn);
       bar.removeEventListener('keydown', onKeyDown);
     };
-  }, [viewMode, segmentations.length, srSiblingSeries.length, series?.series_instance_uid]);
+  }, [
+    viewMode,
+    segmentations.length,
+    srSiblingSeries.length,
+    compareCandidates.length,
+    localTags.length,
+    series?.series_instance_uid,
+  ]);
 
   // Global keyboard shortcuts ([ / ] slice scroll, 1-5 presets, R reset, M MPR, S SEG, Escape close drawer)
   useEffect(() => {
@@ -1263,7 +1587,7 @@ export function DicomWorkspace({
           viewMode,
           isVolumetric: Boolean(series?.is_volumetric),
           hasSegmentations: segmentations.length > 0,
-          hasOpenDrawer: showSimilar || showMeasurements || showReports,
+          hasOpenDrawer: showSimilar || showMeasurements || showReports || showTags,
           presetCount: activePresets.length,
         },
       );
@@ -1275,6 +1599,7 @@ export function DicomWorkspace({
           setShowSimilar(false);
           setShowMeasurements(false);
           setShowReports(false);
+          setShowTags(false);
           break;
         case 'sliceDelta': {
           const next = Math.min(Math.max(0, sliceIndex + action.delta), Math.max(0, frames.length - 1));
@@ -1310,6 +1635,7 @@ export function DicomWorkspace({
     showSimilar,
     showMeasurements,
     showReports,
+    showTags,
     activePresets,
     sliceIndex,
     frames.length,
@@ -1384,6 +1710,15 @@ export function DicomWorkspace({
             onClick={() => setViewMode('mpr')}
           >
             3D MPR
+          </button>
+          <button
+            type="button"
+            className="btn"
+            disabled={compareCandidates.length === 0}
+            aria-pressed={viewMode === 'compare'}
+            onClick={() => setViewMode('compare')}
+          >
+            Compare
           </button>
           {viewMode === 'mpr' && (
             <button
@@ -1497,12 +1832,60 @@ export function DicomWorkspace({
               Reports ({srSiblingSeries.length})
             </button>
           )}
+          <button
+            type="button"
+            className="btn"
+            aria-expanded={showTags}
+            onClick={handleToggleTags}
+          >
+            {localTags.length > 0 ? `Tags (${localTags.length})` : 'Tags'}
+          </button>
         </div>
       </div>
 
       {loadError && (
         <div role="alert" className="status-banner">
           {loadError}
+        </div>
+      )}
+
+      {viewMode === 'compare' && compareCandidates.length > 0 && (
+        <div className="compare-bar" role="region" aria-label="2-Up Comparison Controls">
+          <div className="compare-picker-group">
+            <label htmlFor="compare-series-select">Compare with</label>
+            <select
+              id="compare-series-select"
+              name="compare_series"
+              className="compare-select"
+              value={compareSeries?.series_instance_uid ?? ''}
+              onChange={(e) => setCompareSeriesUid(e.target.value)}
+            >
+              {compareCandidates.map((cand) => (
+                <option key={cand.series_instance_uid} value={cand.series_instance_uid}>
+                  [{cand.modality}] {cand.patient_name} · {cand.series_description} (
+                  {cand.frame_count} frames)
+                </option>
+              ))}
+            </select>
+          </div>
+          <div className="compare-toggles-group">
+            <button
+              type="button"
+              className="btn"
+              aria-pressed={syncScroll}
+              onClick={() => setSyncScroll((prev) => !prev)}
+            >
+              Sync Scroll
+            </button>
+            <button
+              type="button"
+              className="btn"
+              aria-pressed={syncWl}
+              onClick={() => setSyncWl((prev) => !prev)}
+            >
+              Sync W/L
+            </button>
+          </div>
         </div>
       )}
 
@@ -1622,6 +2005,45 @@ export function DicomWorkspace({
                 {Math.max(frames.length, series.frame_count)}
                 {activeFrame ? ` · z = ${activeFrame.ipp_z.toFixed(1)} mm` : ''} · W:{hudWw} L:
                 {hudWc}
+              </div>
+            </div>
+          </div>
+        ) : viewMode === 'compare' ? (
+          <div className="viewport-stage mode-compare">
+            <div className="viewport-cell">
+              <div
+                ref={compareLeftElRef}
+                role="region"
+                className="viewport-canvas-host"
+                aria-label="Primary Comparison Viewport"
+                onContextMenu={(e) => e.preventDefault()}
+              />
+              <div className="viewport-hud">
+                Primary: {series.modality} · {series.series_description} · Slice {sliceIndex + 1}/
+                {Math.max(frames.length, series.frame_count)}
+                {activeFrame ? ` · z = ${activeFrame.ipp_z.toFixed(1)} mm` : ''} · W:{hudWw} L:
+                {hudWc}
+              </div>
+            </div>
+            <div className="viewport-cell">
+              <div
+                ref={compareRightElRef}
+                role="region"
+                className="viewport-canvas-host"
+                aria-label="Secondary Comparison Viewport"
+                onContextMenu={(e) => e.preventDefault()}
+              />
+              <div className="viewport-hud">
+                Secondary: {compareSeries?.modality ?? 'CMP'} ·{' '}
+                {compareSeries?.series_description ?? ''} · Slice {compareSliceIndex + 1}/
+                {Math.max(compareFrames.length, compareSeries?.frame_count ?? 1)}
+                {compareFrames[compareSliceIndex]
+                  ? ` · z = ${compareFrames[compareSliceIndex].ipp_z.toFixed(1)} mm`
+                  : ''}
+                {' · '}
+                {syncScroll
+                  ? `Sync: ${getCompareSyncBasis(frames, compareFrames, sliceIndex) === 'ipp_z' ? 'z-mm' : 'ratio'}`
+                  : 'Independent'}
               </div>
             </div>
           </div>
@@ -1884,10 +2306,115 @@ export function DicomWorkspace({
             </div>
           </aside>
         )}
+        {showTags && (
+          <aside className="similar-panel scroller" aria-label="Cohort Tags">
+            <div className="similar-panel-header">
+              <h2 className="similar-panel-title">Cohort Tags</h2>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => setShowTags(false)}
+              >
+                Close
+              </button>
+            </div>
+            <p className="similar-panel-sub">
+              Persistent labels stored on <code>dicom_series.lance</code> for cohort search and CSV/JSON export.
+            </p>
+            {tagStatus && (
+              <div role="status" aria-live="polite" className="similar-status">
+                {tagStatus}
+              </div>
+            )}
+            {tagError && (
+              <div id="cohort-tag-error" role="alert" className="tag-error-msg">
+                {tagError}
+              </div>
+            )}
+            {localTags.length === 0 ? (
+              <p className="similar-status">No cohort tags assigned to this series yet.</p>
+            ) : (
+              <ul className="tag-list">
+                {localTags.map((tag) => (
+                  <li key={tag} className="tag-chip-item">
+                    <span className="tag-chip">{tag}</span>
+                    <button
+                      type="button"
+                      className="btn tag-remove-btn"
+                      disabled={tagsSaving}
+                      aria-label={`Remove tag ${tag}`}
+                      onClick={() => void handleRemoveTag(tag)}
+                    >
+                      Remove
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+            <form
+              className="tag-form"
+              method="POST"
+              onSubmit={(e) => void handleAddTag(e)}
+            >
+              <div className="field-group">
+                <label htmlFor="cohort-tag-input" className="similar-panel-sub">
+                  Add cohort tag
+                </label>
+                <span id="cohort-tag-hint" className="similar-panel-sub">
+                  Lowercase letters, numbers, dots, underscores, or hyphens (1-48 chars).
+                </span>
+                <input
+                  ref={tagInputRef}
+                  id="cohort-tag-input"
+                  name="cohort_tag"
+                  type="text"
+                  list="workspace-available-tags"
+                  className="measurement-input"
+                  placeholder="e.g. lung-rads-4b"
+                  pattern={String.raw`[a-zA-Z0-9][a-zA-Z0-9._\-]{0,47}`}
+                  autoCorrect="off"
+                  autoCapitalize="none"
+                  spellCheck={false}
+                  enterKeyHint="done"
+                  aria-invalid={tagInteracted && !isTagCandidateValid ? 'true' : 'false'}
+                  aria-describedby={
+                    tagInteracted && !isTagCandidateValid && tagError
+                      ? 'cohort-tag-hint cohort-tag-error'
+                      : 'cohort-tag-hint'
+                  }
+                  value={tagInput}
+                  onBlur={() => {
+                    if (tagInput.trim().length > 0) {
+                      setTagInteracted(true);
+                    }
+                  }}
+                  onChange={(e) => {
+                    setTagInput(e.target.value);
+                    if (tagError) setTagError(null);
+                  }}
+                />
+                <datalist id="workspace-available-tags">
+                  {availableTags
+                    .filter((t) => !localTags.includes(t))
+                    .map((t) => (
+                      <option key={t} value={t} />
+                    ))}
+                </datalist>
+              </div>
+              <button
+                type="submit"
+                className="btn btn-primary"
+                disabled={tagsSaving}
+              >
+                {tagsSaving ? 'Saving...' : 'Add Tag'}
+              </button>
+            </form>
+          </aside>
+        )}
       </div>
 
       <div className="slice-scrubber">
-        {viewMode === 'stack' && frames.length > 1 && (
+        {(viewMode === 'stack' || viewMode === 'compare') && frames.length > 1 && (
           <>
             <label htmlFor="slice-slider">Slice index</label>
             <input

@@ -927,6 +927,7 @@ pub fn parse_dicom_instances_with_deid(
                 thumbnail_png: thumb,
                 updated_at_micros: updated_at,
                 embedding_model: None,
+                cohort_tags: Vec::new(),
             },
             frames,
         });

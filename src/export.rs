@@ -204,7 +204,7 @@ fn push_csv_row(out: &mut String, cols: &[&str]) {
 pub fn format_series_cohort_csv(rows: &[SeriesSummary]) -> String {
     let mut out = String::with_capacity(256 + rows.len() * 192);
     out.push_str(
-        "study_instance_uid,series_instance_uid,patient_id,patient_name,accession_number,study_date,study_description,modality,series_number,series_description,body_part_examined,instance_count,frame_count,rows,columns,spacing_x_mm,spacing_y_mm,spacing_z_mm,window_center_default,window_width_default,is_volumetric,sr_text\n",
+        "study_instance_uid,series_instance_uid,patient_id,patient_name,accession_number,study_date,study_description,modality,series_number,series_description,body_part_examined,instance_count,frame_count,rows,columns,spacing_x_mm,spacing_y_mm,spacing_z_mm,window_center_default,window_width_default,is_volumetric,sr_text,cohort_tags\n",
     );
     for r in rows {
         let sn = r.series_number.to_string();
@@ -218,6 +218,7 @@ pub fn format_series_cohort_csv(rows: &[SeriesSummary]) -> String {
         let wc = format!("{:.3}", r.window_center_default);
         let ww = format!("{:.3}", r.window_width_default);
         let vol = if r.is_volumetric { "true" } else { "false" };
+        let tags = r.cohort_tags.join(";");
         push_csv_row(
             &mut out,
             &[
@@ -243,6 +244,7 @@ pub fn format_series_cohort_csv(rows: &[SeriesSummary]) -> String {
                 &ww,
                 vol,
                 &r.sr_text,
+                &tags,
             ],
         );
     }

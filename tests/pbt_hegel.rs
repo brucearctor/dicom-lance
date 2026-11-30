@@ -50,14 +50,16 @@ use dicom_lance::render::{
     negotiate_rendered_accept, parse_viewport_param, parse_window_param, render_frame_image,
     RenderFrameInput, RenderOptions, RenderedImageFormat, VoiLutFunction,
 };
-use dicom_lance::schema::{FrameRecord, SeriesRecord, EMBEDDING_DIM};
+use dicom_lance::schema::{
+    decode_cohort_tags, encode_cohort_tags, FrameRecord, SeriesRecord, EMBEDDING_DIM,
+};
 use dicom_lance::seg::{dicom_cielab_to_rgb, rgb_to_dicom_cielab, unpack_bitpacked_frames};
 use dicom_lance::sr::{
     build_tid1500_measurement_sr, MeasurementInput, MeasurementSrRequest, MeasurementToolKind,
 };
 use dicom_lance::store::{
-    parse_storage_root, validate_sql_literal, validate_study_date_yyyymmdd, DicomLanceStore,
-    SeriesSummary,
+    normalize_cohort_tags, parse_storage_root, validate_cohort_tag, validate_sql_literal,
+    validate_study_date_yyyymmdd, DicomLanceStore, SeriesSummary, MAX_COHORT_TAGS_PER_SERIES,
 };
 use dicom_object::{from_reader, FileMetaTableBuilder, InMemDicomObject};
 use dicom_pixeldata::PixelDecoder;
@@ -830,6 +832,7 @@ fn pbt_local_embedder_unit_norm_and_determinism() {
             thumbnail_png: None,
             updated_at_micros: 0,
             embedding_model: None,
+            cohort_tags: Vec::new(),
         };
         let empty_s = rt.block_on(embedder.embed_series(&series, &[])).unwrap();
         assert_eq!(empty_s.len(), EMBEDDING_DIM as usize);
@@ -2036,6 +2039,7 @@ fn pbt_csv_rfc4180_escaping_and_cohort_export_invariants(tc: TestCase) {
             window_width_default: 1500.0,
             is_volumetric: false,
             sr_text: sr_note.clone(),
+            cohort_tags: vec!["baseline".to_string(), "cohort-a".to_string()],
             thumbnail_url: None,
             score: None,
         });
@@ -2044,9 +2048,10 @@ fn pbt_csv_rfc4180_escaping_and_cohort_export_invariants(tc: TestCase) {
     let csv = format_series_cohort_csv(&rows);
     let lines: Vec<&str> = csv.lines().collect();
     assert_eq!(lines.len(), n_rows + 1);
-    assert_eq!(parse_csv_row_rfc4180(lines[1]).len(), 22);
+    assert_eq!(parse_csv_row_rfc4180(lines[1]).len(), 23);
     assert_eq!(parse_csv_row_rfc4180(lines[1])[3], patient_name);
     assert_eq!(parse_csv_row_rfc4180(lines[1])[21], sr_note);
+    assert_eq!(parse_csv_row_rfc4180(lines[1])[22], "baseline;cohort-a");
 
     let ndjson = format_cohort_ndjson(&rows).unwrap();
     assert_eq!(ndjson.lines().count(), n_rows);
@@ -2281,4 +2286,47 @@ fn pbt_job_manager_lifecycle_and_route_normalization(tc: TestCase) {
         }
     }
     assert!(mgr.list_jobs(cap + 5).len() <= cap);
+}
+
+#[hegel::test]
+fn pbt_cohort_tag_normalization_and_validation(tc: TestCase) {
+    let n_tags = tc.draw(gs::integers::<usize>().min_value(0).max_value(8));
+    let mut raw = Vec::with_capacity(n_tags * 2);
+    for _ in 0..n_tags {
+        let tok = tc.draw(gs::from_regex(r"[A-Za-z0-9][A-Za-z0-9._-]{0,16}"));
+        raw.push(format!("  {}  ", tok.to_ascii_uppercase()));
+        raw.push(tok.to_ascii_lowercase());
+    }
+
+    let norm1 = normalize_cohort_tags(&raw).unwrap();
+    let norm2 = normalize_cohort_tags(&norm1).unwrap();
+    assert_eq!(norm1, norm2);
+    assert!(norm1.len() <= MAX_COHORT_TAGS_PER_SERIES);
+    assert!(norm1.windows(2).all(|w| w[0] < w[1]));
+
+    let encoded = encode_cohort_tags(&norm1);
+    if norm1.is_empty() {
+        assert!(encoded.is_empty());
+    } else {
+        assert!(encoded.starts_with('|') && encoded.ends_with('|'));
+    }
+    let decoded = decode_cohort_tags(if encoded.is_empty() {
+        None
+    } else {
+        Some(encoded.as_str())
+    });
+    assert_eq!(decoded, norm1);
+
+    for bad in ["", "   ", "bad tag", "a|b", "x' OR '1'='1", "-starts-dash", &"a".repeat(49)] {
+        assert!(validate_cohort_tag(bad).is_err(), "expected error for {bad:?}");
+    }
+    let too_many: Vec<String> = (0..=MAX_COHORT_TAGS_PER_SERIES)
+        .map(|i| format!("tag-{i:02}"))
+        .collect();
+    assert!(normalize_cohort_tags(&too_many).is_err());
+
+    assert_eq!(
+        classify_http_route("/api/studies/1.2.3/series/4.5.6/tags"),
+        "/api/studies/{study}/series/{series}/tags"
+    );
 }
