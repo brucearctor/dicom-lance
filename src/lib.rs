@@ -10,6 +10,7 @@ pub mod export;
 pub mod jobs;
 pub mod metrics;
 pub mod onnx_embed;
+pub mod openapi;
 pub mod part10;
 pub mod phantom;
 pub mod qido;

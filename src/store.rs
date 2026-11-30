@@ -1000,6 +1000,74 @@ impl DicomLanceStore {
 
         let _guard = self.write_lock.lock().await;
 
+        let frames_ds_opt = if let Some(batch) = frames_batch {
+            let mut frames_ds = self
+                .upsert_dataset(
+                    &self.frames_uri(),
+                    batch,
+                    &[
+                        "study_instance_uid",
+                        "series_instance_uid",
+                        "sop_instance_uid",
+                        "frame_number",
+                    ],
+                )
+                .await?;
+            Self::ensure_frames_indexes(&mut frames_ds, false).await?;
+            let arc_frames = Arc::new(frames_ds);
+            *self.frames_cache.write().await = Some(Arc::clone(&arc_frames));
+            Some(arc_frames)
+        } else {
+            self.open_opt(&self.frames_uri()).await?.map(Arc::new)
+        };
+
+        // Reconcile series frame counts across all stored frames for the affected series
+        // so single-slice / incremental C-STORE or STOW-RS uploads converge accurately.
+        if let Some(frames_ds_ref) = frames_ds_opt.as_ref() {
+            let mut series_literals = Vec::new();
+            let mut seen_series = HashSet::new();
+            for rec in &series_records {
+                if seen_series.insert(rec.series_instance_uid.clone()) {
+                    let safe =
+                        validate_sql_literal(&rec.series_instance_uid, "series_instance_uid")?;
+                    series_literals.push(format!("'{safe}'"));
+                }
+            }
+            if !series_literals.is_empty() {
+                let mut count_scan = frames_ds_ref.scan();
+                count_scan.project(&["study_instance_uid", "series_instance_uid"])?;
+                count_scan.filter(&format!(
+                    "series_instance_uid IN ({})",
+                    series_literals.join(", ")
+                ))?;
+                let batches: Vec<RecordBatch> =
+                    count_scan.try_into_stream().await?.try_collect().await?;
+                let mut frame_counts: HashMap<(String, String), i32> = HashMap::new();
+                for batch in &batches {
+                    let studies = batch["study_instance_uid"].as_string::<i32>();
+                    let series_uids = batch["series_instance_uid"].as_string::<i32>();
+                    for i in 0..batch.num_rows() {
+                        let key = (
+                            studies.value(i).to_string(),
+                            series_uids.value(i).to_string(),
+                        );
+                        let entry = frame_counts.entry(key).or_insert(0);
+                        *entry = entry.saturating_add(1);
+                    }
+                }
+                for rec in &mut series_records {
+                    if let Some(&cnt) = frame_counts.get(&(
+                        rec.study_instance_uid.clone(),
+                        rec.series_instance_uid.clone(),
+                    )) {
+                        if cnt > 0 {
+                            rec.frame_count = cnt;
+                        }
+                    }
+                }
+            }
+        }
+
         // Preserve existing cohort_tags on re-ingest unless caller explicitly provided tags.
         if let Some(existing_ds) = self.open_opt(&self.series_uri()).await? {
             if existing_ds.schema().field("cohort_tags").is_some()
@@ -1054,23 +1122,6 @@ impl DicomLanceStore {
             .await?;
         Self::ensure_series_indexes(&mut series_ds, false).await?;
         *self.series_cache.write().await = Some(Arc::new(series_ds));
-
-        if let Some(batch) = frames_batch {
-            let mut frames_ds = self
-                .upsert_dataset(
-                    &self.frames_uri(),
-                    batch,
-                    &[
-                        "study_instance_uid",
-                        "series_instance_uid",
-                        "sop_instance_uid",
-                        "frame_number",
-                    ],
-                )
-                .await?;
-            Self::ensure_frames_indexes(&mut frames_ds, false).await?;
-            *self.frames_cache.write().await = Some(Arc::new(frames_ds));
-        }
 
         let mut study_set = HashSet::new();
         for s in &series_records {

@@ -30,6 +30,7 @@ pub fn classify_http_route(path: &str) -> &'static str {
     match path {
         "/healthz" => "/healthz",
         "/metrics" => "/metrics",
+        "/api/openapi.json" => "/api/openapi.json",
         "/api/stats" => "/api/stats",
         "/api/audit" => "/api/audit",
         "/api/cache/invalidate" => "/api/cache/invalidate",
@@ -68,6 +69,8 @@ pub fn classify_http_route(path: &str) -> &'static str {
                 "/api/studies/{study}/series/{series}/instances/{sop}/frames/{frame}/similar"
             } else if p.ends_with("/archive.zip") {
                 "/api/studies/{study}/archive.zip"
+            } else if p.ends_with("/route") {
+                "/api/studies/{study}/route"
             } else {
                 "/api/studies/{study}"
             }
@@ -188,6 +191,7 @@ pub struct AppMetrics {
     dimse_commands: RwLock<BTreeMap<(&'static str, &'static str), u64>>,
     dimse_c_get_instances_sent_total: AtomicU64,
     dimse_c_move_instances_sent_total: AtomicU64,
+    study_routes: RwLock<BTreeMap<&'static str, u64>>,
 }
 
 impl Default for AppMetrics {
@@ -219,6 +223,7 @@ impl AppMetrics {
             dimse_commands: RwLock::new(BTreeMap::new()),
             dimse_c_get_instances_sent_total: AtomicU64::new(0),
             dimse_c_move_instances_sent_total: AtomicU64::new(0),
+            study_routes: RwLock::new(BTreeMap::new()),
         }
     }
 
@@ -315,6 +320,12 @@ impl AppMetrics {
     pub fn record_dimse_c_move_instance_sent(&self) {
         self.dimse_c_move_instances_sent_total
             .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_study_route(&self, outcome: &'static str) {
+        if let Ok(mut map) = self.study_routes.write() {
+            *map.entry(outcome).or_insert(0) += 1;
+        }
     }
 
     /// Renders all counters, gauges, and latency histograms in Prometheus text exposition format (`0.0.4`).
@@ -566,6 +577,20 @@ impl AppMetrics {
             self.dimse_c_move_instances_sent_total
                 .load(Ordering::Relaxed)
         );
+
+        let _ = writeln!(
+            out,
+            "# HELP dicom_lance_study_routes_total Total HTTP-triggered study PACS routing requests by outcome."
+        );
+        let _ = writeln!(out, "# TYPE dicom_lance_study_routes_total counter");
+        if let Ok(map) = self.study_routes.read() {
+            for (outcome, count) in map.iter() {
+                let _ = writeln!(
+                    out,
+                    "dicom_lance_study_routes_total{{outcome=\"{outcome}\"}} {count}"
+                );
+            }
+        }
 
         if let Some(st) = stats {
             let _ = writeln!(
@@ -839,5 +864,26 @@ pub fn audit_study_archive_export(study_uid: &str, instances: usize, bytes: usiz
         instances = instances,
         bytes = bytes,
         "exported study DICOM Part-10 ZIP archive"
+    );
+}
+
+pub fn audit_study_routed(
+    study_uid: &str,
+    series_uid: Option<&str>,
+    destination_ae: &str,
+    instances_sent: usize,
+    instances_failed: usize,
+    outcome: &str,
+) {
+    tracing::info!(
+        target: "audit",
+        event = "study_routed",
+        study_instance_uid = %study_uid,
+        series_instance_uid = series_uid.unwrap_or("*"),
+        destination_ae = %destination_ae,
+        instances_sent = instances_sent,
+        instances_failed = instances_failed,
+        outcome = %outcome,
+        "routed study instances to remote DIMSE destination via C-STORE"
     );
 }

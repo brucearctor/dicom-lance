@@ -2213,23 +2213,44 @@ async fn handle_c_move(
     let mut warning: u16 = 0;
 
     if !part10_files.is_empty() {
-        let slices: Vec<&[u8]> = part10_files.iter().map(Vec::as_slice).collect();
-        match send_c_store_part10_batch(dest_addr, local_ae, &dest_ae, &slices).await {
-            Ok(statuses) => {
-                for st in statuses {
-                    if st == DIMSE_STATUS_SUCCESS {
-                        completed = completed.saturating_add(1);
-                        metrics.record_dimse_c_move_instance_sent();
-                    } else if (st & 0xF000) == 0xB000 {
-                        warning = warning.saturating_add(1);
-                    } else {
-                        failed = failed.saturating_add(1);
+        let total_ready = part10_files.len();
+        let mut processed = 0usize;
+        for chunk in part10_files.chunks(8) {
+            let slices: Vec<&[u8]> = chunk.iter().map(Vec::as_slice).collect();
+            match send_c_store_part10_batch(dest_addr, local_ae, &dest_ae, &slices).await {
+                Ok(statuses) => {
+                    for st in statuses {
+                        if st == DIMSE_STATUS_SUCCESS {
+                            completed = completed.saturating_add(1);
+                            metrics.record_dimse_c_move_instance_sent();
+                        } else if (st & 0xF000) == 0xB000 {
+                            warning = warning.saturating_add(1);
+                        } else {
+                            failed = failed.saturating_add(1);
+                        }
                     }
                 }
+                Err(err) => {
+                    tracing::warn!(%err, %dest_ae, %dest_addr, "C-MOVE forwarding C-STORE association failed");
+                    failed = failed.saturating_add(slices.len().min(u16::MAX as usize) as u16);
+                }
             }
-            Err(err) => {
-                tracing::warn!(%err, %dest_ae, %dest_addr, "C-MOVE forwarding C-STORE association failed");
-                failed = failed.saturating_add(part10_files.len().min(u16::MAX as usize) as u16);
+            processed += chunk.len();
+            let remaining = total_ready.saturating_sub(processed).min(u16::MAX as usize) as u16;
+            if remaining > 0 {
+                send_c_move_rsp(
+                    stream,
+                    pc_id,
+                    &cmd.affected_sop_class_uid,
+                    cmd.message_id,
+                    DIMSE_STATUS_PENDING,
+                    remaining,
+                    completed,
+                    failed,
+                    warning,
+                    peer_max_pdu,
+                )
+                .await?;
             }
         }
     }

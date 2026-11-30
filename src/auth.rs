@@ -120,7 +120,9 @@ pub fn required_role_for_request(method: &Method, path: &str) -> Role {
 
     if path == "/api/tags/bulk"
         || (path.starts_with("/api/studies/")
-            && (path.ends_with("/tags") || path.ends_with("/measurements/sr")))
+            && (path.ends_with("/tags")
+                || path.ends_with("/measurements/sr")
+                || path.ends_with("/route")))
         || (*method == Method::POST && path == "/dicomweb/studies")
     {
         return Role::Annotate;

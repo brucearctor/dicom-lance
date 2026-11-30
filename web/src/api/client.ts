@@ -205,6 +205,7 @@ export interface StoreStats {
   dimse_enabled?: boolean;
   dimse_ae_title?: string | null;
   dimse_port?: number | null;
+  dimse_move_destinations?: string[];
   blob_v2_kind_sample: string | null;
   blob_v2_inline_threshold_bytes: number;
   series_dataset: DatasetStats;
@@ -949,6 +950,37 @@ export async function downloadStudyZip(
   );
   const blob = await res.blob();
   return { blob, filename };
+}
+
+export interface RouteStudyRequest {
+  destination_ae: string;
+  series_uid?: string;
+}
+
+export interface RouteStudyResponse {
+  study_instance_uid: string;
+  series_instance_uid?: string | null;
+  destination_ae: string;
+  instances_total: number;
+  instances_sent: number;
+  instances_failed: number;
+  status: string;
+}
+
+export async function routeStudyToPacs(
+  studyUid: string,
+  req: RouteStudyRequest,
+): Promise<RouteStudyResponse> {
+  const res = await apiFetch(`/api/studies/${encodeURIComponent(studyUid)}/route`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(req),
+  });
+  if (!res.ok) {
+    const msg = await res.text();
+    throw new Error(`Study PACS route failed (${res.status}): ${msg}`);
+  }
+  return (await res.json()) as RouteStudyResponse;
 }
 
 export async function stowDicomParts(parts: Uint8Array[]): Promise<IngestReport> {

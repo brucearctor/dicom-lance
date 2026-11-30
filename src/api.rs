@@ -47,7 +47,7 @@ use crate::jobs::{JobCancelError, JobKind, JobManager};
 use crate::metrics::{
     audit_auth_failure, audit_auth_forbidden, audit_bulk_tags_updated, audit_cohort_export,
     audit_compaction, audit_directory_ingest_blocked, audit_ingest, audit_job_event, audit_reembed,
-    audit_series_tags_updated, audit_study_archive_export, audit_study_deleted,
+    audit_series_tags_updated, audit_study_archive_export, audit_study_deleted, audit_study_routed,
     classify_http_route, AppMetrics, PROMETHEUS_CONTENT_TYPE,
 };
 use crate::part10::{
@@ -85,6 +85,7 @@ pub struct ServerConfig {
     pub deid: DeidConfig,
     pub dimse_ae_title: Option<String>,
     pub dimse_port: Option<u16>,
+    pub dimse_move_destinations: BTreeMap<String, String>,
     pub audit_log_path: Option<PathBuf>,
 }
 
@@ -117,6 +118,7 @@ impl Default for ServerConfig {
             deid: DeidConfig::default(),
             dimse_ae_title: None,
             dimse_port: None,
+            dimse_move_destinations: BTreeMap::new(),
             audit_log_path: None,
         }
     }
@@ -145,6 +147,8 @@ pub enum ApiError {
     NotAcceptable(String),
     #[error("{0}")]
     Conflict(String),
+    #[error("{0}")]
+    BadGateway(String),
     #[error("store error: {0}")]
     Store(#[from] StoreError),
     #[error("ingest error: {0}")]
@@ -191,6 +195,7 @@ impl IntoResponse for ApiError {
             ApiError::NotFound(m) => (StatusCode::NOT_FOUND, m),
             ApiError::NotAcceptable(m) => (StatusCode::NOT_ACCEPTABLE, m),
             ApiError::Conflict(m) => (StatusCode::CONFLICT, m),
+            ApiError::BadGateway(m) => (StatusCode::BAD_GATEWAY, m),
             ApiError::Store(StoreError::NotFound(m)) => (StatusCode::NOT_FOUND, m),
             ApiError::Store(StoreError::InvalidInput(m)) => (StatusCode::BAD_REQUEST, m),
             ApiError::Store(StoreError::Cancelled(m)) => (StatusCode::CONFLICT, m),
@@ -450,6 +455,7 @@ pub struct ApiStatsResponse {
     pub dimse_enabled: bool,
     pub dimse_ae_title: Option<String>,
     pub dimse_port: Option<u16>,
+    pub dimse_move_destinations: Vec<String>,
 }
 
 pub fn build_router(store: Arc<DicomLanceStore>, static_dir: Option<PathBuf>) -> Router {
@@ -524,6 +530,7 @@ pub fn build_router_with_metrics_jobs_and_audit(
 
     let protected_router = Router::new()
         .route("/metrics", get(get_metrics))
+        .route("/api/openapi.json", get(get_openapi))
         .route("/api/stats", get(get_stats))
         .route("/api/audit", get(get_audit))
         .route("/api/datasets/versions", get(get_dataset_versions))
@@ -534,6 +541,7 @@ pub fn build_router_with_metrics_jobs_and_audit(
         .route("/api/search/by-image", post(search_by_image))
         .route("/api/studies/{study}", delete(delete_study))
         .route("/api/studies/{study}/archive.zip", get(download_study_zip))
+        .route("/api/studies/{study}/route", post(route_study_to_pacs))
         .route("/api/maintenance/compact", post(compact_datasets))
         .route("/api/maintenance/reembed", post(reembed_datasets))
         .route("/api/jobs", get(list_jobs))
@@ -699,7 +707,12 @@ fn build_api_stats_response(
         dimse_enabled: cfg.dimse_port.is_some(),
         dimse_ae_title: cfg.dimse_ae_title.clone(),
         dimse_port: cfg.dimse_port,
+        dimse_move_destinations: cfg.dimse_move_destinations.keys().cloned().collect(),
     }
+}
+
+async fn get_openapi() -> impl IntoResponse {
+    Json(crate::openapi::build_openapi_spec())
 }
 
 async fn get_stats(
@@ -1044,6 +1057,189 @@ async fn download_study_zip(
         .header(CACHE_CONTROL, "no-store")
         .body(Body::from(zip_bytes))
         .map_err(|e| ApiError::BadRequest(e.to_string()))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RouteStudyRequest {
+    pub destination_ae: String,
+    #[serde(default)]
+    pub series_uid: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RouteStudyResponse {
+    pub study_instance_uid: String,
+    pub series_instance_uid: Option<String>,
+    pub destination_ae: String,
+    pub instances_total: usize,
+    pub instances_sent: usize,
+    pub instances_failed: usize,
+    pub status: String,
+}
+
+async fn route_study_to_pacs(
+    State(state): State<AppState>,
+    auth_ext: Option<Extension<AuthContext>>,
+    AxumPath(study): AxumPath<String>,
+    Json(req): Json<RouteStudyRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let clean_study = study.trim().to_string();
+    validate_sql_literal(&clean_study, "study_instance_uid")?;
+    let clean_series = req
+        .series_uid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    if let Some(ref s_uid) = clean_series {
+        validate_sql_literal(s_uid, "series_instance_uid")?;
+    }
+
+    let dest_ae = req.destination_ae.trim().to_string();
+    let Some(dest_addr_str) = state.config.dimse_move_destinations.get(&dest_ae).cloned() else {
+        return Err(ApiError::BadRequest(format!(
+            "unknown or unconfigured move destination AE: {dest_ae}"
+        )));
+    };
+
+    let mut resolved_addrs = tokio::net::lookup_host(dest_addr_str.as_str())
+        .await
+        .map_err(|e| {
+            state.metrics.record_study_route("failure");
+            audit_study_routed(
+                &clean_study,
+                clean_series.as_deref(),
+                &dest_ae,
+                0,
+                0,
+                "failure",
+            );
+            state.audit.record(
+                "study_routed",
+                "failure",
+                auth_ext.as_ref().map(|Extension(c)| c),
+                serde_json::json!({
+                    "study_instance_uid": clean_study,
+                    "series_instance_uid": clean_series,
+                    "destination_ae": dest_ae,
+                    "error": format!("DNS lookup failed: {e}"),
+                }),
+            );
+            ApiError::BadGateway(format!("failed resolving DIMSE destination {dest_ae}: {e}"))
+        })?;
+    let Some(dest_addr) = resolved_addrs.next() else {
+        return Err(ApiError::BadGateway(format!(
+            "no socket addresses resolved for DIMSE destination {dest_ae}"
+        )));
+    };
+
+    let (dataset, handles) = state
+        .store
+        .resolve_instance_handles(&clean_study, clean_series.as_deref(), None)
+        .await?;
+    if handles.is_empty() {
+        return Err(ApiError::NotFound(format!(
+            "no instances found for study {clean_study}"
+        )));
+    }
+
+    let total = handles.len();
+    let mut part10_files: Vec<Vec<u8>> = Vec::with_capacity(total);
+    for handle in &handles {
+        let input = DicomLanceStore::read_resolved_instance(&dataset, handle).await?;
+        let dcm_bytes = tokio::task::spawn_blocking(move || {
+            encode_reconstructed_part10(&input, Part10TransferSyntax::ExplicitVrLittleEndian)
+        })
+        .await
+        .map_err(|e| ApiError::BadRequest(e.to_string()))?
+        .map_err(ApiError::BadRequest)?;
+        part10_files.push(dcm_bytes);
+    }
+
+    let local_ae = state
+        .config
+        .dimse_ae_title
+        .as_deref()
+        .unwrap_or("DICOMLANCE");
+    let slices: Vec<&[u8]> = part10_files.iter().map(Vec::as_slice).collect();
+    let statuses = crate::dimse::send_c_store_part10_batch(dest_addr, local_ae, &dest_ae, &slices)
+        .await
+        .map_err(|e| {
+            state.metrics.record_study_route("failure");
+            audit_study_routed(
+                &clean_study,
+                clean_series.as_deref(),
+                &dest_ae,
+                0,
+                total,
+                "failure",
+            );
+            state.audit.record(
+                "study_routed",
+                "failure",
+                auth_ext.as_ref().map(|Extension(c)| c),
+                serde_json::json!({
+                    "study_instance_uid": clean_study,
+                    "series_instance_uid": clean_series,
+                    "destination_ae": dest_ae,
+                    "instances_total": total,
+                    "instances_sent": 0,
+                    "instances_failed": total,
+                }),
+            );
+            ApiError::BadGateway(format!("DIMSE C-STORE forwarding to {dest_ae} failed: {e}"))
+        })?;
+
+    let mut sent = 0usize;
+    let mut failed = 0usize;
+    for st in statuses {
+        if st == crate::dimse::DIMSE_STATUS_SUCCESS {
+            sent += 1;
+            state.metrics.record_dimse_c_move_instance_sent();
+        } else {
+            failed += 1;
+        }
+    }
+
+    let (outcome, status_str) = if failed > 0 && sent == 0 {
+        ("failure", "failed")
+    } else if failed > 0 {
+        ("warning", "partial")
+    } else {
+        ("success", "ok")
+    };
+    state.metrics.record_study_route(outcome);
+    audit_study_routed(
+        &clean_study,
+        clean_series.as_deref(),
+        &dest_ae,
+        sent,
+        failed,
+        outcome,
+    );
+    state.audit.record(
+        "study_routed",
+        outcome,
+        auth_ext.as_ref().map(|Extension(c)| c),
+        serde_json::json!({
+            "study_instance_uid": clean_study,
+            "series_instance_uid": clean_series,
+            "destination_ae": dest_ae,
+            "instances_total": total,
+            "instances_sent": sent,
+            "instances_failed": failed,
+        }),
+    );
+
+    Ok(Json(RouteStudyResponse {
+        study_instance_uid: clean_study,
+        series_instance_uid: clean_series,
+        destination_ae: dest_ae,
+        instances_total: total,
+        instances_sent: sent,
+        instances_failed: failed,
+        status: status_str.to_string(),
+    }))
 }
 
 async fn compact_datasets(

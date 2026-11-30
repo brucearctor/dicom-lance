@@ -140,6 +140,7 @@ test.describe('DICOM on Lance Workstation (Hermetic Tier-2 E2E)', () => {
         body: JSON.stringify({
           data_dir: '/tmp/mock',
           embedder: 'local-multimodal-768',
+          dimse_move_destinations: ['PACS_ARCHIVE'],
           blob_v2_kind_sample: 'Packed',
           blob_v2_inline_threshold_bytes: 4096,
           available_body_parts: ['CHEST'],
@@ -914,6 +915,29 @@ test.describe('DICOM on Lance Workstation (Hermetic Tier-2 E2E)', () => {
       }),
     );
 
+    await page.route('**/api/studies/*/route', async (route) => {
+      const url = new URL(route.request().url());
+      const parts = url.pathname.split('/');
+      const studyUid = decodeURIComponent(parts[3] ?? '');
+      const body = route.request().postDataJSON() as {
+        destination_ae?: string;
+        series_uid?: string;
+      };
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          study_instance_uid: studyUid,
+          series_instance_uid: body.series_uid ?? null,
+          destination_ae: body.destination_ae ?? 'PACS_ARCHIVE',
+          instances_total: 1,
+          instances_sent: 1,
+          instances_failed: 0,
+          status: 'ok',
+        }),
+      });
+    });
+
     await page.route('**/api/search**', (route) => {
       const url = new URL(route.request().url());
       const tag = url.searchParams.get('tag')?.trim().toLowerCase();
@@ -995,6 +1019,20 @@ test.describe('DICOM on Lance Workstation (Hermetic Tier-2 E2E)', () => {
       page.getByText(/Downloaded study ZIP archive \(dicom-lance-study-test\.zip\)\./),
     ).toBeVisible();
 
+    // 1d. Send Study to PACS modal + Axe WCAG 2.2 AA
+    await page.getByRole('button', { name: /Send to PACS for Rivera\^Elena/i }).click();
+    const routeDialog = page.getByRole('dialog', { name: 'Send Study to PACS' });
+    await expect(routeDialog).toBeVisible();
+    const routeA11y = await new AxeBuilder({ page })
+      .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'])
+      .options({ rules: { 'target-size': { enabled: true } } })
+      .analyze();
+    expect(routeA11y.violations).toEqual([]);
+    await routeDialog.getByLabel('Destination AE Title').selectOption('PACS_ARCHIVE');
+    await routeDialog.getByRole('button', { name: 'Send via C-STORE' }).click();
+    await expect(routeDialog).toBeHidden();
+    await expect(page.getByText(/Routed 1\/1 instances to PACS_ARCHIVE \(ok\)\./)).toBeVisible();
+
     // 2. 2-Up Compare view mode + sync toggles + Axe WCAG 2.2 AA
     const compareBtn = page.getByRole('button', { name: 'Compare', exact: true });
     await expect(compareBtn).toBeEnabled({ timeout: 15_000 });
@@ -1039,6 +1077,7 @@ test.describe('DICOM on Lance Workstation (Hermetic Tier-2 E2E)', () => {
           rbac_enabled: true,
           current_role: 'read',
           audit_sink_enabled: true,
+          dimse_move_destinations: ['PACS_ARCHIVE'],
           blob_v2_kind_sample: 'Packed',
           blob_v2_inline_threshold_bytes: 4096,
           available_body_parts: ['CHEST'],
@@ -1081,6 +1120,7 @@ test.describe('DICOM on Lance Workstation (Hermetic Tier-2 E2E)', () => {
     await expect(page.getByRole('button', { name: 'Audit Log' })).toBeDisabled();
     await expect(page.getByRole('button', { name: 'Tag Matching' })).toBeDisabled();
     await expect(page.getByRole('button', { name: /Delete study Rivera\^Elena/i })).toBeDisabled();
+    await expect(page.getByRole('button', { name: /Send to PACS for Rivera\^Elena/i })).toBeDisabled();
     await expect(page.getByRole('button', { name: /Download ZIP for Rivera\^Elena/i })).toBeEnabled();
     await expect(page.getByRole('button', { name: 'Export Cohort' })).toBeEnabled();
     await expect(page.getByRole('button', { name: 'Visual Search' })).toBeEnabled();

@@ -5442,6 +5442,12 @@ async fn test_v09_dimse_cmove_durable_audit_and_study_zip_export() {
         .await
         .unwrap();
     assert_eq!(dest_mr_instances.len(), MR_SLICES);
+    let dest_mr_series = dest_store
+        .get_series_summary(MR_STUDY_UID, MR_SERIES_UID)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(dest_mr_series.frame_count as usize, MR_SLICES);
 
     // 3. HTTP ZIP study download returns valid PKZIP with manifest.json + DICOM Part-10 files
     let cfg = ServerConfig {
@@ -5532,5 +5538,240 @@ async fn test_v09_dimse_cmove_durable_audit_and_study_zip_export() {
     let _ = primary_tx.send(true);
     let _ = _dest_tx.send(true);
     let _ = primary_handle.await;
+    let _ = dest_handle.await;
+}
+
+#[tokio::test]
+async fn test_v010_incremental_series_reconcile_http_pacs_route_and_openapi() {
+    let source_dir = tempfile::tempdir().unwrap();
+    let dest_dir = tempfile::tempdir().unwrap();
+    let audit_path = source_dir.path().join("route-audit.ndjson");
+
+    let source_store = Arc::new(DicomLanceStore::new(source_dir.path()));
+    let dest_store = Arc::new(DicomLanceStore::new(dest_dir.path()));
+
+    // 1. Seed phantom into helper store, reconstruct 3 individual MR slices, and ingest
+    //    one slice at a time + replay a duplicate slice to verify incremental frame_count
+    //    reconciliation & cohort tag preservation.
+    let helper_dir = tempfile::tempdir().unwrap();
+    let helper_store = Arc::new(DicomLanceStore::new(helper_dir.path()));
+    seed_phantoms_into_store(&helper_store).await.unwrap();
+    let (helper_ds, handles) = helper_store
+        .resolve_instance_handles(MR_STUDY_UID, Some(MR_SERIES_UID), None)
+        .await
+        .unwrap();
+    assert_eq!(handles.len(), MR_SLICES);
+
+    for (idx, h) in handles.iter().take(3).enumerate() {
+        let input = DicomLanceStore::read_resolved_instance(&helper_ds, h)
+            .await
+            .unwrap();
+        let part10 = dicom_lance::part10::encode_reconstructed_part10(
+            &input,
+            dicom_lance::part10::Part10TransferSyntax::ExplicitVrLittleEndian,
+        )
+        .unwrap();
+        let parsed = dicom_lance::dicom_ingest::parse_dicom_instances(&[bytes::Bytes::from(part10)])
+            .unwrap();
+        source_store.ingest(&parsed).await.unwrap();
+        if idx == 1 {
+            source_store
+                .update_series_tags(MR_STUDY_UID, MR_SERIES_UID, &["route-cohort".to_string()])
+                .await
+                .unwrap();
+        }
+        let summary = source_store
+            .get_series_summary(MR_STUDY_UID, MR_SERIES_UID)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(summary.frame_count as usize, idx + 1);
+    }
+
+    // Replaying slice 0 must keep frame_count == 3 and preserve cohort_tags
+    let first_input = DicomLanceStore::read_resolved_instance(&helper_ds, &handles[0])
+        .await
+        .unwrap();
+    let first_part10 = dicom_lance::part10::encode_reconstructed_part10(
+        &first_input,
+        dicom_lance::part10::Part10TransferSyntax::ExplicitVrLittleEndian,
+    )
+    .unwrap();
+    let first_parsed =
+        dicom_lance::dicom_ingest::parse_dicom_instances(&[bytes::Bytes::from(first_part10)])
+            .unwrap();
+    source_store.ingest(&first_parsed).await.unwrap();
+    let reconciled = source_store
+        .get_series_summary(MR_STUDY_UID, MR_SERIES_UID)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reconciled.frame_count, 3);
+    assert_eq!(reconciled.cohort_tags, vec!["route-cohort".to_string()]);
+
+    // 2. Destination DIMSE SCP receiving HTTP-triggered C-STORE traffic
+    let dest_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dest_addr = dest_listener.local_addr().unwrap();
+    let (dest_tx, dest_rx) = tokio::sync::watch::channel(false);
+    let dest_cfg = DimseConfig {
+        ae_title: "DEST_AE".to_string(),
+        strict_ae_title: true,
+        ..DimseConfig::default()
+    };
+    let dest_handle = tokio::spawn(dicom_lance::dimse::serve_dimse_scp_with_shutdown(
+        dest_listener,
+        dest_store.clone(),
+        dest_cfg,
+        Arc::new(AppMetrics::new()),
+        dest_rx,
+    ));
+
+    let read_tok = "v10-read-tok";
+    let ann_tok = "v10-ann-tok";
+    let mut move_dests = std::collections::BTreeMap::new();
+    move_dests.insert("DEST_AE".to_string(), dest_addr.to_string());
+
+    let cfg = ServerConfig {
+        read_tokens: vec![read_tok.to_string()],
+        annotate_tokens: vec![ann_tok.to_string()],
+        dimse_ae_title: Some("PRIMARY_AE".to_string()),
+        dimse_move_destinations: move_dests,
+        audit_log_path: Some(audit_path.clone()),
+        ..ServerConfig::default()
+    };
+    let metrics = Arc::new(AppMetrics::new());
+    let audit = Arc::new(dicom_lance::audit::AuditSink::open(&audit_path).unwrap());
+    let app = dicom_lance::api::build_router_with_metrics_jobs_and_audit(
+        source_store.clone(),
+        None,
+        cfg,
+        Arc::clone(&metrics),
+        Arc::new(dicom_lance::jobs::JobManager::new()),
+        Arc::clone(&audit),
+    );
+
+    // 3. GET /api/openapi.json (read role allowed) & /api/stats destination exposure check
+    let openapi_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/openapi.json")
+                .header(header::AUTHORIZATION, format!("Bearer {read_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(openapi_res.status(), StatusCode::OK);
+    let openapi_json: serde_json::Value = serde_json::from_slice(
+        &openapi_res.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(openapi_json["openapi"], "3.1.0");
+    assert_eq!(openapi_json["info"]["version"], env!("CARGO_PKG_VERSION"));
+    assert!(openapi_json["paths"]["/api/studies/{study}/route"].is_object());
+
+    let stats_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/stats")
+                .header(header::AUTHORIZATION, format!("Bearer {read_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stats_res.status(), StatusCode::OK);
+    let stats_text = String::from_utf8(
+        stats_res.into_body().collect().await.unwrap().to_bytes().to_vec(),
+    )
+    .unwrap();
+    let stats_json: serde_json::Value = serde_json::from_str(&stats_text).unwrap();
+    assert_eq!(
+        stats_json["dimse_move_destinations"],
+        serde_json::json!(["DEST_AE"])
+    );
+    assert!(
+        !stats_text.contains(&dest_addr.to_string()),
+        "stats response leaked raw destination socket address"
+    );
+
+    // 4. RBAC: read role is forbidden on POST /api/studies/{study}/route; annotate role succeeds
+    let route_forbidden = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/studies/{MR_STUDY_UID}/route"))
+                .header(header::AUTHORIZATION, format!("Bearer {read_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"destination_ae":"DEST_AE"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(route_forbidden.status(), StatusCode::FORBIDDEN);
+
+    let route_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/studies/{MR_STUDY_UID}/route"))
+                .header(header::AUTHORIZATION, format!("Bearer {ann_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(
+                    r#"{{"destination_ae":"DEST_AE","series_uid":"{MR_SERIES_UID}"}}"#
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(route_ok.status(), StatusCode::OK);
+    let route_json: serde_json::Value = serde_json::from_slice(
+        &route_ok.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(route_json["instances_total"], 3);
+    assert_eq!(route_json["instances_sent"], 3);
+    assert_eq!(route_json["instances_failed"], 0);
+    assert_eq!(route_json["status"], "ok");
+
+    // 5. Verify destination store reconciled frame_count == 3, durable audit event, and Prometheus counter
+    let dest_summary = dest_store
+        .get_series_summary(MR_STUDY_UID, MR_SERIES_UID)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(dest_summary.frame_count, 3);
+
+    let audit_report = audit.read_tail_and_verify(50);
+    assert!(audit_report.chain_valid, "{:?}", audit_report.error);
+    assert!(audit_report
+        .entries
+        .iter()
+        .any(|e| e.event == "study_routed" && e.outcome == "success"));
+
+    let metrics_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/metrics")
+                .header(header::AUTHORIZATION, format!("Bearer {read_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(metrics_res.status(), StatusCode::OK);
+    let metrics_text = String::from_utf8(
+        metrics_res.into_body().collect().await.unwrap().to_bytes().to_vec(),
+    )
+    .unwrap();
+    assert!(metrics_text.contains(r#"dicom_lance_study_routes_total{outcome="success"} 1"#));
+    assert!(metrics_text.contains("dicom_lance_dimse_c_move_instances_sent_total 3"));
+
+    let _ = dest_tx.send(true);
     let _ = dest_handle.await;
 }

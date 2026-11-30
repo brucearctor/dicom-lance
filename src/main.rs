@@ -432,6 +432,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         deid: deid.clone(),
         dimse_ae_title: validated_ae.clone(),
         dimse_port,
+        dimse_move_destinations: dimse_move_dests.clone(),
         audit_log_path,
     };
     tracing::info!(

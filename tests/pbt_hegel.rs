@@ -2552,4 +2552,48 @@ fn pbt_zip_archive_round_trip_and_cmove_command_codec(tc: TestCase) {
         classify_http_route("/api/studies/1.2.3.4/archive.zip"),
         "/api/studies/{study}/archive.zip"
     );
+    assert_eq!(
+        classify_http_route("/api/studies/1.2.3.4/route"),
+        "/api/studies/{study}/route"
+    );
+    assert_eq!(classify_http_route("/api/openapi.json"), "/api/openapi.json");
+}
+
+#[hegel::test]
+fn pbt_openapi_spec_and_route_rbac_invariants(tc: TestCase) {
+    use dicom_lance::auth::{required_role_for_request, Role};
+    use dicom_lance::metrics::classify_http_route;
+    use dicom_lance::openapi::build_openapi_spec;
+
+    let spec = build_openapi_spec();
+    assert_eq!(spec["openapi"].as_str(), Some("3.1.0"));
+    assert_eq!(spec["info"]["version"].as_str(), Some(env!("CARGO_PKG_VERSION")));
+    let paths = spec["paths"].as_object().unwrap();
+    for expected in [
+        "/healthz",
+        "/metrics",
+        "/api/openapi.json",
+        "/api/stats",
+        "/api/audit",
+        "/api/tags/bulk",
+        "/api/studies/{study}/archive.zip",
+        "/api/studies/{study}/route",
+        "/dicomweb/studies",
+    ] {
+        assert!(paths.contains_key(expected), "missing OpenAPI path {expected}");
+    }
+
+    let suffix = tc.draw(gs::from_regex(r"[1-9][0-9]{0,8}(\.[1-9][0-9]{0,6}){1,3}"));
+    let uid = format!("2.25.{suffix}");
+    assert_eq!(
+        required_role_for_request(&axum::http::Method::POST, &format!("/api/studies/{uid}/route")),
+        Role::Annotate
+    );
+    assert_eq!(
+        required_role_for_request(&axum::http::Method::GET, "/api/openapi.json"),
+        Role::Read
+    );
+    let normalized = classify_http_route(&format!("/api/studies/{uid}/route"));
+    assert_eq!(normalized, "/api/studies/{study}/route");
+    assert!(!normalized.contains(&suffix));
 }

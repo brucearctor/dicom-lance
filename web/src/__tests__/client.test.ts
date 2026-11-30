@@ -25,6 +25,7 @@ import {
   parseContentDispositionFilename,
   parseTagListInput,
   reembedDatasets,
+  routeStudyToPacs,
   searchByImage,
   type SegmentationMetadata,
   setAuthToken,
@@ -991,6 +992,31 @@ describe('DICOM Lance API helpers', () => {
     expect(zip.filename).toBe('dicom-lance-study-1.2.3.zip');
     expect(zip.blob.size).toBe(4);
     expect(fetchMock.mock.calls[1][0]).toBe('/api/studies/1.2.3/archive.zip');
+  });
+
+  it('routes studies to configured PACS destinations via POST /api/studies/{uid}/route', async () => {
+    setAuthToken('annotate-tok');
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          study_instance_uid: '1.2.3',
+          series_instance_uid: null,
+          destination_ae: 'PACS_ARCHIVE',
+          instances_total: 48,
+          instances_sent: 48,
+          instances_failed: 0,
+          status: 'ok',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const report = await routeStudyToPacs('1.2.3', { destination_ae: 'PACS_ARCHIVE' });
+    expect(report.instances_sent).toBe(48);
+    expect(report.status).toBe('ok');
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/studies/1.2.3/route');
+    expect(fetchMock.mock.calls[0][1]?.method).toBe('POST');
   });
 
   afterEach(() => {
