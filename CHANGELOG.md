@@ -4,6 +4,21 @@ All notable changes to `dicom-lance` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0] - 2026-11-30
+
+### Added
+- **Bulk Cohort Tagging & Patient-Stratified Python ML Dataset Loader (`src/store.rs`, `src/api.rs`, `src/metrics.rs`, `web/src/`, `examples/pylance-embeddings/`)**:
+  - Added single-commit Lance `MergeInsert` bulk tagging (`DicomLanceStore::bulk_update_series_tags`, `POST /api/tags/bulk` with `BulkUpdateTagsRequest` / `BulkTagReport`), `"bulk_tags_updated"` audit logs, and sidebar **Tag Matching** bulk action modal (`bulkUpdateSeriesTags`).
+  - Added `LanceCohortDataset`, `assign_patient_split`, `assign_patient_splits`, and `decode_cohort_tags` in `examples/pylance-embeddings/src/dicom_lance_embed/dataset.py` providing deterministic `patient_id`-grouped `train`/`val`/`test` splits with zero patient/slice leakage, tag & modality filtering, Lance snapshot version pinning, and zero-copy `take_blobs` batch iteration.
+- **Scoped RBAC (`read` / `annotate` / `admin`) & Durable Tamper-Evident Audit Sink (`src/auth.rs`, `src/audit.rs`, `src/api.rs`, `src/main.rs`, `src/metrics.rs`, `web/src/`)**:
+  - Added `Role` (`Read`, `Annotate`, `Admin`) and `AuthContext` in `src/auth.rs` with `--api-token-read` (`API_TOKEN_READ`), `--api-token-annotate` (`API_TOKEN_ANNOTATE`), `--api-token-admin` (`API_TOKEN_ADMIN`) alongside legacy `--api-token` (`API_TOKEN` as `Admin`), enforcing least-privilege route gating and tracking `dicom_lance_auth_forbidden_total`, `rbac_enabled`, and `current_role` in `GET /api/stats`.
+  - Added append-only SHA-256 hash-chained NDJSON audit sink (`AuditSink`, `AuditEntry`, `AuditTailReport`, `verify_audit_file` in `src/audit.rs`) configured via `--audit-log` (`AUDIT_LOG_PATH`) and queryable at Admin `GET /api/audit`, plus role-aware viewer UI (`Role:` badge and disabled write/admin controls when signed in with read/annotate tokens).
+- **DIMSE `C-MOVE` Routing, Study DICOM ZIP Export, & Admin Security Audit Log Inspector (`src/dimse.rs`, `src/part10.rs`, `src/api.rs`, `src/main.rs`, `src/metrics.rs`, `web/src/`)**:
+  - Added Patient Root (`1.2.840.10008.5.1.4.1.2.1.2`) and Study Root (`1.2.840.10008.5.1.4.1.2.2.2`) `C-MOVE-RQ`/`RSP` routing (`handle_c_move`, `send_c_move`, `parse_move_destinations`, `--dimse-move-dest` / `DIMSE_MOVE_DESTINATIONS`, `DIMSE_STATUS_REFUSED_MOVE_DEST_UNKNOWN`, `dicom_lance_dimse_c_move_instances_sent_total`) sharing a single `Arc<AuditSink>` across both the DIMSE SCP and Axum HTTP server.
+  - Added pure-Rust PKZIP 2.0 archive builder & CRC-32 verifier (`build_zip_archive`, `parse_zip_and_verify` in `src/part10.rs`), `GET /api/studies/{study}/archive.zip` (`download_study_zip` packing `manifest.json` + Part-10 `.dcm` files with `study_archive_export` audit events), per-study sidebar **Download ZIP** button, and Admin **Audit Log** responsive `<dialog closedby="any">` inspector modal (`fetchAuditLog`, `SHA-256 Chain Verified`).
+- **Deployment & CI Alignment (`compose.yaml`, `deploy/k8s/dicom-lance.yaml`, `docs/DEPLOYMENT.md`, `.github/workflows/ci.yml`)**:
+  - Updated container image tags to `0.9.0`, added scoped RBAC / `AUDIT_LOG_PATH` / `DIMSE_MOVE_DESTINATIONS` templates to Compose & Kubernetes manifests, and expanded the Docker CI smoke suite to verify `GET /api/stats` RBAC/audit fields, `POST /api/tags/bulk`, `GET /api/studies/{study}/archive.zip`, and `GET /api/audit`.
+
 ## [0.8.0] - 2026-11-29
 
 ### Added

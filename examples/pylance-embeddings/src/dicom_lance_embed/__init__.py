@@ -29,7 +29,7 @@ from dicom_lance_embed.writer import (
     update_embeddings,
 )
 
-__version__ = "0.8.0"
+__version__ = "0.9.0"
 
 __all__ = [
     "EMBEDDING_DIM",

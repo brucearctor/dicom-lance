@@ -1,6 +1,6 @@
 services:
   dicom-lance:
-    image: ghcr.io/brucearctor/dicom-lance:0.8.0
+    image: ghcr.io/brucearctor/dicom-lance:0.9.0
     build:
       context: .
       dockerfile: Dockerfile
@@ -11,7 +11,7 @@ services:
     ports:
       # Bound to loopback by default; place behind a TLS reverse proxy for remote access.
       - "127.0.0.1:8090:8090"
-      # Plain TCP DIMSE C-ECHO / C-STORE SCP; isolate to trusted PACS hosts or VPNs.
+      # Plain TCP DIMSE C-ECHO / C-STORE / C-FIND / C-GET / C-MOVE SCP; isolate to trusted PACS hosts or VPNs.
       - "127.0.0.1:11112:11112"
     environment:
       HOST: "0.0.0.0"
@@ -23,9 +23,15 @@ services:
       DIMSE_STRICT_AE: "${DIMSE_STRICT_AE:-false}"
       # Production hardening (uncomment and set strong values before network exposure):
       # API_TOKEN: "replace-with-strong-random-token"
+      # Or configure scoped RBAC tokens instead of legacy single-token admin access:
+      # API_TOKEN_READ: "replace-with-read-token"
+      # API_TOKEN_ANNOTATE: "replace-with-annotate-token"
+      # API_TOKEN_ADMIN: "replace-with-admin-token"
+      # AUDIT_LOG_PATH: "/data/audit.ndjson"
       # CORS_ORIGINS: "https://viewer.example.org"
       # DEIDENTIFY: "true"
       # DEIDENTIFY_SALT: "replace-with-site-secret-salt"
+      # DIMSE_MOVE_DESTINATIONS: "PACS_ARCHIVE=pacs.internal:104"
       #
       # Optional remote Lance URI (requires `--features cloud` image build):
       # DATASET_URI: "s3://your-bucket/dicom-lance"

@@ -1,6 +1,6 @@
 # Deployment & Operations Guide
 
-`dicom-lance` runs cleanly as a single **CPU-only** container (`no GPU required`) serving HTTP/DICOMweb (`8090`), the Cornerstone3D static viewer, and an optional asynchronous DICOM DIMSE `C-ECHO` / `C-STORE` SCP listener (`11112`) backed by persistent Lance v2.2 storage.
+`dicom-lance` runs cleanly as a single **CPU-only** container (`no GPU required`) serving HTTP/DICOMweb (`8090`), the Cornerstone3D static viewer, and an optional asynchronous DICOM DIMSE `C-ECHO` / `C-STORE` / `C-FIND` / `C-GET` / `C-MOVE` SCP listener (`11112`) backed by persistent Lance v2.2 storage.
 
 > **Research / Non-Diagnostic Use Only**: `dicom-lance` is an experimental reference implementation. Do not deploy without TLS termination, strong authentication tokens, encrypted storage volumes, and your institution's compliance review.
 
@@ -8,7 +8,7 @@
 
 ## 1. Docker Compose (Single-Host)
 
-Start the server with the published image (`ghcr.io/brucearctor/dicom-lance:0.8.0`) and a persistent named Docker volume mounted at `/data`:
+Start the server with the published image (`ghcr.io/brucearctor/dicom-lance:0.9.0`) and a persistent named Docker volume mounted at `/data`:
 
 ```bash
 docker compose up -d
@@ -92,7 +92,7 @@ curl -sf -X POST -H "Authorization: Bearer $API_TOKEN" \
   - **Live Lance v2.2 Gauges**: `dicom_lance_dataset_rows`, `dicom_lance_dataset_fragments`, `dicom_lance_dataset_version`, `dicom_lance_dataset_cache_hits_total`, `dicom_lance_stale_series_embeddings`, `dicom_lance_stale_frames_embeddings`
 - **Study Archive Download**: `GET /api/studies/{study}/archive.zip` (`read` role) streams a verified PKZIP archive containing `manifest.json` and DICOM Part-10 `.dcm` files for all instances in the study (`study_archive_export` audit event).
 - **Authentication & Scoped RBAC**: Configure `API_TOKEN` (legacy `admin` token) or role-scoped `API_TOKEN_READ`, `API_TOKEN_ANNOTATE`, and `API_TOKEN_ADMIN` (`--api-token-read`, `--api-token-annotate`, `--api-token-admin`). `read` permits searches, QIDO/WADO-RS reads, cohort exports, and `/metrics`; `annotate` adds cohort tagging, bulk tagging, measurement SR creation, and STOW-RS; `admin` adds study deletion, ingest, compaction/re-embedding, cache invalidation, and `GET /api/audit`.
-- **Structured & Durable Audit Logs**: Security and lifecycle events (`auth_failure`, `auth_forbidden`, `directory_ingest_blocked`, `ingest`, `study_deleted`, `lance_compaction`, `lance_reembed`, `async_maintenance_job`, `series_tags_updated`, `bulk_tags_updated`, `dimse_association`, `dimse_command`) emit to the `tracing` target `"audit"` without logging PHI or raw tokens (`RUST_LOG=info,audit=info`). When `AUDIT_LOG_PATH` (`--audit-log`) is configured, events also append to a SHA-256 hash-chained NDJSON file queryable and verifiable via Admin `GET /api/audit`.
+- **Structured & Durable Audit Logs**: Security and lifecycle events (`auth_failure`, `auth_forbidden`, `directory_ingest_blocked`, `ingest`, `study_deleted`, `study_archive_export`, `lance_compaction`, `lance_reembed`, `async_maintenance_job`, `series_tags_updated`, `bulk_tags_updated`, `dimse_association`, `dimse_command`) emit to the `tracing` target `"audit"` without logging PHI or raw tokens (`RUST_LOG=info,audit=info`). When `AUDIT_LOG_PATH` (`--audit-log`) is configured, events also append to a SHA-256 hash-chained NDJSON file queryable and verifiable via Admin `GET /api/audit`.
 
 ---
 
@@ -113,5 +113,5 @@ curl -sf -X POST -H "Authorization: Bearer $API_TOKEN" \
 - **Native ARM64 Containers**: Published GHCR images target `linux/amd64`. On Apple Silicon or AWS Graviton hosts, build natively with zero emulation overhead:
 
 ```bash
-docker build -t dicom-lance:0.8.0 .
+docker build -t dicom-lance:0.9.0 .
 ```
