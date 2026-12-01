@@ -227,6 +227,13 @@ export interface DeleteStudyReport {
   frames_deleted: number;
 }
 
+export interface DeleteSeriesReport {
+  study_instance_uid: string;
+  series_instance_uid: string;
+  series_deleted: number;
+  frames_deleted: number;
+}
+
 export interface DatasetVersionInfo {
   version: number;
   timestamp: string;
@@ -811,6 +818,36 @@ export async function fetchSeriesMetadata(
     throw new Error(`WADO-RS metadata failed: ${res.status}`);
   }
   return (await res.json()) as Record<string, unknown>[];
+}
+
+export async function fetchInstanceWadoMetadata(
+  studyUid: string,
+  seriesUid: string,
+  sopUid: string,
+): Promise<Record<string, unknown>[]> {
+  const res = await apiFetch(
+    `/dicomweb/studies/${encodeURIComponent(studyUid)}/series/${encodeURIComponent(seriesUid)}/instances/${encodeURIComponent(sopUid)}/metadata`,
+    { headers: { Accept: 'application/dicom+json' } },
+  );
+  if (!res.ok) {
+    throw new Error(`WADO-RS instance metadata failed: ${res.status}`);
+  }
+  return (await res.json()) as Record<string, unknown>[];
+}
+
+export async function deleteSeries(
+  studyUid: string,
+  seriesUid: string,
+): Promise<DeleteSeriesReport> {
+  const res = await apiFetch(
+    `/api/studies/${encodeURIComponent(studyUid)}/series/${encodeURIComponent(seriesUid)}`,
+    { method: 'DELETE' },
+  );
+  if (!res.ok) {
+    const body = await res.text();
+    throw new Error(`Delete series failed (${res.status}): ${body}`);
+  }
+  return (await res.json()) as DeleteSeriesReport;
 }
 
 export async function fetchFramesManifest(

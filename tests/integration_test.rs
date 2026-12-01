@@ -5891,3 +5891,208 @@ async fn test_v010_retention_policy_dry_run_tag_protection_and_apply() {
     assert!(metrics_text.contains(r#"dicom_lance_retention_runs_total{mode="dry_run"} 1"#));
     assert!(metrics_text.contains(r#"dicom_lance_retention_runs_total{mode="apply"} 1"#));
 }
+
+#[tokio::test]
+async fn test_v011_wado_study_instance_metadata_and_series_delete() {
+    let dir = tempfile::tempdir().unwrap();
+    let audit_path = dir.path().join("v011-audit.ndjson");
+    let store = Arc::new(DicomLanceStore::new(dir.path()));
+    seed_phantoms_into_store(&store).await.unwrap();
+
+    let metrics = Arc::new(AppMetrics::new());
+    let audit = Arc::new(dicom_lance::audit::AuditSink::open(&audit_path).unwrap());
+    let read_tok = "v011-read-token";
+    let ann_tok = "v011-annotate-token";
+    let admin_tok = "v011-admin-token";
+    let cfg = ServerConfig {
+        read_tokens: vec![read_tok.to_string()],
+        annotate_tokens: vec![ann_tok.to_string()],
+        admin_tokens: vec![admin_tok.to_string()],
+        audit_log_path: Some(audit_path.clone()),
+        ..ServerConfig::default()
+    };
+    let app = dicom_lance::api::build_router_with_metrics_jobs_and_audit(
+        store.clone(),
+        None,
+        cfg,
+        Arc::clone(&metrics),
+        Arc::new(dicom_lance::jobs::JobManager::new()),
+        Arc::clone(&audit),
+    );
+
+    // 1. Study-level PS3.18 WADO-RS metadata covers all instances across CT + SEG + SR series
+    let study_meta_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/dicomweb/studies/{CT_STUDY_UID}/metadata"))
+                .header(header::AUTHORIZATION, format!("Bearer {read_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(study_meta_res.status(), StatusCode::OK);
+    assert_eq!(
+        study_meta_res
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("application/dicom+json")
+    );
+    let study_meta: Vec<serde_json::Value> = serde_json::from_slice(
+        &study_meta_res.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    // 64 CT slices + 1 multi-frame SEG instance (SR has 0 frame rows)
+    assert_eq!(study_meta.len(), CT_SLICES + 1);
+    assert!(study_meta
+        .iter()
+        .any(|d| d["0020000E"]["Value"][0].as_str() == Some(CT_SERIES_UID)));
+    assert!(study_meta
+        .iter()
+        .any(|d| d["0020000E"]["Value"][0].as_str() == Some(CT_SEG_SERIES_UID)));
+
+    // 2. Instance-level PS3.18 WADO-RS metadata returns 1-element array matching that SOP UID
+    let manifest = store
+        .get_series_frame_descriptors(CT_STUDY_UID, CT_SERIES_UID)
+        .await
+        .unwrap();
+    let target_sop = &manifest[0].sop_instance_uid;
+    let inst_meta_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/dicomweb/studies/{CT_STUDY_UID}/series/{CT_SERIES_UID}/instances/{target_sop}/metadata"
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {read_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(inst_meta_res.status(), StatusCode::OK);
+    assert_eq!(
+        inst_meta_res
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("application/dicom+json")
+    );
+    let inst_meta: Vec<serde_json::Value> = serde_json::from_slice(
+        &inst_meta_res.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(inst_meta.len(), 1);
+    assert_eq!(inst_meta[0]["00080018"]["Value"][0].as_str(), Some(target_sop.as_str()));
+
+    let missing_inst_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/dicomweb/studies/{CT_STUDY_UID}/series/{CT_SERIES_UID}/instances/1.2.3.404/metadata"
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {read_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_inst_res.status(), StatusCode::NOT_FOUND);
+
+    // 3. Series-level delete requires Admin (403 for Annotate, 200 for Admin)
+    let forbidden_del = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/studies/{CT_STUDY_UID}/series/{CT_SEG_SERIES_UID}"))
+                .header(header::AUTHORIZATION, format!("Bearer {ann_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(forbidden_del.status(), StatusCode::FORBIDDEN);
+
+    let del_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/studies/{CT_STUDY_UID}/series/{CT_SEG_SERIES_UID}"))
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_res.status(), StatusCode::OK);
+    let del_json: serde_json::Value = serde_json::from_slice(
+        &del_res.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(del_json["study_instance_uid"], CT_STUDY_UID);
+    assert_eq!(del_json["series_instance_uid"], CT_SEG_SERIES_UID);
+    assert_eq!(del_json["series_deleted"], 1);
+    assert!(del_json["frames_deleted"].as_u64().unwrap() >= 1);
+
+    // Deleted SEG series returns 404, while sibling CT series in the same study remains intact
+    let seg_meta_after = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/dicomweb/studies/{CT_STUDY_UID}/series/{CT_SEG_SERIES_UID}/metadata"
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {read_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(seg_meta_after.status(), StatusCode::NOT_FOUND);
+
+    let ct_meta_after = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/dicomweb/studies/{CT_STUDY_UID}/series/{CT_SERIES_UID}/metadata"
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {read_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ct_meta_after.status(), StatusCode::OK);
+
+    // 4. Verify durable audit entry + Prometheus series_deleted counter
+    let audit_report = audit.read_tail_and_verify(20);
+    assert!(audit_report.chain_valid, "{:?}", audit_report.error);
+    assert!(audit_report.entries.iter().any(|e| {
+        e.event == "series_deleted"
+            && e.outcome == "ok"
+            && e.details["series_instance_uid"] == CT_SEG_SERIES_UID
+    }));
+
+    let metrics_res = app
+        .oneshot(
+            Request::builder()
+                .uri("/metrics")
+                .header(header::AUTHORIZATION, format!("Bearer {read_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(metrics_res.status(), StatusCode::OK);
+    let metrics_text = String::from_utf8(
+        metrics_res.into_body().collect().await.unwrap().to_bytes().to_vec(),
+    )
+    .unwrap();
+    assert!(metrics_text.contains("dicom_lance_series_deleted_total 1"));
+}

@@ -1510,3 +1510,126 @@ dialog.audit-dialog[open] {
     grid-template-columns: 1fr;
   }
 }
+
+.header-inspector-panel {
+  width: 360px;
+}
+
+.header-inspector-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.header-inspector-actions .btn {
+  min-height: 28px;
+  min-width: 28px;
+}
+
+.header-tag-table-wrap {
+  overflow: auto;
+  max-inline-size: 100%;
+  max-block-size: min(460px, 60vh);
+  border: 1px solid #334155;
+  border-radius: 0.35rem;
+  background-color: #020617;
+  container-type: inline-size;
+}
+
+.header-tag-table-wrap:focus-visible {
+  outline: 2px solid #38bdf8;
+  outline-offset: 2px;
+}
+
+.header-tag-table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 0.74rem;
+  color: #f8fafc;
+  --label-2: "VR";
+  --label-3: "Keyword";
+  --label-4: "Value";
+}
+
+.header-tag-table thead {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 2;
+  background-color: #1e293b;
+}
+
+.header-tag-table th,
+.header-tag-table td {
+  padding: 0.32rem 0.4rem;
+  border-bottom: 1px solid #1e293b;
+  text-align: left;
+  vertical-align: top;
+}
+
+.header-tag-id {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  color: #7dd3fc;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+.header-tag-vr {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  color: #cbd5e1;
+  white-space: nowrap;
+}
+
+.header-tag-kw {
+  color: #e2e8f0;
+  word-break: break-word;
+}
+
+.header-tag-val {
+  color: #f8fafc;
+  word-break: break-word;
+}
+
+@container (width < 300px) {
+  .header-tag-table,
+  .header-tag-table thead,
+  .header-tag-table tbody,
+  .header-tag-table tr,
+  .header-tag-table th,
+  .header-tag-table td {
+    display: block;
+  }
+
+  .header-tag-table thead {
+    display: none;
+  }
+
+  .header-tag-table tr {
+    padding: 0.35rem 0.45rem;
+    border-bottom: 1px solid #334155;
+  }
+
+  .header-tag-table tbody th,
+  .header-tag-table tbody td {
+    border-bottom: none;
+    padding: 0.1rem 0;
+  }
+
+  .header-tag-table td:nth-child(2)::before {
+    content: var(--label-2) ": ";
+    color: #94a3b8;
+    font-weight: 600;
+  }
+
+  .header-tag-table td:nth-child(3)::before {
+    content: var(--label-3) ": ";
+    color: #94a3b8;
+    font-weight: 600;
+  }
+
+  .header-tag-table td:nth-child(4)::before {
+    content: var(--label-4) ": ";
+    color: #94a3b8;
+    font-weight: 600;
+  }
+}

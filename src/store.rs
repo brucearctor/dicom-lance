@@ -518,6 +518,14 @@ pub struct DeleteStudyReport {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeleteSeriesReport {
+    pub study_instance_uid: String,
+    pub series_instance_uid: String,
+    pub series_deleted: u64,
+    pub frames_deleted: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MaintenanceOptions {
     pub retain_versions: usize,
     pub delete_unverified: bool,
@@ -1000,6 +1008,71 @@ impl DicomLanceStore {
 
         let _guard = self.write_lock.lock().await;
 
+        // Preserve existing cohort_tags on re-ingest unless caller explicitly provided tags,
+        // and discover which ingested series already exist so new-series bulk ingests skip
+        // scanning dicom_frames.lance altogether.
+        let mut existing_series_keys: HashSet<(String, String)> = HashSet::new();
+        if let Some(existing_ds) = self.open_opt(&self.series_uri()).await? {
+            if existing_ds.count_rows(None).await? > 0 {
+                let has_cohort_tags = existing_ds.schema().field("cohort_tags").is_some();
+                let mut proj = vec!["study_instance_uid", "series_instance_uid"];
+                if has_cohort_tags {
+                    proj.push("cohort_tags");
+                }
+                let mut series_filter_literals = Vec::new();
+                let mut seen_filter_series = HashSet::new();
+                for rec in &series_records {
+                    if seen_filter_series.insert(rec.series_instance_uid.clone()) {
+                        let safe =
+                            validate_sql_literal(&rec.series_instance_uid, "series_instance_uid")?;
+                        series_filter_literals.push(format!("'{safe}'"));
+                    }
+                }
+                if !series_filter_literals.is_empty() {
+                    let mut tag_scan = existing_ds.scan();
+                    tag_scan.project(&proj)?;
+                    tag_scan.filter(&format!(
+                        "series_instance_uid IN ({})",
+                        series_filter_literals.join(", ")
+                    ))?;
+                    let batches: Vec<RecordBatch> =
+                        tag_scan.try_into_stream().await?.try_collect().await?;
+                    let mut existing_tags: HashMap<(String, String), Vec<String>> = HashMap::new();
+                    for batch in &batches {
+                        let studies = batch["study_instance_uid"].as_string::<i32>();
+                        let series_uids = batch["series_instance_uid"].as_string::<i32>();
+                        let tags_col = has_cohort_tags
+                            .then(|| batch["cohort_tags"].as_string::<i32>());
+                        for i in 0..batch.num_rows() {
+                            let key = (
+                                studies.value(i).to_string(),
+                                series_uids.value(i).to_string(),
+                            );
+                            existing_series_keys.insert(key.clone());
+                            if let Some(tags) = tags_col {
+                                if !tags.is_null(i) {
+                                    let decoded = decode_cohort_tags(Some(tags.value(i)));
+                                    if !decoded.is_empty() {
+                                        existing_tags.insert(key, decoded);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for rec in &mut series_records {
+                        if rec.cohort_tags.is_empty() {
+                            if let Some(prev) = existing_tags.get(&(
+                                rec.study_instance_uid.clone(),
+                                rec.series_instance_uid.clone(),
+                            )) {
+                                rec.cohort_tags = prev.clone();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let frames_ds_opt = if let Some(batch) = frames_batch {
             let mut frames_ds = self
                 .upsert_dataset(
@@ -1021,24 +1094,34 @@ impl DicomLanceStore {
             self.open_opt(&self.frames_uri()).await?.map(Arc::new)
         };
 
-        // Reconcile series frame counts across all stored frames for the affected series
-        // so single-slice / incremental C-STORE or STOW-RS uploads converge accurately.
+        // Reconcile series frame counts ONLY for series that already existed (incremental
+        // C-STORE / STOW-RS appends) or had duplicate items in this batch — zero overhead
+        // for fresh bulk ingests.
         if let Some(frames_ds_ref) = frames_ds_opt.as_ref() {
-            let mut series_literals = Vec::new();
-            let mut seen_series = HashSet::new();
+            let mut rec_occurrences: HashMap<(String, String), usize> = HashMap::new();
             for rec in &series_records {
-                if seen_series.insert(rec.series_instance_uid.clone()) {
+                *rec_occurrences
+                    .entry((rec.study_instance_uid.clone(), rec.series_instance_uid.clone()))
+                    .or_insert(0) += 1;
+            }
+            let mut reconcile_literals = Vec::new();
+            let mut seen_reconcile = HashSet::new();
+            for rec in &series_records {
+                let key = (rec.study_instance_uid.clone(), rec.series_instance_uid.clone());
+                let needs_reconcile = existing_series_keys.contains(&key)
+                    || rec_occurrences.get(&key).copied().unwrap_or(0) > 1;
+                if needs_reconcile && seen_reconcile.insert(rec.series_instance_uid.clone()) {
                     let safe =
                         validate_sql_literal(&rec.series_instance_uid, "series_instance_uid")?;
-                    series_literals.push(format!("'{safe}'"));
+                    reconcile_literals.push(format!("'{safe}'"));
                 }
             }
-            if !series_literals.is_empty() {
+            if !reconcile_literals.is_empty() {
                 let mut count_scan = frames_ds_ref.scan();
                 count_scan.project(&["study_instance_uid", "series_instance_uid"])?;
                 count_scan.filter(&format!(
                     "series_instance_uid IN ({})",
-                    series_literals.join(", ")
+                    reconcile_literals.join(", ")
                 ))?;
                 let batches: Vec<RecordBatch> =
                     count_scan.try_into_stream().await?.try_collect().await?;
@@ -1062,49 +1145,6 @@ impl DicomLanceStore {
                     )) {
                         if cnt > 0 {
                             rec.frame_count = cnt;
-                        }
-                    }
-                }
-            }
-        }
-
-        // Preserve existing cohort_tags on re-ingest unless caller explicitly provided tags.
-        if let Some(existing_ds) = self.open_opt(&self.series_uri()).await? {
-            if existing_ds.schema().field("cohort_tags").is_some()
-                && existing_ds.count_rows(None).await? > 0
-            {
-                let mut tag_scan = existing_ds.scan();
-                tag_scan.project(&[
-                    "study_instance_uid",
-                    "series_instance_uid",
-                    "cohort_tags",
-                ])?;
-                let batches: Vec<RecordBatch> =
-                    tag_scan.try_into_stream().await?.try_collect().await?;
-                let mut existing_tags: HashMap<(String, String), Vec<String>> = HashMap::new();
-                for batch in &batches {
-                    let studies = batch["study_instance_uid"].as_string::<i32>();
-                    let series_uids = batch["series_instance_uid"].as_string::<i32>();
-                    let tags_col = batch["cohort_tags"].as_string::<i32>();
-                    for i in 0..batch.num_rows() {
-                        if !tags_col.is_null(i) {
-                            let decoded = decode_cohort_tags(Some(tags_col.value(i)));
-                            if !decoded.is_empty() {
-                                existing_tags.insert(
-                                    (studies.value(i).to_string(), series_uids.value(i).to_string()),
-                                    decoded,
-                                );
-                            }
-                        }
-                    }
-                }
-                for rec in &mut series_records {
-                    if rec.cohort_tags.is_empty() {
-                        if let Some(prev) = existing_tags.get(&(
-                            rec.study_instance_uid.clone(),
-                            rec.series_instance_uid.clone(),
-                        )) {
-                            rec.cohort_tags = prev.clone();
                         }
                     }
                 }
@@ -2031,6 +2071,63 @@ impl DicomLanceStore {
         Ok(None)
     }
 
+    /// Returns PS3.18 WADO-RS metadata JSON objects for every SOP instance in a study
+    /// with zero `pixel_frame_blob` I/O.
+    pub async fn get_study_wado_metadata(
+        &self,
+        study_uid: &str,
+    ) -> Result<Vec<serde_json::Value>, StoreError> {
+        let Some(dataset) = self.get_frames_dataset().await? else {
+            return Ok(Vec::new());
+        };
+        let safe_study = validate_sql_literal(study_uid, "study_instance_uid")?;
+
+        let mut scanner = dataset.scan();
+        // Deliberately project ONLY metadata columns — zero pixel_frame_blob I/O.
+        scanner.project(&[
+            "series_instance_uid",
+            "sop_instance_uid",
+            "frame_number",
+            "slice_sort_index",
+            "dicom_json_header",
+        ])?;
+        scanner.filter(&format!("study_instance_uid = '{safe_study}'"))?;
+
+        let batches: Vec<RecordBatch> = scanner.try_into_stream().await?.try_collect().await?;
+        let mut rows: Vec<(String, i32, i32, String, String)> = Vec::new();
+        for batch in batches {
+            let series_uids = batch["series_instance_uid"].as_string::<i32>();
+            let sops = batch["sop_instance_uid"].as_string::<i32>();
+            let frames = batch["frame_number"].as_primitive::<Int32Type>();
+            let sorts = batch["slice_sort_index"].as_primitive::<Int32Type>();
+            let jsons = batch["dicom_json_header"].as_string::<i32>();
+            for i in 0..batch.num_rows() {
+                rows.push((
+                    series_uids.value(i).to_string(),
+                    sops_sort_key(sorts.value(i)),
+                    frames.value(i),
+                    sops.value(i).to_string(),
+                    jsons.value(i).to_string(),
+                ));
+            }
+        }
+
+        rows.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.3.cmp(&b.3))
+        });
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for (series_uid, _, _, sop, json_str) in rows {
+            if seen.insert((series_uid, sop)) {
+                out.push(serde_json::from_str(&json_str)?);
+            }
+        }
+        Ok(out)
+    }
+
     pub async fn get_series_wado_metadata(
         &self,
         study_uid: &str,
@@ -2080,6 +2177,47 @@ impl DicomLanceStore {
             }
         }
         Ok(out)
+    }
+
+    /// Returns the single-element PS3.18 WADO-RS metadata JSON array for a SOP instance
+    /// with zero `pixel_frame_blob` I/O.
+    pub async fn get_instance_wado_metadata(
+        &self,
+        study_uid: &str,
+        series_uid: &str,
+        sop_uid: &str,
+    ) -> Result<Vec<serde_json::Value>, StoreError> {
+        let Some(dataset) = self.get_frames_dataset().await? else {
+            return Ok(Vec::new());
+        };
+        let safe_study = validate_sql_literal(study_uid, "study_instance_uid")?;
+        let safe_series = validate_sql_literal(series_uid, "series_instance_uid")?;
+        let safe_sop = validate_sql_literal(sop_uid, "sop_instance_uid")?;
+
+        let mut scanner = dataset.scan();
+        // Deliberately project ONLY metadata columns — zero pixel_frame_blob I/O.
+        scanner.project(&["frame_number", "dicom_json_header"])?;
+        scanner.filter(&format!(
+            "study_instance_uid = '{safe_study}' AND series_instance_uid = '{safe_series}' AND sop_instance_uid = '{safe_sop}'"
+        ))?;
+
+        let batches: Vec<RecordBatch> = scanner.try_into_stream().await?.try_collect().await?;
+        let mut best: Option<(i32, String)> = None;
+        for batch in batches {
+            let frames = batch["frame_number"].as_primitive::<Int32Type>();
+            let jsons = batch["dicom_json_header"].as_string::<i32>();
+            for i in 0..batch.num_rows() {
+                let frame_no = frames.value(i);
+                let replace = best.as_ref().is_none_or(|(prev, _)| frame_no < *prev);
+                if replace {
+                    best = Some((frame_no, jsons.value(i).to_string()));
+                }
+            }
+        }
+        match best {
+            Some((_, json_str)) => Ok(vec![serde_json::from_str(&json_str)?]),
+            None => Ok(Vec::new()),
+        }
     }
 
     pub async fn get_series_frame_descriptors(
@@ -3695,6 +3833,52 @@ impl DicomLanceStore {
 
         Ok(DeleteStudyReport {
             study_instance_uid: safe_study,
+            series_deleted: series_del.num_deleted_rows,
+            frames_deleted,
+        })
+    }
+
+    /// Deletes a single DICOM series and all of its frame rows across both Lance datasets.
+    pub async fn delete_series(
+        &self,
+        study_uid: &str,
+        series_uid: &str,
+    ) -> Result<DeleteSeriesReport, StoreError> {
+        let safe_study = validate_sql_literal(study_uid, "study_instance_uid")?;
+        let safe_series = validate_sql_literal(series_uid, "series_instance_uid")?;
+        let predicate =
+            format!("study_instance_uid = '{safe_study}' AND series_instance_uid = '{safe_series}'");
+
+        let _guard = self.write_lock.lock().await;
+
+        let Some(mut series_ds) = self.open_opt(&self.series_uri()).await? else {
+            return Err(StoreError::NotFound(format!(
+                "series not found: {safe_series}"
+            )));
+        };
+
+        let series_del = series_ds.delete(&predicate).await?;
+        let mut frames_deleted = 0;
+        if let Some(mut frames_ds) = self.open_opt(&self.frames_uri()).await? {
+            let frames_del = frames_ds.delete(&predicate).await?;
+            frames_deleted = frames_del.num_deleted_rows;
+            if frames_deleted > 0 {
+                *self.frames_cache.write().await = Some(Arc::new(frames_ds));
+            }
+        }
+
+        if series_del.num_deleted_rows == 0 && frames_deleted == 0 {
+            return Err(StoreError::NotFound(format!(
+                "series not found: {safe_series}"
+            )));
+        }
+        if series_del.num_deleted_rows > 0 {
+            *self.series_cache.write().await = Some(Arc::new(series_ds));
+        }
+
+        Ok(DeleteSeriesReport {
+            study_instance_uid: safe_study,
+            series_instance_uid: safe_series,
             series_deleted: series_del.num_deleted_rows,
             frames_deleted,
         })

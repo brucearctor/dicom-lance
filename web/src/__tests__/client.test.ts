@@ -11,11 +11,13 @@ import {
   computeVoiRange,
   createMeasurementSrDicom,
   createMeasurementSrDirect,
+  deleteSeries,
   deleteStudy,
   downloadCohortExport,
   downloadStudyZip,
   fetchAuditLog,
   fetchDatasetVersions,
+  fetchInstanceWadoMetadata,
   fetchJob,
   fetchJobs,
   type FrameDescriptor,
@@ -36,6 +38,11 @@ import {
   updateSeriesTags,
   uploadDicomFiles,
 } from '../api/client';
+import {
+  extractDicomTagRows,
+  filterDicomTagRows,
+  formatDicomJsonValue,
+} from '../cornerstone/dicomTags';
 import {
   collectMeasurementsForSeries,
   type CornerstoneAnnotationLike,
@@ -1059,6 +1066,72 @@ describe('DICOM Lance API helpers', () => {
     expect(report.protected_by_tags).toBe(2);
     expect(fetchMock.mock.calls[0][0]).toBe('/api/maintenance/retention');
     expect(fetchMock.mock.calls[0][1]?.method).toBe('POST');
+  });
+
+  it('fetches PS3.18 instance metadata, deletes a single series, and formats/filters DICOM tags', async () => {
+    setAuthToken('admin-tok');
+    const sampleDoc = {
+      '00280010': { vr: 'US', Value: [512] },
+      '00100010': { vr: 'PN', Value: [{ Alphabetic: 'Rivera^Elena' }] },
+      '00080060': { vr: 'CS', Value: ['CT'] },
+      '00620002': { vr: 'SQ', Value: [{ '00620005': { vr: 'LO', Value: ['Nodule'] } }] },
+    };
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify([sampleDoc]), {
+          status: 200,
+          headers: { 'Content-Type': 'application/dicom+json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            study_instance_uid: '1.2.3',
+            series_instance_uid: '1.2.3.4',
+            series_deleted: 1,
+            frames_deleted: 16,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const docs = await fetchInstanceWadoMetadata('1.2.3', '1.2.3.4', '1.2.3.4.5');
+    expect(docs).toHaveLength(1);
+    expect(fetchMock.mock.calls[0][0]).toBe(
+      '/dicomweb/studies/1.2.3/series/1.2.3.4/instances/1.2.3.4.5/metadata',
+    );
+    expect(new Headers(fetchMock.mock.calls[0][1].headers).get('Accept')).toBe(
+      'application/dicom+json',
+    );
+
+    const rows = extractDicomTagRows(docs[0]);
+    expect(rows.map((r) => r.rawTag)).toEqual([
+      '00080060',
+      '00100010',
+      '00280010',
+      '00620002',
+    ]);
+    expect(rows[1]).toEqual({
+      tag: '(0010,0010)',
+      rawTag: '00100010',
+      vr: 'PN',
+      keyword: 'PatientName',
+      value: 'Rivera^Elena',
+    });
+    expect(rows[3].value).toBe('[1 sequence item]');
+    expect(formatDicomJsonValue({ vr: 'OB', BulkDataURI: '/bulk/1' })).toBe(
+      '[BulkDataURI: /bulk/1]',
+    );
+    expect(filterDicomTagRows(rows, 'patientname')).toHaveLength(1);
+    expect(filterDicomTagRows(rows, '512')[0].keyword).toBe('Rows');
+
+    const del = await deleteSeries('1.2.3', '1.2.3.4');
+    expect(del.series_deleted).toBe(1);
+    expect(del.frames_deleted).toBe(16);
+    expect(fetchMock.mock.calls[1][0]).toBe('/api/studies/1.2.3/series/1.2.3.4');
+    expect(fetchMock.mock.calls[1][1]?.method).toBe('DELETE');
   });
 
   afterEach(() => {

@@ -2576,9 +2576,13 @@ fn pbt_openapi_spec_and_route_rbac_invariants(tc: TestCase) {
         "/api/stats",
         "/api/audit",
         "/api/tags/bulk",
+        "/api/studies/{study}",
+        "/api/studies/{study}/series/{series}",
         "/api/studies/{study}/archive.zip",
         "/api/studies/{study}/route",
         "/dicomweb/studies",
+        "/dicomweb/studies/{study}/metadata",
+        "/dicomweb/studies/{study}/series/{series}/instances/{sop}/metadata",
     ] {
         assert!(paths.contains_key(expected), "missing OpenAPI path {expected}");
     }
@@ -2588,6 +2592,41 @@ fn pbt_openapi_spec_and_route_rbac_invariants(tc: TestCase) {
     assert_eq!(
         required_role_for_request(&axum::http::Method::POST, &format!("/api/studies/{uid}/route")),
         Role::Annotate
+    );
+    assert_eq!(
+        required_role_for_request(
+            &axum::http::Method::DELETE,
+            &format!("/api/studies/{uid}/series/{uid}.1")
+        ),
+        Role::Admin
+    );
+    assert_eq!(
+        required_role_for_request(
+            &axum::http::Method::GET,
+            &format!("/dicomweb/studies/{uid}/metadata")
+        ),
+        Role::Read
+    );
+    assert_eq!(
+        required_role_for_request(
+            &axum::http::Method::GET,
+            &format!("/dicomweb/studies/{uid}/series/{uid}.1/instances/{uid}.2/metadata")
+        ),
+        Role::Read
+    );
+    assert_eq!(
+        classify_http_route(&format!("/api/studies/{uid}/series/{uid}.1")),
+        "/api/studies/{study}/series/{series}"
+    );
+    assert_eq!(
+        classify_http_route(&format!("/dicomweb/studies/{uid}/metadata")),
+        "/dicomweb/studies/{study}/metadata"
+    );
+    assert_eq!(
+        classify_http_route(&format!(
+            "/dicomweb/studies/{uid}/series/{uid}.1/instances/{uid}.2/metadata"
+        )),
+        "/dicomweb/.../instances/{sop}/metadata"
     );
     assert_eq!(
         required_role_for_request(&axum::http::Method::GET, "/api/openapi.json"),

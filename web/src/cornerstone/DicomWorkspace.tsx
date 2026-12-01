@@ -25,6 +25,7 @@ import {
   createMeasurementSrDicom,
   createMeasurementSrDirect,
   fetchFramesManifest,
+  fetchInstanceWadoMetadata,
   fetchSeriesMetadata,
   fetchSeriesSegmentations,
   fetchSimilarFrames,
@@ -38,6 +39,7 @@ import {
   updateSeriesTags,
 } from '../api/client';
 import { getCompareSyncBasis, resolveCompareSliceIndex } from './compareSync';
+import { extractDicomTagRows, filterDicomTagRows } from './dicomTags';
 import { initCornerstoneOnce, prepareSeriesImageIds, type ToolMode } from './init';
 import {
   collectMeasurementsForSeries,
@@ -135,6 +137,8 @@ export function DicomWorkspace({
   onCatalogUpdated,
 }: DicomWorkspaceProps) {
   const rawUid = useId().replace(/:/g, '_');
+  const headerTitleId = useId();
+  const headerFilterId = useId();
   const engineId = `lance_engine_${rawUid}`;
   const toolGroupId = `lance_tg_${rawUid}`;
 
@@ -189,6 +193,12 @@ export function DicomWorkspace({
   const [tagsSaving, setTagsSaving] = useState<boolean>(false);
   const [tagError, setTagError] = useState<string | null>(null);
   const [tagStatus, setTagStatus] = useState<string | null>(null);
+  const [showHeaderInspector, setShowHeaderInspector] = useState<boolean>(false);
+  const [headerFilter, setHeaderFilter] = useState<string>('');
+  const [headerLoading, setHeaderLoading] = useState<boolean>(false);
+  const [headerError, setHeaderError] = useState<string | null>(null);
+  const [headerDoc, setHeaderDoc] = useState<Record<string, unknown> | null>(null);
+  const [headerCopyStatus, setHeaderCopyStatus] = useState<string | null>(null);
   const [mprFocalPoint, setMprFocalPoint] = useState<[number, number, number] | null>(null);
 
   const toolbarRef = useRef<HTMLDivElement | null>(null);
@@ -196,6 +206,7 @@ export function DicomWorkspace({
   const compareLeftElRef = useRef<HTMLDivElement | null>(null);
   const compareRightElRef = useRef<HTMLDivElement | null>(null);
   const tagInputRef = useRef<HTMLInputElement | null>(null);
+  const headerCacheRef = useRef<Map<string, Record<string, unknown>>>(new Map());
   const segCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const segMaskCacheRef = useRef<Map<string, Uint8Array>>(new Map());
   const axialElRef = useRef<HTMLDivElement | null>(null);
@@ -285,6 +296,13 @@ export function DicomWorkspace({
     setTagInteracted(false);
     setTagError(null);
     setTagStatus(null);
+    setShowHeaderInspector(false);
+    setHeaderFilter('');
+    setHeaderLoading(false);
+    setHeaderError(null);
+    setHeaderDoc(null);
+    setHeaderCopyStatus(null);
+    headerCacheRef.current.clear();
     setMprFocalPoint(null);
   }, [series?.series_instance_uid]);
 
@@ -1185,6 +1203,7 @@ export function DicomWorkspace({
     setShowMeasurements(false);
     setShowReports(false);
     setShowTags(false);
+    setShowHeaderInspector(false);
     setShowSimilar(true);
     setSimilarLoading(true);
     setSimilarError(null);
@@ -1209,6 +1228,7 @@ export function DicomWorkspace({
     setShowSimilar(false);
     setShowReports(false);
     setShowTags(false);
+    setShowHeaderInspector(false);
     setShowMeasurements((prev) => !prev);
     syncMeasurements();
   };
@@ -1217,6 +1237,7 @@ export function DicomWorkspace({
     setShowSimilar(false);
     setShowMeasurements(false);
     setShowTags(false);
+    setShowHeaderInspector(false);
     setReportCopyStatus(null);
     setShowReports((prev) => !prev);
   };
@@ -1225,10 +1246,80 @@ export function DicomWorkspace({
     setShowSimilar(false);
     setShowMeasurements(false);
     setShowReports(false);
+    setShowHeaderInspector(false);
     setTagError(null);
     setTagStatus(null);
     setTagInteracted(false);
     setShowTags((prev) => !prev);
+  };
+
+  const handleToggleHeaderInspector = () => {
+    setShowSimilar(false);
+    setShowMeasurements(false);
+    setShowReports(false);
+    setShowTags(false);
+    setHeaderCopyStatus(null);
+    setShowHeaderInspector((prev) => !prev);
+  };
+
+  useEffect(() => {
+    if (!showHeaderInspector || !series || !activeFrame?.sop_instance_uid) {
+      return;
+    }
+    const sopUid = activeFrame.sop_instance_uid;
+    const cached = headerCacheRef.current.get(sopUid);
+    if (cached) {
+      setHeaderDoc(cached);
+      setHeaderError(null);
+      setHeaderLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setHeaderLoading(true);
+    setHeaderError(null);
+    void fetchInstanceWadoMetadata(
+      series.study_instance_uid,
+      series.series_instance_uid,
+      sopUid,
+    )
+      .then((docs) => {
+        if (cancelled) return;
+        const first = docs[0] ?? {};
+        headerCacheRef.current.set(sopUid, first);
+        setHeaderDoc(first);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setHeaderError(
+          err instanceof Error ? err.message : 'Failed to load instance DICOM metadata',
+        );
+        setHeaderDoc(null);
+      })
+      .finally(() => {
+        if (!cancelled) setHeaderLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [showHeaderInspector, series, activeFrame?.sop_instance_uid]);
+
+  const allHeaderRows = useMemo(
+    () => (headerDoc ? extractDicomTagRows(headerDoc) : []),
+    [headerDoc],
+  );
+  const filteredHeaderRows = useMemo(
+    () => filterDicomTagRows(allHeaderRows, headerFilter),
+    [allHeaderRows, headerFilter],
+  );
+
+  const handleCopyHeaderJson = async () => {
+    if (!headerDoc) return;
+    try {
+      await navigator.clipboard.writeText(JSON.stringify(headerDoc, null, 2));
+      setHeaderCopyStatus('Copied PS3.18 DICOM JSON to clipboard.');
+    } catch {
+      setHeaderCopyStatus('Clipboard copy unavailable in this browser.');
+    }
   };
 
   const normalizedTagCandidate = tagInput.trim().toLowerCase();
@@ -1589,7 +1680,8 @@ export function DicomWorkspace({
           viewMode,
           isVolumetric: Boolean(series?.is_volumetric),
           hasSegmentations: segmentations.length > 0,
-          hasOpenDrawer: showSimilar || showMeasurements || showReports || showTags,
+          hasOpenDrawer:
+            showSimilar || showMeasurements || showReports || showTags || showHeaderInspector,
           presetCount: activePresets.length,
         },
       );
@@ -1602,6 +1694,7 @@ export function DicomWorkspace({
           setShowMeasurements(false);
           setShowReports(false);
           setShowTags(false);
+          setShowHeaderInspector(false);
           break;
         case 'sliceDelta': {
           const next = Math.min(Math.max(0, sliceIndex + action.delta), Math.max(0, frames.length - 1));
@@ -1638,6 +1731,7 @@ export function DicomWorkspace({
     showMeasurements,
     showReports,
     showTags,
+    showHeaderInspector,
     activePresets,
     sliceIndex,
     frames.length,
@@ -1841,6 +1935,16 @@ export function DicomWorkspace({
             onClick={handleToggleTags}
           >
             {localTags.length > 0 ? `Tags (${localTags.length})` : 'Tags'}
+          </button>
+          <button
+            type="button"
+            className="btn"
+            disabled={!activeFrame}
+            aria-expanded={showHeaderInspector}
+            title="Inspect active slice DICOM header tags (PS3.18 WADO-RS)"
+            onClick={handleToggleHeaderInspector}
+          >
+            Header
           </button>
         </div>
       </div>
@@ -2414,6 +2518,118 @@ export function DicomWorkspace({
                 {tagsSaving ? 'Saving...' : 'Add Tag'}
               </button>
             </form>
+          </aside>
+        )}
+        {showHeaderInspector && (
+          <aside
+            className="similar-panel header-inspector-panel scroller"
+            aria-label="DICOM Header Tags"
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') {
+                e.stopPropagation();
+                setShowHeaderInspector(false);
+              }
+            }}
+          >
+            <div className="similar-panel-header">
+              <h2 id={headerTitleId} className="similar-panel-title">
+                DICOM Header
+              </h2>
+              <div className="header-inspector-actions">
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={!headerDoc}
+                  onClick={() => void handleCopyHeaderJson()}
+                >
+                  Copy JSON
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => setShowHeaderInspector(false)}
+                >
+                  Close
+                </button>
+              </div>
+            </div>
+            <p className="similar-panel-sub">
+              Slice #{activeFrame?.instance_number ?? sliceIndex + 1} · SOP{' '}
+              <code>
+                {activeFrame
+                  ? activeFrame.sop_instance_uid.slice(-16)
+                  : 'N/A'}
+              </code>
+            </p>
+            {headerCopyStatus && (
+              <div role="status" aria-live="polite" className="similar-status">
+                {headerCopyStatus}
+              </div>
+            )}
+            <div className="field-group">
+              <label htmlFor={headerFilterId} className="similar-panel-sub">
+                Filter DICOM tags
+              </label>
+              <input
+                id={headerFilterId}
+                type="search"
+                className="measurement-input"
+                placeholder="Tag, keyword, or value..."
+                autoCorrect="off"
+                autoCapitalize="none"
+                spellCheck={false}
+                value={headerFilter}
+                onChange={(e) => setHeaderFilter(e.target.value)}
+              />
+            </div>
+            {headerLoading && (
+              <p className="similar-panel-sub">Loading PS3.18 instance metadata...</p>
+            )}
+            {headerError && (
+              <div role="alert" className="tag-error-msg">
+                {headerError}
+              </div>
+            )}
+            {!headerLoading && !headerError && (
+              <>
+                <p className="similar-panel-sub">
+                  Showing {filteredHeaderRows.length} of {allHeaderRows.length} tags
+                </p>
+                {filteredHeaderRows.length === 0 ? (
+                  <p className="similar-status">No matching DICOM tags found.</p>
+                ) : (
+                  <div
+                    className="header-tag-table-wrap"
+                    role="region"
+                    aria-labelledby={headerTitleId}
+                    tabIndex={0}
+                  >
+                    <table className="header-tag-table">
+                      <thead>
+                        <tr>
+                          <th scope="col">Tag</th>
+                          <th scope="col">VR</th>
+                          <th scope="col">Keyword</th>
+                          <th scope="col">Value</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {filteredHeaderRows.map((row) => (
+                          <tr key={row.rawTag}>
+                            <th scope="row" className="header-tag-id">
+                              {row.tag}
+                            </th>
+                            <td className="header-tag-vr">{row.vr}</td>
+                            <td className="header-tag-kw">{row.keyword}</td>
+                            <td className="header-tag-val">{row.value}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </>
+            )}
           </aside>
         )}
       </div>

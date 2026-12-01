@@ -123,6 +123,11 @@ pub fn build_openapi_spec() -> Value {
     );
     add_path(
         &mut paths,
+        "/api/studies/{study}/series/{series}",
+        json!({ "delete": op("Soft-delete a single DICOM series and its frames from Lance", "admin", &["Studies"], None) }),
+    );
+    add_path(
+        &mut paths,
         "/api/studies/{study}/archive.zip",
         json!({ "get": op("Download verified PKZIP archive of study Part-10 DICOM files + manifest.json", "read", &["Studies"], None) }),
     );
@@ -271,6 +276,11 @@ pub fn build_openapi_spec() -> Value {
     );
     add_path(
         &mut paths,
+        "/dicomweb/studies/{study}/metadata",
+        json!({ "get": op("PS3.18 WADO-RS study metadata JSON (zero pixel blob I/O)", "read", &["DICOMweb"], None) }),
+    );
+    add_path(
+        &mut paths,
         "/dicomweb/series",
         json!({ "get": op("PS3.18 QIDO-RS cross-study series query", "read", &["DICOMweb"], None) }),
     );
@@ -303,6 +313,11 @@ pub fn build_openapi_spec() -> Value {
         &mut paths,
         "/dicomweb/studies/{study}/series/{series}/instances/{sop}",
         json!({ "get": op("PS3.18 WADO-RS single instance Part-10 retrieve", "read", &["DICOMweb"], None) }),
+    );
+    add_path(
+        &mut paths,
+        "/dicomweb/studies/{study}/series/{series}/instances/{sop}/metadata",
+        json!({ "get": op("PS3.18 WADO-RS single instance metadata JSON (zero pixel blob I/O)", "read", &["DICOMweb"], None) }),
     );
     add_path(
         &mut paths,

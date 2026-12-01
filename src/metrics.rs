@@ -72,6 +72,8 @@ pub fn classify_http_route(path: &str) -> &'static str {
                 "/api/studies/{study}/archive.zip"
             } else if p.ends_with("/route") {
                 "/api/studies/{study}/route"
+            } else if p.contains("/series/") {
+                "/api/studies/{study}/series/{series}"
             } else {
                 "/api/studies/{study}"
             }
@@ -88,8 +90,12 @@ pub fn classify_http_route(path: &str) -> &'static str {
                 "/dicomweb/.../instances/{sop}/rendered"
             } else if p.ends_with("/rendered") {
                 "/dicomweb/.../series/{series}/rendered"
-            } else if p.ends_with("/metadata") {
+            } else if p.ends_with("/metadata") && p.contains("/instances/") {
+                "/dicomweb/.../instances/{sop}/metadata"
+            } else if p.ends_with("/metadata") && p.contains("/series/") {
                 "/dicomweb/.../series/{series}/metadata"
+            } else if p.ends_with("/metadata") {
+                "/dicomweb/studies/{study}/metadata"
             } else if p.contains("/instances/") {
                 "/dicomweb/.../instances/{sop}"
             } else if p.ends_with("/instances") {
@@ -182,6 +188,7 @@ pub struct AppMetrics {
     wado_frames_bytes_total: AtomicU64,
     wado_part10_bytes_total: AtomicU64,
     studies_deleted_total: AtomicU64,
+    series_deleted_total: AtomicU64,
     compactions_total: AtomicU64,
     reembeds_total: AtomicU64,
     jobs_active: AtomicI64,
@@ -215,6 +222,7 @@ impl AppMetrics {
             wado_frames_bytes_total: AtomicU64::new(0),
             wado_part10_bytes_total: AtomicU64::new(0),
             studies_deleted_total: AtomicU64::new(0),
+            series_deleted_total: AtomicU64::new(0),
             compactions_total: AtomicU64::new(0),
             reembeds_total: AtomicU64::new(0),
             jobs_active: AtomicI64::new(0),
@@ -272,6 +280,10 @@ impl AppMetrics {
 
     pub fn record_study_deleted(&self) {
         self.studies_deleted_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_series_deleted(&self) {
+        self.series_deleted_total.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn record_compaction(&self) {
@@ -467,6 +479,17 @@ impl AppMetrics {
             out,
             "dicom_lance_studies_deleted_total {}",
             self.studies_deleted_total.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP dicom_lance_series_deleted_total Total individual series soft-deleted via API."
+        );
+        let _ = writeln!(out, "# TYPE dicom_lance_series_deleted_total counter");
+        let _ = writeln!(
+            out,
+            "dicom_lance_series_deleted_total {}",
+            self.series_deleted_total.load(Ordering::Relaxed)
         );
 
         let _ = writeln!(
@@ -758,6 +781,23 @@ pub fn audit_study_deleted(study_uid: &str, series_deleted: u64, frames_deleted:
         series_deleted = series_deleted,
         frames_deleted = frames_deleted,
         "deleted DICOM study from Lance"
+    );
+}
+
+pub fn audit_series_deleted(
+    study_uid: &str,
+    series_uid: &str,
+    series_deleted: u64,
+    frames_deleted: u64,
+) {
+    tracing::info!(
+        target: "audit",
+        event = "series_deleted",
+        study_instance_uid = %study_uid,
+        series_instance_uid = %series_uid,
+        series_deleted = series_deleted,
+        frames_deleted = frames_deleted,
+        "deleted DICOM series from Lance"
     );
 }
 

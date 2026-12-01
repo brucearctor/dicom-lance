@@ -233,6 +233,11 @@ test.describe('DICOM on Lance Workstation (Hermetic Tier-2 E2E)', () => {
           {
             '00020010': { vr: 'UI', Value: ['1.2.840.10008.1.2.1'] },
             '00080018': { vr: 'UI', Value: [SOP_UID] },
+            '00080060': { vr: 'CS', Value: ['CT'] },
+            '00100010': { vr: 'PN', Value: [{ Alphabetic: 'Rivera^Elena' }] },
+            '00100020': { vr: 'LO', Value: ['PAT-RIVERA-001'] },
+            '00180050': { vr: 'DS', Value: [2.5] },
+            '00200013': { vr: 'IS', Value: ['1'] },
             '00200032': { vr: 'DS', Value: [-40, -40, 0] },
             '00200037': { vr: 'DS', Value: [1, 0, 0, 0, 1, 0] },
             '00280002': { vr: 'US', Value: [1] },
@@ -612,6 +617,29 @@ test.describe('DICOM on Lance Workstation (Hermetic Tier-2 E2E)', () => {
 
     await page.keyboard.press('Escape');
     await expect(reportsPanel).toBeHidden();
+
+    // Open interactive DICOM Header Inspector drawer, search tags, and verify WCAG 2.2 AA
+    const headerBtn = page.getByRole('button', { name: 'Header', exact: true });
+    await expect(headerBtn).toBeEnabled({ timeout: 15_000 });
+    await headerBtn.click();
+    const headerPanel = page.getByRole('complementary', { name: 'DICOM Header Tags' });
+    await expect(headerPanel).toBeVisible();
+    await expect(headerPanel.getByText('(0010,0010)')).toBeVisible();
+    await expect(headerPanel.getByText('Rivera^Elena')).toBeVisible();
+
+    const headerSearch = headerPanel.getByRole('searchbox', { name: /Filter DICOM tags/i });
+    await headerSearch.fill('SliceThickness');
+    await expect(headerPanel.getByText('Showing 1 of 22 tags')).toBeVisible();
+    await expect(headerPanel.getByText('2.5')).toBeVisible();
+
+    const headerA11y = await new AxeBuilder({ page })
+      .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'])
+      .options({ rules: { 'target-size': { enabled: true } } })
+      .analyze();
+    expect(headerA11y.violations).toEqual([]);
+
+    await page.keyboard.press('Escape');
+    await expect(headerPanel).toBeHidden();
 
     // Verify toolbar ArrowRight / Home roving focus navigation (skipping disabled 3D MPR)
     const stackBtn = page.getByRole('button', { name: '2D Stack' });

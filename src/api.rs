@@ -47,9 +47,9 @@ use crate::jobs::{JobCancelError, JobKind, JobManager};
 use crate::metrics::{
     audit_auth_failure, audit_auth_forbidden, audit_bulk_tags_updated, audit_cohort_export,
     audit_compaction, audit_directory_ingest_blocked, audit_ingest, audit_job_event, audit_reembed,
-    audit_retention_run, audit_series_tags_updated, audit_study_archive_export,
-    audit_study_deleted, audit_study_routed, classify_http_route, AppMetrics,
-    PROMETHEUS_CONTENT_TYPE,
+    audit_retention_run, audit_series_deleted, audit_series_tags_updated,
+    audit_study_archive_export, audit_study_deleted, audit_study_routed, classify_http_route,
+    AppMetrics, PROMETHEUS_CONTENT_TYPE,
 };
 use crate::part10::{
     build_zip_archive, encode_reconstructed_part10, negotiate_wado_instance_accept,
@@ -541,6 +541,10 @@ pub fn build_router_with_metrics_jobs_and_audit(
         .route("/api/search", get(search_get).post(search_post))
         .route("/api/search/by-image", post(search_by_image))
         .route("/api/studies/{study}", delete(delete_study))
+        .route(
+            "/api/studies/{study}/series/{series}",
+            delete(delete_series),
+        )
         .route("/api/studies/{study}/archive.zip", get(download_study_zip))
         .route("/api/studies/{study}/route", post(route_study_to_pacs))
         .route("/api/maintenance/compact", post(compact_datasets))
@@ -579,6 +583,10 @@ pub fn build_router_with_metrics_jobs_and_audit(
         .route("/api/ingest/directory", post(ingest_directory))
         .route("/dicomweb/studies", get(qido_studies).post(stow_studies))
         .route("/dicomweb/studies/{study}", get(wado_retrieve_study))
+        .route(
+            "/dicomweb/studies/{study}/metadata",
+            get(wado_study_metadata),
+        )
         .route("/dicomweb/series", get(qido_all_series))
         .route("/dicomweb/studies/{study}/series", get(qido_study_series))
         .route(
@@ -597,6 +605,10 @@ pub fn build_router_with_metrics_jobs_and_audit(
         .route(
             "/dicomweb/studies/{study}/series/{series}/instances/{sop}",
             get(wado_retrieve_instance),
+        )
+        .route(
+            "/dicomweb/studies/{study}/series/{series}/instances/{sop}/metadata",
+            get(wado_instance_metadata),
         )
         .route(
             "/dicomweb/studies/{study}/series/{series}/metadata",
@@ -943,6 +955,33 @@ async fn delete_study(
         auth_ext.as_ref().map(|Extension(c)| c),
         serde_json::json!({
             "study_instance_uid": report.study_instance_uid,
+            "series_deleted": report.series_deleted,
+            "frames_deleted": report.frames_deleted,
+        }),
+    );
+    Ok(Json(report))
+}
+
+async fn delete_series(
+    State(state): State<AppState>,
+    auth_ext: Option<Extension<AuthContext>>,
+    AxumPath((study, series)): AxumPath<(String, String)>,
+) -> Result<impl IntoResponse, ApiError> {
+    let report = state.store.delete_series(&study, &series).await?;
+    state.metrics.record_series_deleted();
+    audit_series_deleted(
+        &report.study_instance_uid,
+        &report.series_instance_uid,
+        report.series_deleted,
+        report.frames_deleted,
+    );
+    state.audit.record(
+        "series_deleted",
+        "ok",
+        auth_ext.as_ref().map(|Extension(c)| c),
+        serde_json::json!({
+            "study_instance_uid": report.study_instance_uid,
+            "series_instance_uid": report.series_instance_uid,
             "series_deleted": report.series_deleted,
             "frames_deleted": report.frames_deleted,
         }),
@@ -2445,6 +2484,23 @@ async fn qido_series_instances(
     handle_qido_instances(&state, Some(study), Some(series), pairs).await
 }
 
+async fn wado_study_metadata(
+    State(state): State<AppState>,
+    AxumPath(study): AxumPath<String>,
+) -> Result<Response, ApiError> {
+    let meta = state.store.get_study_wado_metadata(&study).await?;
+    if meta.is_empty() {
+        return Err(ApiError::NotFound(format!(
+            "no metadata found for study {study}"
+        )));
+    }
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "application/dicom+json")
+        .body(Body::from(serde_json::to_vec(&meta).unwrap_or_default()))
+        .map_err(|e| ApiError::BadRequest(e.to_string()))
+}
+
 async fn wado_series_metadata(
     State(state): State<AppState>,
     AxumPath((study, series)): AxumPath<(String, String)>,
@@ -2453,6 +2509,26 @@ async fn wado_series_metadata(
     if meta.is_empty() {
         return Err(ApiError::NotFound(format!(
             "no metadata found for series {series}"
+        )));
+    }
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "application/dicom+json")
+        .body(Body::from(serde_json::to_vec(&meta).unwrap_or_default()))
+        .map_err(|e| ApiError::BadRequest(e.to_string()))
+}
+
+async fn wado_instance_metadata(
+    State(state): State<AppState>,
+    AxumPath((study, series, sop)): AxumPath<(String, String, String)>,
+) -> Result<Response, ApiError> {
+    let meta = state
+        .store
+        .get_instance_wado_metadata(&study, &series, &sop)
+        .await?;
+    if meta.is_empty() {
+        return Err(ApiError::NotFound(format!(
+            "no metadata found for instance {sop}"
         )));
     }
     Response::builder()
