@@ -964,7 +964,92 @@ async fn run() -> Result<(), String> {
         }
     }
 
+    let mut d_export_csv = Vec::with_capacity(search_iters);
+    let _ = send_ok_body(
+        &app,
+        Request::builder()
+            .uri("/api/export/series?format=csv")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await?;
+    for _ in 0..search_iters {
+        let t0 = Instant::now();
+        let n = send_ok_body(
+            &app,
+            Request::builder()
+                .uri("/api/export/series?format=csv")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await?;
+        assert!(n > 0);
+        d_export_csv.push(t0.elapsed());
+    }
+
+    let bulk_targets: Vec<String> = (0..cfg.studies.min(8))
+        .map(|idx| {
+            let st = format!("1.2.826.0.1.3680043.10.9000.{idx}");
+            format!(r#"{{"study_instance_uid":"{st}","series_instance_uid":"{st}.1"}}"#)
+        })
+        .collect();
+    let bulk_add_body = format!(
+        r#"{{"series":[{}],"add_tags":["bench-cohort"]}}"#,
+        bulk_targets.join(",")
+    );
+    let bulk_iters = cfg.iters.min(10);
+    let mut d_bulk_tags = Vec::with_capacity(bulk_iters);
+    for _ in 0..bulk_iters {
+        let t0 = Instant::now();
+        let n = send_ok_body(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/tags/bulk")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(bulk_add_body.clone()))
+                .unwrap(),
+        )
+        .await?;
+        assert!(n > 0);
+        d_bulk_tags.push(t0.elapsed());
+    }
+
+    let retention_iters = cfg.iters.min(20);
+    let mut d_retention = Vec::with_capacity(retention_iters);
+    let retention_body =
+        r#"{"older_than_date":"2027-01-01","exclude_tags":["bench-cohort"],"dry_run":true}"#;
+    for _ in 0..retention_iters {
+        let t0 = Instant::now();
+        let n = send_ok_body(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/maintenance/retention")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(retention_body))
+                .unwrap(),
+        )
+        .await?;
+        assert!(n > 0);
+        d_retention.push(t0.elapsed());
+    }
+
+    let mut d_study_zip = Vec::new();
     if cfg.multiframe_batch > 0 {
+        let zip_iters = cfg.iters.min(5);
+        d_study_zip.reserve(zip_iters);
+        let zip_uri = format!("/api/studies/{mf_study_uid}/archive.zip");
+        for _ in 0..zip_iters {
+            let t0 = Instant::now();
+            let n = send_ok_body(
+                &app,
+                Request::builder().uri(&zip_uri).body(Body::empty()).unwrap(),
+            )
+            .await?;
+            assert!(n > 0);
+            d_study_zip.push(t0.elapsed());
+        }
         let _ = store
             .delete_study(mf_study_uid)
             .await
@@ -1023,7 +1108,19 @@ async fn run() -> Result<(), String> {
         summarize_latencies("Series Search (768-d Vector)", &d_vec),
         summarize_latencies("Series Search (Hybrid RRF)", &d_hybrid),
         summarize_latencies("Find Similar Slices (768-d KNN across all frames)", &d_knn),
+        summarize_latencies("GET /api/export/series?format=csv", &d_export_csv),
+        summarize_latencies(
+            &format!("POST /api/tags/bulk ({} series MergeInsert)", bulk_targets.len()),
+            &d_bulk_tags,
+        ),
+        summarize_latencies("POST /api/maintenance/retention (dry_run)", &d_retention),
     ];
+    if !d_study_zip.is_empty() {
+        latencies.push(summarize_latencies(
+            &format!("GET /api/studies/.../archive.zip ({}-frame)", cfg.multiframe_batch),
+            &d_study_zip,
+        ));
+    }
     if cfg.multiframe_batch > 0 {
         latencies.push(summarize_latencies(
             &format!("WADO-RS stream {}-frame TTFB", cfg.multiframe_batch),
