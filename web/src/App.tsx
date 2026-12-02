@@ -12,6 +12,7 @@ import {
   type CohortScope,
   compactDatasets,
   type DatasetVersionsReport,
+  deleteSeries,
   deleteStudy,
   downloadCohortExport,
   downloadStudyZip,
@@ -129,6 +130,7 @@ export function App() {
   const [authRequired, setAuthRequired] = useState(false);
   const [tokenInput, setTokenInput] = useState('');
   const [confirmDeleteStudyUid, setConfirmDeleteStudyUid] = useState<string | null>(null);
+  const [confirmDeleteSeriesKey, setConfirmDeleteSeriesKey] = useState<string | null>(null);
 
   const [dirPath, setDirPath] = useState('');
   const [selectedFiles, setSelectedFiles] = useState<FileList | null>(null);
@@ -348,6 +350,7 @@ export function App() {
     setStudies([]);
     setSelectedSeries(null);
     setConfirmDeleteStudyUid(null);
+    setConfirmDeleteSeriesKey(null);
     setAuthRequired(true);
     setStatusMessage('Session locked: bearer token cleared from memory.');
   };
@@ -366,6 +369,23 @@ export function App() {
       );
     } catch (err) {
       handleApiError(err, 'Delete study failed');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleConfirmDeleteSeries = async (studyUid: string, seriesUid: string) => {
+    setBusy(true);
+    try {
+      const report = await deleteSeries(studyUid, seriesUid);
+      setConfirmDeleteSeriesKey(null);
+      if (selectedSeries?.series_instance_uid === seriesUid) {
+        setSelectedSeries(null);
+      }
+      await refreshData(query, modality, searchMode, currentFacetFilters());
+      setStatusMessage(`Deleted series (${report.frames_deleted} frames).`);
+    } catch (err) {
+      handleApiError(err, 'Delete series failed');
     } finally {
       setBusy(false);
     }
@@ -792,12 +812,16 @@ export function App() {
     }
   };
 
-  const handleDownloadStudyZip = async (study: StudySummary) => {
+  const handleDownloadStudyZip = async (study: StudySummary, deidentify = false) => {
     setBusy(true);
     try {
-      const result = await downloadStudyZip(study.study_instance_uid);
+      const result = await downloadStudyZip(study.study_instance_uid, { deidentify });
       triggerBlobDownload(result.blob, result.filename);
-      setStatusMessage(`Downloaded study ZIP archive (${result.filename}).`);
+      setStatusMessage(
+        deidentify
+          ? `Downloaded de-identified study ZIP archive (${result.filename}).`
+          : `Downloaded study ZIP archive (${result.filename}).`,
+      );
     } catch (err) {
       handleApiError(err, 'Study ZIP export failed');
     } finally {
@@ -1357,6 +1381,16 @@ export function App() {
                     >
                       Download ZIP
                     </button>
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={busy || authRequired}
+                      title="Export PS3.15 Basic Profile de-identified Part-10 ZIP archive"
+                      aria-label={`De-ID ZIP for ${study.patient_name}`}
+                      onClick={() => void handleDownloadStudyZip(study, true)}
+                    >
+                      De-ID ZIP
+                    </button>
                     {(stats?.dimse_move_destinations?.length ?? 0) > 0 && (
                       <button
                         type="button"
@@ -1412,35 +1446,78 @@ export function App() {
                   {study.series.map((ser) => {
                     const isSelected =
                       selectedSeries?.series_instance_uid === ser.series_instance_uid;
+                    const seriesDeleteKey = `${study.study_instance_uid}::${ser.series_instance_uid}`;
                     return (
-                      <button
-                        key={ser.series_instance_uid}
-                        type="button"
-                        className="series-btn"
-                        aria-current={isSelected ? 'true' : undefined}
-                        onClick={() => setSelectedSeries(ser)}
-                      >
-                        <SeriesThumbnail url={ser.thumbnail_url} modality={ser.modality} />
-                        <div className="series-info">
-                          <span className="series-title">
-                            [{ser.modality}] {ser.series_description}
-                          </span>
-                          <span className="series-sub">
-                            {ser.frame_count > 0
-                              ? `${ser.frame_count} frames · ${ser.rows}×${ser.columns}`
-                              : 'Structured Report'}
-                          </span>
-                          {(ser.cohort_tags?.length ?? 0) > 0 && (
-                            <span className="series-tag-row">
-                              {ser.cohort_tags!.map((tag) => (
-                                <span key={tag} className="tag-chip">
-                                  {tag}
-                                </span>
-                              ))}
+                      <div key={ser.series_instance_uid} className="series-row">
+                        <button
+                          type="button"
+                          className="series-btn"
+                          aria-current={isSelected ? 'true' : undefined}
+                          onClick={() => setSelectedSeries(ser)}
+                        >
+                          <SeriesThumbnail url={ser.thumbnail_url} modality={ser.modality} />
+                          <div className="series-info">
+                            <span className="series-title">
+                              [{ser.modality}] {ser.series_description}
                             </span>
-                          )}
-                        </div>
-                      </button>
+                            <span className="series-sub">
+                              {ser.frame_count > 0
+                                ? `${ser.frame_count} frames · ${ser.rows}×${ser.columns}`
+                                : 'Structured Report'}
+                            </span>
+                            {(ser.cohort_tags?.length ?? 0) > 0 && (
+                              <span className="series-tag-row">
+                                {ser.cohort_tags!.map((tag) => (
+                                  <span key={tag} className="tag-chip">
+                                    {tag}
+                                  </span>
+                                ))}
+                              </span>
+                            )}
+                          </div>
+                        </button>
+                        {confirmDeleteSeriesKey === seriesDeleteKey ? (
+                          <div
+                            className="delete-confirm-group"
+                            role="group"
+                            aria-label={`Confirm delete series ${ser.series_description}`}
+                          >
+                            <button
+                              type="button"
+                              className="btn btn-danger series-delete-btn"
+                              disabled={busy}
+                              aria-label={`Confirm delete series ${ser.series_description}`}
+                              onClick={() =>
+                                void handleConfirmDeleteSeries(
+                                  study.study_instance_uid,
+                                  ser.series_instance_uid,
+                                )
+                              }
+                            >
+                              Confirm
+                            </button>
+                            <button
+                              type="button"
+                              className="btn series-delete-btn"
+                              disabled={busy}
+                              onClick={() => setConfirmDeleteSeriesKey(null)}
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            className="btn btn-danger-outline series-delete-btn"
+                            disabled={busy || !canAdmin}
+                            title={!canAdmin ? 'Requires admin role' : undefined}
+                            aria-label={`Delete series ${ser.series_description}`}
+                            onClick={() => setConfirmDeleteSeriesKey(seriesDeleteKey)}
+                          >
+                            Delete
+                          </button>
+                        )}
+                      </div>
                     );
                   })}
                 </div>

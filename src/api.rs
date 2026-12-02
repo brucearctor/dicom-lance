@@ -47,13 +47,13 @@ use crate::jobs::{JobCancelError, JobKind, JobManager};
 use crate::metrics::{
     audit_auth_failure, audit_auth_forbidden, audit_bulk_tags_updated, audit_cohort_export,
     audit_compaction, audit_directory_ingest_blocked, audit_ingest, audit_job_event, audit_reembed,
-    audit_retention_run, audit_series_deleted, audit_series_tags_updated,
-    audit_study_archive_export, audit_study_deleted, audit_study_routed, classify_http_route,
-    AppMetrics, PROMETHEUS_CONTENT_TYPE,
+    audit_retention_run, audit_series_archive_export, audit_series_deleted,
+    audit_series_tags_updated, audit_study_archive_export, audit_study_deleted,
+    audit_study_routed, classify_http_route, AppMetrics, PROMETHEUS_CONTENT_TYPE,
 };
 use crate::part10::{
-    build_zip_archive, encode_reconstructed_part10, negotiate_wado_instance_accept,
-    Part10TransferSyntax, ZipEntryInput,
+    build_zip_archive, encode_reconstructed_part10, encode_reconstructed_part10_with_deid,
+    negotiate_wado_instance_accept, Part10TransferSyntax, ZipEntryInput,
 };
 use crate::phantom::{generate_phantom_dicom_files, PhantomError};
 use crate::qido::{
@@ -546,6 +546,10 @@ pub fn build_router_with_metrics_jobs_and_audit(
             delete(delete_series),
         )
         .route("/api/studies/{study}/archive.zip", get(download_study_zip))
+        .route(
+            "/api/studies/{study}/series/{series}/archive.zip",
+            get(download_series_zip),
+        )
         .route("/api/studies/{study}/route", post(route_study_to_pacs))
         .route("/api/maintenance/compact", post(compact_datasets))
         .route("/api/maintenance/reembed", post(reembed_datasets))
@@ -587,6 +591,10 @@ pub fn build_router_with_metrics_jobs_and_audit(
             "/dicomweb/studies/{study}/metadata",
             get(wado_study_metadata),
         )
+        .route(
+            "/dicomweb/studies/{study}/thumbnail",
+            get(wado_study_thumbnail),
+        )
         .route("/dicomweb/series", get(qido_all_series))
         .route("/dicomweb/studies/{study}/series", get(qido_study_series))
         .route(
@@ -619,8 +627,16 @@ pub fn build_router_with_metrics_jobs_and_audit(
             get(wado_series_rendered),
         )
         .route(
+            "/dicomweb/studies/{study}/series/{series}/thumbnail",
+            get(wado_series_thumbnail),
+        )
+        .route(
             "/dicomweb/studies/{study}/series/{series}/instances/{sop}/rendered",
             get(wado_instance_rendered),
+        )
+        .route(
+            "/dicomweb/studies/{study}/series/{series}/instances/{sop}/thumbnail",
+            get(wado_instance_thumbnail),
         )
         .route(
             "/dicomweb/studies/{study}/series/{series}/instances/{sop}/frames/{frames}",
@@ -1008,43 +1024,107 @@ fn sanitize_archive_component(raw: &str, fallback: &str) -> String {
     }
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct ArchiveZipQuery {
+    #[serde(default)]
+    deidentify: bool,
+}
+
 async fn download_study_zip(
     State(state): State<AppState>,
     auth_ext: Option<Extension<AuthContext>>,
     AxumPath(study): AxumPath<String>,
+    Query(query): Query<ArchiveZipQuery>,
+) -> Result<Response, ApiError> {
+    download_archive_zip(state, auth_ext, study, None, query).await
+}
+
+async fn download_series_zip(
+    State(state): State<AppState>,
+    auth_ext: Option<Extension<AuthContext>>,
+    AxumPath((study, series)): AxumPath<(String, String)>,
+    Query(query): Query<ArchiveZipQuery>,
+) -> Result<Response, ApiError> {
+    download_archive_zip(state, auth_ext, study, Some(series), query).await
+}
+
+async fn download_archive_zip(
+    state: AppState,
+    auth_ext: Option<Extension<AuthContext>>,
+    study: String,
+    series_opt: Option<String>,
+    query: ArchiveZipQuery,
 ) -> Result<Response, ApiError> {
     let (dataset, handles) = state
         .store
-        .resolve_instance_handles(&study, None, None)
+        .resolve_instance_handles(&study, series_opt.as_deref(), None)
         .await?;
     if handles.is_empty() {
-        return Err(ApiError::NotFound(format!("study not found: {study}")));
+        return Err(match series_opt.as_deref() {
+            Some(series_uid) => ApiError::NotFound(format!("series not found: {series_uid}")),
+            None => ApiError::NotFound(format!("study not found: {study}")),
+        });
     }
+
+    let deid_cfg = if query.deidentify {
+        let mut cfg = state.config.deid.clone();
+        cfg.enabled = true;
+        Some(cfg)
+    } else {
+        None
+    };
 
     let mut series_dirs: BTreeMap<String, usize> = BTreeMap::new();
     let mut manifest_entries = Vec::with_capacity(handles.len());
     let mut zip_entries = Vec::with_capacity(handles.len() + 1);
+    let mut effective_study_uid: Option<String> = None;
+    let mut effective_series_uid: Option<String> = None;
     let total_instances = handles.len();
 
     for (idx, handle) in handles.iter().enumerate() {
-        let next_idx = series_dirs.len() + 1;
-        let series_num = *series_dirs
-            .entry(handle.series_instance_uid.clone())
-            .or_insert(next_idx);
-        let sop_name = sanitize_archive_component(&handle.sop_instance_uid, &format!("inst_{idx}"));
-        let entry_path = format!("series_{series_num:04}/{sop_name}.dcm");
-
         let input = DicomLanceStore::read_resolved_instance(&dataset, handle).await?;
-        let dcm_bytes = tokio::task::spawn_blocking(move || {
-            encode_reconstructed_part10(&input, Part10TransferSyntax::ExplicitVrLittleEndian)
+        let deid_for_task = deid_cfg.clone();
+        let (dcm_bytes, out_study, out_series, out_sop) = tokio::task::spawn_blocking(move || {
+            encode_reconstructed_part10_with_deid(
+                &input,
+                Part10TransferSyntax::ExplicitVrLittleEndian,
+                deid_for_task.as_ref(),
+            )
         })
         .await
         .map_err(|e| ApiError::BadRequest(e.to_string()))?
         .map_err(ApiError::BadRequest)?;
 
+        let eff_study = if query.deidentify && !out_study.is_empty() {
+            out_study
+        } else {
+            study.clone()
+        };
+        let eff_series = if query.deidentify && !out_series.is_empty() {
+            out_series
+        } else {
+            handle.series_instance_uid.clone()
+        };
+        let eff_sop = if query.deidentify && !out_sop.is_empty() {
+            out_sop
+        } else {
+            handle.sop_instance_uid.clone()
+        };
+        if effective_study_uid.is_none() {
+            effective_study_uid = Some(eff_study);
+        }
+        if effective_series_uid.is_none() {
+            effective_series_uid = Some(eff_series.clone());
+        }
+
+        let next_idx = series_dirs.len() + 1;
+        let series_num = *series_dirs.entry(eff_series.clone()).or_insert(next_idx);
+        let sop_name = sanitize_archive_component(&eff_sop, &format!("inst_{idx}"));
+        let entry_path = format!("series_{series_num:04}/{sop_name}.dcm");
+
         manifest_entries.push(serde_json::json!({
-            "series_instance_uid": handle.series_instance_uid,
-            "sop_instance_uid": handle.sop_instance_uid,
+            "series_instance_uid": eff_series,
+            "sop_instance_uid": eff_sop,
             "sop_class_uid": handle.sop_class_uid,
             "instance_number": handle.instance_number,
             "path": entry_path,
@@ -1055,13 +1135,28 @@ async fn download_study_zip(
         });
     }
 
-    let manifest_bytes = serde_json::to_vec_pretty(&serde_json::json!({
-        "study_instance_uid": study,
+    let manifest_study_uid = effective_study_uid.unwrap_or_else(|| study.clone());
+    let mut manifest_obj = serde_json::json!({
+        "study_instance_uid": manifest_study_uid,
+        "deidentified": query.deidentify,
         "instance_count": total_instances,
         "series_count": series_dirs.len(),
         "instances": manifest_entries,
-    }))
-    .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    });
+    if series_opt.is_some() {
+        if let Some(map) = manifest_obj.as_object_mut() {
+            let manifest_series_uid = effective_series_uid
+                .clone()
+                .or_else(|| series_opt.clone())
+                .unwrap_or_default();
+            map.insert(
+                "series_instance_uid".to_string(),
+                serde_json::Value::String(manifest_series_uid),
+            );
+        }
+    }
+    let manifest_bytes =
+        serde_json::to_vec_pretty(&manifest_obj).map_err(|e| ApiError::BadRequest(e.to_string()))?;
 
     let mut ordered_entries = Vec::with_capacity(zip_entries.len() + 1);
     ordered_entries.push(ZipEntryInput {
@@ -1075,25 +1170,60 @@ async fn download_study_zip(
         .map_err(|e| ApiError::BadRequest(e.to_string()))?
         .map_err(ApiError::BadRequest)?;
 
-    let safe_study = sanitize_archive_component(&study, "study");
-    audit_study_archive_export(&study, total_instances, zip_bytes.len());
-    state.audit.record(
-        "study_archive_export",
-        "ok",
-        auth_ext.as_ref().map(|Extension(c)| c),
-        serde_json::json!({
-            "study_instance_uid": study,
-            "instances": total_instances,
-            "bytes": zip_bytes.len(),
-        }),
-    );
+    let deid_suffix = if query.deidentify { "-deid" } else { "" };
+    let filename = match series_opt.as_deref() {
+        Some(orig_series) => {
+            let label_series = effective_series_uid.as_deref().unwrap_or(orig_series);
+            let safe_series = sanitize_archive_component(label_series, "series");
+            format!("dicom-lance-series-{safe_series}{deid_suffix}.zip")
+        }
+        None => {
+            let safe_study = sanitize_archive_component(&manifest_study_uid, "study");
+            format!("dicom-lance-study-{safe_study}{deid_suffix}.zip")
+        }
+    };
+
+    if let Some(orig_series) = series_opt.as_deref() {
+        audit_series_archive_export(
+            &study,
+            orig_series,
+            total_instances,
+            zip_bytes.len(),
+            query.deidentify,
+        );
+        state.audit.record(
+            "series_archive_export",
+            "ok",
+            auth_ext.as_ref().map(|Extension(c)| c),
+            serde_json::json!({
+                "study_instance_uid": study,
+                "series_instance_uid": orig_series,
+                "instances": total_instances,
+                "bytes": zip_bytes.len(),
+                "deidentified": query.deidentify,
+            }),
+        );
+    } else {
+        audit_study_archive_export(&study, total_instances, zip_bytes.len(), query.deidentify);
+        state.audit.record(
+            "study_archive_export",
+            "ok",
+            auth_ext.as_ref().map(|Extension(c)| c),
+            serde_json::json!({
+                "study_instance_uid": study,
+                "instances": total_instances,
+                "bytes": zip_bytes.len(),
+                "deidentified": query.deidentify,
+            }),
+        );
+    }
 
     Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, "application/zip")
         .header(
             CONTENT_DISPOSITION,
-            format!("attachment; filename=\"dicom-lance-study-{safe_study}.zip\""),
+            format!("attachment; filename=\"{filename}\""),
         )
         .header(CACHE_CONTROL, "no-store")
         .body(Body::from(zip_bytes))
@@ -2965,6 +3095,59 @@ async fn wado_frames_rendered(
         .read_frames_for_render(&study, &series, &sop, &frame_numbers)
         .await?;
     render_blobs_to_response(blobs, &headers, &query, force_multipart).await
+}
+
+fn with_default_thumbnail_viewport(mut query: RenderedQuery) -> RenderedQuery {
+    if query
+        .viewport
+        .as_deref()
+        .is_none_or(|v| v.trim().is_empty())
+    {
+        query.viewport = Some("128,128".to_string());
+    }
+    query
+}
+
+async fn wado_study_thumbnail(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<RenderedQuery>,
+    AxumPath(study): AxumPath<String>,
+) -> Result<Response, ApiError> {
+    let thumb_query = with_default_thumbnail_viewport(query);
+    let rep = state
+        .store
+        .read_study_representative_frame_for_render(&study)
+        .await?;
+    render_blobs_to_response(vec![rep], &headers, &thumb_query, false).await
+}
+
+async fn wado_series_thumbnail(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<RenderedQuery>,
+    AxumPath((study, series)): AxumPath<(String, String)>,
+) -> Result<Response, ApiError> {
+    let thumb_query = with_default_thumbnail_viewport(query);
+    let mid = state
+        .store
+        .read_series_middle_frame_for_render(&study, &series)
+        .await?;
+    render_blobs_to_response(vec![mid], &headers, &thumb_query, false).await
+}
+
+async fn wado_instance_thumbnail(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<RenderedQuery>,
+    AxumPath((study, series, sop)): AxumPath<(String, String, String)>,
+) -> Result<Response, ApiError> {
+    let thumb_query = with_default_thumbnail_viewport(query);
+    let blobs = state
+        .store
+        .read_frames_for_render(&study, &series, &sop, &[1])
+        .await?;
+    render_blobs_to_response(blobs, &headers, &thumb_query, false).await
 }
 
 pub async fn serve(

@@ -14,6 +14,7 @@ import {
   deleteSeries,
   deleteStudy,
   downloadCohortExport,
+  downloadSeriesZip,
   downloadStudyZip,
   fetchAuditLog,
   fetchDatasetVersions,
@@ -1132,6 +1133,41 @@ describe('DICOM Lance API helpers', () => {
     expect(del.frames_deleted).toBe(16);
     expect(fetchMock.mock.calls[1][0]).toBe('/api/studies/1.2.3/series/1.2.3.4');
     expect(fetchMock.mock.calls[1][1]?.method).toBe('DELETE');
+  });
+
+  it('downloads de-identified study and series ZIP archives via ?deidentify=true', async () => {
+    setAuthToken('read-tok');
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(new Uint8Array([0x50, 0x4b, 0x05, 0x06]), {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/zip',
+            'Content-Disposition': 'attachment; filename="dicom-lance-study-2.25.999-deid.zip"',
+          },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(new Uint8Array([0x50, 0x4b, 0x05, 0x06]), {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/zip',
+            'Content-Disposition': 'attachment; filename="dicom-lance-series-2.25.888-deid.zip"',
+          },
+        }),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const studyDeid = await downloadStudyZip('1.2.3', { deidentify: true });
+    expect(studyDeid.filename).toBe('dicom-lance-study-2.25.999-deid.zip');
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/studies/1.2.3/archive.zip?deidentify=true');
+
+    const seriesDeid = await downloadSeriesZip('1.2.3', '1.2.3.1', { deidentify: true });
+    expect(seriesDeid.filename).toBe('dicom-lance-series-2.25.888-deid.zip');
+    expect(fetchMock.mock.calls[1][0]).toBe(
+      '/api/studies/1.2.3/series/1.2.3.1/archive.zip?deidentify=true',
+    );
   });
 
   afterEach(() => {

@@ -384,11 +384,18 @@ select:focus-visible {
   gap: 0.4rem;
 }
 
+.series-row {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
 .series-btn {
+  flex: 1;
+  min-width: 0;
   display: flex;
   align-items: center;
   gap: 0.6rem;
-  width: 100%;
   min-height: 48px;
   padding: 0.4rem 0.5rem;
   text-align: left;
@@ -397,6 +404,14 @@ select:focus-visible {
   background-color: var(--bg-surface);
   color: var(--text-primary);
   cursor: pointer;
+}
+
+.series-delete-btn {
+  flex-shrink: 0;
+  min-height: 30px;
+  min-width: 30px;
+  padding: 0.25rem 0.5rem;
+  font-size: 0.74rem;
 }
 
 .series-btn[aria-current="true"] {

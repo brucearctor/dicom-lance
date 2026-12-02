@@ -68,6 +68,8 @@ pub fn classify_http_route(path: &str) -> &'static str {
                 "/api/studies/{study}/series/{series}/tags"
             } else if p.ends_with("/similar") {
                 "/api/studies/{study}/series/{series}/instances/{sop}/frames/{frame}/similar"
+            } else if p.ends_with("/archive.zip") && p.contains("/series/") {
+                "/api/studies/{study}/series/{series}/archive.zip"
             } else if p.ends_with("/archive.zip") {
                 "/api/studies/{study}/archive.zip"
             } else if p.ends_with("/route") {
@@ -90,6 +92,12 @@ pub fn classify_http_route(path: &str) -> &'static str {
                 "/dicomweb/.../instances/{sop}/rendered"
             } else if p.ends_with("/rendered") {
                 "/dicomweb/.../series/{series}/rendered"
+            } else if p.ends_with("/thumbnail") && p.contains("/instances/") {
+                "/dicomweb/.../instances/{sop}/thumbnail"
+            } else if p.ends_with("/thumbnail") && p.contains("/series/") {
+                "/dicomweb/.../series/{series}/thumbnail"
+            } else if p.ends_with("/thumbnail") {
+                "/dicomweb/studies/{study}/thumbnail"
             } else if p.ends_with("/metadata") && p.contains("/instances/") {
                 "/dicomweb/.../instances/{sop}/metadata"
             } else if p.ends_with("/metadata") && p.contains("/series/") {
@@ -919,14 +927,39 @@ pub fn audit_bulk_tags_updated(
     );
 }
 
-pub fn audit_study_archive_export(study_uid: &str, instances: usize, bytes: usize) {
+pub fn audit_study_archive_export(
+    study_uid: &str,
+    instances: usize,
+    bytes: usize,
+    deidentified: bool,
+) {
     tracing::info!(
         target: "audit",
         event = "study_archive_export",
         study_instance_uid = %study_uid,
         instances = instances,
         bytes = bytes,
+        deidentified = deidentified,
         "exported study DICOM Part-10 ZIP archive"
+    );
+}
+
+pub fn audit_series_archive_export(
+    study_uid: &str,
+    series_uid: &str,
+    instances: usize,
+    bytes: usize,
+    deidentified: bool,
+) {
+    tracing::info!(
+        target: "audit",
+        event = "series_archive_export",
+        study_instance_uid = %study_uid,
+        series_instance_uid = %series_uid,
+        instances = instances,
+        bytes = bytes,
+        deidentified = deidentified,
+        "exported series DICOM Part-10 ZIP archive"
     );
 }
 

@@ -239,6 +239,39 @@ pub fn encode_reconstructed_part10(
     Ok(out)
 }
 
+/// Encodes a stored DICOM instance into PS3.10 bytes, optionally applying deterministic PS3.15
+/// de-identification, and returns `(bytes, study_uid, series_uid, sop_uid)` from the final header.
+pub fn encode_reconstructed_part10_with_deid(
+    input: &InstanceReconstructionInput,
+    syntax: Part10TransferSyntax,
+    deid: Option<&crate::deid::DeidConfig>,
+) -> Result<(Vec<u8>, String, String, String), String> {
+    let mut file_obj = build_dicom_object_from_stored(input, syntax)?;
+    if let Some(cfg) = deid {
+        if cfg.enabled {
+            cfg.deidentify_file_object(&mut file_obj);
+        }
+    }
+    let read_tag = |tag| {
+        file_obj
+            .element_opt(tag)
+            .ok()
+            .flatten()
+            .and_then(|e| e.to_str().ok())
+            .map(|s| s.trim().trim_end_matches('\0').trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let study_uid = read_tag(tags::STUDY_INSTANCE_UID).unwrap_or_default();
+    let series_uid = read_tag(tags::SERIES_INSTANCE_UID).unwrap_or_default();
+    let sop_uid = read_tag(tags::SOP_INSTANCE_UID).unwrap_or_else(|| input.sop_instance_uid.clone());
+
+    let mut out = Vec::new();
+    file_obj
+        .write_all(&mut out)
+        .map_err(|e| format!("failed encoding DICOM Part-10 object: {e}"))?;
+    Ok((out, study_uid, series_uid, sop_uid))
+}
+
 /// Encodes a stored DICOM instance as a raw dataset payload (no Group `0002`) for DIMSE `C-STORE` sub-operations.
 pub fn encode_reconstructed_dimse_dataset(
     input: &InstanceReconstructionInput,

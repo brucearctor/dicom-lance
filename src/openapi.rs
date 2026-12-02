@@ -129,7 +129,34 @@ pub fn build_openapi_spec() -> Value {
     add_path(
         &mut paths,
         "/api/studies/{study}/archive.zip",
-        json!({ "get": op("Download verified PKZIP archive of study Part-10 DICOM files + manifest.json", "read", &["Studies"], None) }),
+        json!({
+            "get": op(
+                "Download verified PKZIP archive of study Part-10 DICOM files + manifest.json (supports ?deidentify=true PS3.15 de-identification)",
+                "read",
+                &["Studies"],
+                Some(json!({
+                    "parameters": [
+                        { "name": "deidentify", "in": "query", "required": false, "schema": { "type": "boolean" } }
+                    ]
+                })),
+            )
+        }),
+    );
+    add_path(
+        &mut paths,
+        "/api/studies/{study}/series/{series}/archive.zip",
+        json!({
+            "get": op(
+                "Download verified PKZIP archive of a single series Part-10 DICOM files + manifest.json (supports ?deidentify=true PS3.15 de-identification)",
+                "read",
+                &["Studies"],
+                Some(json!({
+                    "parameters": [
+                        { "name": "deidentify", "in": "query", "required": false, "schema": { "type": "boolean" } }
+                    ]
+                })),
+            )
+        }),
     );
     add_path(
         &mut paths,
@@ -281,6 +308,11 @@ pub fn build_openapi_spec() -> Value {
     );
     add_path(
         &mut paths,
+        "/dicomweb/studies/{study}/thumbnail",
+        json!({ "get": op("PS3.18 WADO-RS study thumbnail preview (PNG/JPEG, default 128x128)", "read", &["DICOMweb"], None) }),
+    );
+    add_path(
+        &mut paths,
         "/dicomweb/series",
         json!({ "get": op("PS3.18 QIDO-RS cross-study series query", "read", &["DICOMweb"], None) }),
     );
@@ -331,8 +363,18 @@ pub fn build_openapi_spec() -> Value {
     );
     add_path(
         &mut paths,
+        "/dicomweb/studies/{study}/series/{series}/thumbnail",
+        json!({ "get": op("PS3.18 WADO-RS series thumbnail preview (PNG/JPEG, default 128x128)", "read", &["DICOMweb"], None) }),
+    );
+    add_path(
+        &mut paths,
         "/dicomweb/studies/{study}/series/{series}/instances/{sop}/rendered",
         json!({ "get": op("PS3.18 WADO-RS server-side rendered instance preview (PNG/JPEG)", "read", &["DICOMweb"], None) }),
+    );
+    add_path(
+        &mut paths,
+        "/dicomweb/studies/{study}/series/{series}/instances/{sop}/thumbnail",
+        json!({ "get": op("PS3.18 WADO-RS instance thumbnail preview (PNG/JPEG, default 128x128)", "read", &["DICOMweb"], None) }),
     );
     add_path(
         &mut paths,

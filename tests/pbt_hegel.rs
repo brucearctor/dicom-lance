@@ -2579,10 +2579,14 @@ fn pbt_openapi_spec_and_route_rbac_invariants(tc: TestCase) {
         "/api/studies/{study}",
         "/api/studies/{study}/series/{series}",
         "/api/studies/{study}/archive.zip",
+        "/api/studies/{study}/series/{series}/archive.zip",
         "/api/studies/{study}/route",
         "/dicomweb/studies",
         "/dicomweb/studies/{study}/metadata",
+        "/dicomweb/studies/{study}/thumbnail",
+        "/dicomweb/studies/{study}/series/{series}/thumbnail",
         "/dicomweb/studies/{study}/series/{series}/instances/{sop}/metadata",
+        "/dicomweb/studies/{study}/series/{series}/instances/{sop}/thumbnail",
     ] {
         assert!(paths.contains_key(expected), "missing OpenAPI path {expected}");
     }
@@ -2627,6 +2631,52 @@ fn pbt_openapi_spec_and_route_rbac_invariants(tc: TestCase) {
             "/dicomweb/studies/{uid}/series/{uid}.1/instances/{uid}.2/metadata"
         )),
         "/dicomweb/.../instances/{sop}/metadata"
+    );
+    assert_eq!(
+        required_role_for_request(
+            &axum::http::Method::GET,
+            &format!("/api/studies/{uid}/series/{uid}.1/archive.zip?deidentify=true")
+        ),
+        Role::Read
+    );
+    assert_eq!(
+        required_role_for_request(
+            &axum::http::Method::GET,
+            &format!("/dicomweb/studies/{uid}/thumbnail")
+        ),
+        Role::Read
+    );
+    assert_eq!(
+        required_role_for_request(
+            &axum::http::Method::GET,
+            &format!("/dicomweb/studies/{uid}/series/{uid}.1/thumbnail")
+        ),
+        Role::Read
+    );
+    assert_eq!(
+        required_role_for_request(
+            &axum::http::Method::GET,
+            &format!("/dicomweb/studies/{uid}/series/{uid}.1/instances/{uid}.2/thumbnail")
+        ),
+        Role::Read
+    );
+    assert_eq!(
+        classify_http_route(&format!("/api/studies/{uid}/series/{uid}.1/archive.zip")),
+        "/api/studies/{study}/series/{series}/archive.zip"
+    );
+    assert_eq!(
+        classify_http_route(&format!("/dicomweb/studies/{uid}/thumbnail")),
+        "/dicomweb/studies/{study}/thumbnail"
+    );
+    assert_eq!(
+        classify_http_route(&format!("/dicomweb/studies/{uid}/series/{uid}.1/thumbnail")),
+        "/dicomweb/.../series/{series}/thumbnail"
+    );
+    assert_eq!(
+        classify_http_route(&format!(
+            "/dicomweb/studies/{uid}/series/{uid}.1/instances/{uid}.2/thumbnail"
+        )),
+        "/dicomweb/.../instances/{sop}/thumbnail"
     );
     assert_eq!(
         required_role_for_request(&axum::http::Method::GET, "/api/openapi.json"),

@@ -809,12 +809,15 @@ test.describe('DICOM on Lance Workstation (Hermetic Tier-2 E2E)', () => {
     const MR_STUDY_UID = '1.2.826.0.1.3680043.10.5432.2001';
     const MR_SERIES_UID = '1.2.826.0.1.3680043.10.5432.2001.1';
     let ctTags2 = ['baseline'];
+    const deletedSeriesUids = new Set<string>();
     const buildTwoStudies = () => [
       ...MOCK_STUDIES.map((st) => ({
         ...st,
-        series: st.series.map((ser) =>
-          ser.series_instance_uid === CT_SERIES_UID ? { ...ser, cohort_tags: [...ctTags2] } : ser,
-        ),
+        series: st.series
+          .filter((ser) => !deletedSeriesUids.has(ser.series_instance_uid))
+          .map((ser) =>
+            ser.series_instance_uid === CT_SERIES_UID ? { ...ser, cohort_tags: [...ctTags2] } : ser,
+          ),
       })),
       {
         study_instance_uid: MR_STUDY_UID,
@@ -932,16 +935,42 @@ test.describe('DICOM on Lance Workstation (Hermetic Tier-2 E2E)', () => {
       }),
     );
 
-    await page.route('**/api/studies/*/archive.zip', (route) =>
-      route.fulfill({
+    await page.route('**/api/studies/*/archive.zip**', (route) => {
+      const url = new URL(route.request().url());
+      const isDeid = url.searchParams.get('deidentify') === 'true';
+      const filename = isDeid
+        ? 'dicom-lance-study-test-deid.zip'
+        : 'dicom-lance-study-test.zip';
+      return route.fulfill({
         status: 200,
         contentType: 'application/zip',
         headers: {
-          'Content-Disposition': 'attachment; filename="dicom-lance-study-test.zip"',
+          'Content-Disposition': `attachment; filename="${filename}"`,
         },
         body: Buffer.from([0x50, 0x4b, 0x05, 0x06, ...new Array(18).fill(0)]),
-      }),
-    );
+      });
+    });
+
+    await page.route('**/api/studies/*/series/*', (route) => {
+      if (route.request().method() === 'DELETE') {
+        const url = new URL(route.request().url());
+        const parts = url.pathname.split('/');
+        const studyUid = decodeURIComponent(parts[3] ?? '');
+        const seriesUid = decodeURIComponent(parts[5] ?? '');
+        deletedSeriesUids.add(seriesUid);
+        return route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            study_instance_uid: studyUid,
+            series_instance_uid: seriesUid,
+            series_deleted: 1,
+            frames_deleted: 1,
+          }),
+        });
+      }
+      return route.continue();
+    });
 
     await page.route('**/api/studies/*/route', async (route) => {
       const url = new URL(route.request().url());
@@ -1089,6 +1118,34 @@ test.describe('DICOM on Lance Workstation (Hermetic Tier-2 E2E)', () => {
       page.getByText(/Downloaded study ZIP archive \(dicom-lance-study-test\.zip\)\./),
     ).toBeVisible();
 
+    await page.getByRole('button', { name: /De-ID ZIP for Rivera\^Elena/i }).click();
+    await expect(
+      page.getByText(
+        /Downloaded de-identified study ZIP archive \(dicom-lance-study-test-deid\.zip\)\./,
+      ),
+    ).toBeVisible();
+
+    // Two-step series deletion on SR series row (Cancel, then Confirm) while keeping CT series
+    const deleteSrBtn = page.getByRole('button', {
+      name: /Delete series CAD Chest CT Lung-RADS Structured Report/i,
+    });
+    await deleteSrBtn.click();
+    const confirmSrGroup = page.getByRole('group', {
+      name: /Confirm delete series CAD Chest CT Lung-RADS Structured Report/i,
+    });
+    await expect(confirmSrGroup).toBeVisible();
+    await confirmSrGroup.getByRole('button', { name: 'Cancel' }).click();
+    await expect(deleteSrBtn).toBeVisible();
+
+    await deleteSrBtn.click();
+    await page
+      .getByRole('button', {
+        name: /Confirm delete series CAD Chest CT Lung-RADS Structured Report/i,
+      })
+      .click();
+    await expect(page.getByText(/Deleted series \(1 frames\)\./)).toBeVisible();
+    await expect(page.getByText(/CAD Chest CT Lung-RADS Structured Report/)).toBeHidden();
+
     // 1d. Send Study to PACS modal + Axe WCAG 2.2 AA
     await page.getByRole('button', { name: /Send to PACS for Rivera\^Elena/i }).click();
     const routeDialog = page.getByRole('dialog', { name: 'Send Study to PACS' });
@@ -1205,8 +1262,14 @@ test.describe('DICOM on Lance Workstation (Hermetic Tier-2 E2E)', () => {
     await expect(page.getByRole('button', { name: 'Audit Log' })).toBeDisabled();
     await expect(page.getByRole('button', { name: 'Tag Matching' })).toBeDisabled();
     await expect(page.getByRole('button', { name: /Delete study Rivera\^Elena/i })).toBeDisabled();
+    await expect(
+      page.getByRole('button', {
+        name: /Delete series Axial Lung 2\.5mm RUL Spiculated Nodule/i,
+      }),
+    ).toBeDisabled();
     await expect(page.getByRole('button', { name: /Send to PACS for Rivera\^Elena/i })).toBeDisabled();
     await expect(page.getByRole('button', { name: /Download ZIP for Rivera\^Elena/i })).toBeEnabled();
+    await expect(page.getByRole('button', { name: /De-ID ZIP for Rivera\^Elena/i })).toBeEnabled();
     await expect(page.getByRole('button', { name: 'Export Cohort' })).toBeEnabled();
     await expect(page.getByRole('button', { name: 'Visual Search' })).toBeEnabled();
 

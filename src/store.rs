@@ -2826,6 +2826,54 @@ impl DicomLanceStore {
         })
     }
 
+    /// Selects a deterministic representative series in `study_uid` (non-`SEG` preferred,
+    /// lowest `series_number`, lexicographical `series_instance_uid`) and reads its middle frame.
+    pub async fn read_study_representative_frame_for_render(
+        &self,
+        study_uid: &str,
+    ) -> Result<RenderedFrameBlob, StoreError> {
+        let safe_study = validate_sql_literal(study_uid, "study_instance_uid")?;
+        let Some(series_ds) = self.get_series_dataset().await? else {
+            return Err(StoreError::NotFound(format!(
+                "no renderable series found for study {safe_study}"
+            )));
+        };
+
+        let mut scan = series_ds.scan();
+        scan.project(&[
+            "series_instance_uid",
+            "modality",
+            "frame_count",
+            "series_number",
+        ])?;
+        scan.filter(&format!("study_instance_uid = '{safe_study}' AND frame_count > 0"))?;
+        let batches: Vec<RecordBatch> = scan.try_into_stream().await?.try_collect().await?;
+
+        let mut candidates: Vec<(bool, i32, String)> = Vec::new();
+        for batch in &batches {
+            let suids = batch["series_instance_uid"].as_string::<i32>();
+            let modalities = batch["modality"].as_string::<i32>();
+            let ser_nums = batch["series_number"].as_primitive::<Int32Type>();
+            for i in 0..batch.num_rows() {
+                let is_seg = modalities.value(i).trim().eq_ignore_ascii_case("SEG");
+                candidates.push((is_seg, ser_nums.value(i), suids.value(i).to_string()));
+            }
+        }
+        candidates.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+
+        let Some((_, _, chosen_series_uid)) = candidates.into_iter().next() else {
+            return Err(StoreError::NotFound(format!(
+                "no renderable series found for study {safe_study}"
+            )));
+        };
+        self.read_series_middle_frame_for_render(&safe_study, &chosen_series_uid)
+            .await
+    }
+
     pub async fn get_series_segmentations(
         &self,
         study_uid: &str,

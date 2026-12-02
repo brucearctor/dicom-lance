@@ -974,8 +974,11 @@ export async function fetchAuditLog(limit = 100): Promise<AuditTailReport> {
 
 export async function downloadStudyZip(
   studyUid: string,
+  opts?: { deidentify?: boolean },
 ): Promise<{ blob: Blob; filename: string }> {
-  const res = await apiFetch(`/api/studies/${encodeURIComponent(studyUid)}/archive.zip`);
+  const qs = opts?.deidentify ? '?deidentify=true' : '';
+  const suffix = opts?.deidentify ? '-deid' : '';
+  const res = await apiFetch(`/api/studies/${encodeURIComponent(studyUid)}/archive.zip${qs}`);
   if (!res.ok) {
     const msg = await res.text();
     throw new Error(`Study ZIP export failed (${res.status}): ${msg}`);
@@ -983,7 +986,30 @@ export async function downloadStudyZip(
   const contentDisp = res.headers.get('content-disposition');
   const filename = parseContentDispositionFilename(
     contentDisp,
-    `dicom-lance-study-${studyUid}.zip`,
+    `dicom-lance-study-${studyUid}${suffix}.zip`,
+  );
+  const blob = await res.blob();
+  return { blob, filename };
+}
+
+export async function downloadSeriesZip(
+  studyUid: string,
+  seriesUid: string,
+  opts?: { deidentify?: boolean },
+): Promise<{ blob: Blob; filename: string }> {
+  const qs = opts?.deidentify ? '?deidentify=true' : '';
+  const suffix = opts?.deidentify ? '-deid' : '';
+  const res = await apiFetch(
+    `/api/studies/${encodeURIComponent(studyUid)}/series/${encodeURIComponent(seriesUid)}/archive.zip${qs}`,
+  );
+  if (!res.ok) {
+    const msg = await res.text();
+    throw new Error(`Series ZIP export failed (${res.status}): ${msg}`);
+  }
+  const contentDisp = res.headers.get('content-disposition');
+  const filename = parseContentDispositionFilename(
+    contentDisp,
+    `dicom-lance-series-${seriesUid}${suffix}.zip`,
   );
   const blob = await res.blob();
   return { blob, filename };

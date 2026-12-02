@@ -6096,3 +6096,235 @@ async fn test_v011_wado_study_instance_metadata_and_series_delete() {
     .unwrap();
     assert!(metrics_text.contains("dicom_lance_series_deleted_total 1"));
 }
+
+#[tokio::test]
+async fn test_v011_deid_zip_export_series_archive_and_wado_thumbnails() {
+    let dir = tempfile::tempdir().unwrap();
+    let audit_path = dir.path().join("v011-track2-audit.ndjson");
+    let store = Arc::new(DicomLanceStore::new(dir.path()));
+    seed_phantoms_into_store(&store).await.unwrap();
+
+    let metrics = Arc::new(AppMetrics::new());
+    let audit = Arc::new(dicom_lance::audit::AuditSink::open(&audit_path).unwrap());
+    let read_tok = "v011-t2-read";
+    let cfg = ServerConfig {
+        read_tokens: vec![read_tok.to_string()],
+        audit_log_path: Some(audit_path.clone()),
+        deid: DeidConfig {
+            enabled: false,
+            salt: "research-export-salt".to_string(),
+            uid_root: "2.25".to_string(),
+            keep_study_date_year: true,
+        },
+        ..ServerConfig::default()
+    };
+    let app = dicom_lance::api::build_router_with_metrics_jobs_and_audit(
+        store.clone(),
+        None,
+        cfg,
+        Arc::clone(&metrics),
+        Arc::new(dicom_lance::jobs::JobManager::new()),
+        Arc::clone(&audit),
+    );
+
+    // 1. Study-level PS3.15 de-identified ZIP export strips PHI and preserves CT <-> SEG refs
+    let zip_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/studies/{CT_STUDY_UID}/archive.zip?deidentify=true"))
+                .header(header::AUTHORIZATION, format!("Bearer {read_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(zip_res.status(), StatusCode::OK);
+    let disp = zip_res
+        .headers()
+        .get(header::CONTENT_DISPOSITION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap()
+        .to_string();
+    assert!(disp.ends_with("-deid.zip\""), "unexpected Content-Disposition: {disp}");
+    let zip_bytes = zip_res.into_body().collect().await.unwrap().to_bytes();
+    let entries = dicom_lance::part10::parse_zip_and_verify(&zip_bytes).unwrap();
+    assert_eq!(entries[0].0, "manifest.json");
+    let manifest_text = std::str::from_utf8(&entries[0].1).unwrap();
+    assert!(!manifest_text.contains(CT_STUDY_UID), "raw study UID leaked into manifest");
+    assert!(!manifest_text.contains("Rivera"), "raw patient name leaked into manifest");
+    let manifest: serde_json::Value = serde_json::from_slice(&entries[0].1).unwrap();
+    assert_eq!(manifest["deidentified"], true);
+    let anon_study_uid = manifest["study_instance_uid"].as_str().unwrap().to_string();
+    assert_ne!(anon_study_uid, CT_STUDY_UID);
+
+    let mut ct_sop_uids = std::collections::HashSet::new();
+    let mut seg_ref_sops = Vec::new();
+    for (name, bytes) in &entries[1..] {
+        assert!(name.ends_with(".dcm"));
+        let obj = from_reader(bytes.as_slice()).unwrap();
+        assert_eq!(
+            obj.element(tags::STUDY_INSTANCE_UID).unwrap().to_str().unwrap().trim(),
+            anon_study_uid
+        );
+        assert_eq!(
+            obj.element(tags::PATIENT_IDENTITY_REMOVED).unwrap().to_str().unwrap().trim(),
+            "YES"
+        );
+        let pname = obj.element(tags::PATIENT_NAME).unwrap().to_str().unwrap().trim().to_string();
+        assert_ne!(pname, "Rivera^Elena");
+        let modality = obj.element(tags::MODALITY).unwrap().to_str().unwrap().trim().to_string();
+        let sop = obj.element(tags::SOP_INSTANCE_UID).unwrap().to_str().unwrap().trim().to_string();
+        if modality == "CT" {
+            assert_ne!(sop.trim(), "");
+            ct_sop_uids.insert(sop);
+        } else if modality == "SEG" {
+            fn collect_tag_strings(ds: &InMemDicomObject, target: Tag, out: &mut Vec<String>) {
+                use dicom_core::header::Header as _;
+                for elem in ds.iter() {
+                    if elem.tag() == target {
+                        if let Ok(s) = elem.to_str() {
+                            out.push(s.trim().to_string());
+                        }
+                    } else if let Some(items) = elem.items() {
+                        for item in items {
+                            collect_tag_strings(item, target, out);
+                        }
+                    }
+                }
+            }
+            collect_tag_strings(&obj, tags::REFERENCED_SOP_INSTANCE_UID, &mut seg_ref_sops);
+        }
+    }
+    assert_eq!(ct_sop_uids.len(), CT_SLICES);
+    assert!(!seg_ref_sops.is_empty());
+    for r in &seg_ref_sops {
+        assert!(
+            ct_sop_uids.contains(r),
+            "de-identified SEG reference {r} did not match any remapped CT slice"
+        );
+    }
+
+    // 2. Single-series de-identified ZIP export (/api/studies/{study}/series/{series}/archive.zip?deidentify=true)
+    let series_zip_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/studies/{CT_STUDY_UID}/series/{CT_SEG_SERIES_UID}/archive.zip?deidentify=true"
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {read_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(series_zip_res.status(), StatusCode::OK);
+    let series_zip_bytes = series_zip_res.into_body().collect().await.unwrap().to_bytes();
+    let series_entries = dicom_lance::part10::parse_zip_and_verify(&series_zip_bytes).unwrap();
+    assert_eq!(series_entries.len(), 2); // manifest.json + 1 multi-frame SEG .dcm
+    let series_manifest: serde_json::Value = serde_json::from_slice(&series_entries[0].1).unwrap();
+    assert_eq!(series_manifest["deidentified"], true);
+    assert_eq!(series_manifest["series_count"], 1);
+    assert_eq!(series_manifest["instance_count"], 1);
+    assert_eq!(series_manifest["study_instance_uid"], anon_study_uid);
+
+    // 3. PS3.18 WADO-RS /thumbnail endpoints (study, series, instance)
+    let study_thumb = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/dicomweb/studies/{CT_STUDY_UID}/thumbnail"))
+                .header(header::AUTHORIZATION, format!("Bearer {read_tok}"))
+                .header(header::ACCEPT, "image/jpeg")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(study_thumb.status(), StatusCode::OK);
+    assert_eq!(
+        study_thumb
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("image/jpeg")
+    );
+    let jpeg_bytes = study_thumb.into_body().collect().await.unwrap().to_bytes();
+    assert!(jpeg_bytes.starts_with(&[0xFF, 0xD8]));
+
+    let series_thumb = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/dicomweb/studies/{CT_STUDY_UID}/series/{CT_SERIES_UID}/thumbnail?viewport=96,96"
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {read_tok}"))
+                .header(header::ACCEPT, "image/png")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(series_thumb.status(), StatusCode::OK);
+    assert_eq!(
+        series_thumb
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("image/png")
+    );
+    let png_bytes = series_thumb.into_body().collect().await.unwrap().to_bytes();
+    assert!(png_bytes.starts_with(&[0x89, b'P', b'N', b'G']));
+
+    let manifest_frames = store
+        .get_series_frame_descriptors(CT_STUDY_UID, CT_SERIES_UID)
+        .await
+        .unwrap();
+    let sop_uid = &manifest_frames[0].sop_instance_uid;
+    let inst_thumb = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/dicomweb/studies/{CT_STUDY_UID}/series/{CT_SERIES_UID}/instances/{sop_uid}/thumbnail"
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {read_tok}"))
+                .header(header::ACCEPT, "image/png")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(inst_thumb.status(), StatusCode::OK);
+    let inst_png = inst_thumb.into_body().collect().await.unwrap().to_bytes();
+    assert!(inst_png.starts_with(&[0x89, b'P', b'N', b'G']));
+
+    let missing_thumb = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/dicomweb/studies/{CT_STUDY_UID}/series/{CT_SERIES_UID}/instances/1.2.3.404/thumbnail"
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {read_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_thumb.status(), StatusCode::NOT_FOUND);
+
+    // 4. Verify durable audit log records both study_archive_export & series_archive_export with deidentified=true
+    let audit_report = audit.read_tail_and_verify(20);
+    assert!(audit_report.chain_valid, "{:?}", audit_report.error);
+    assert!(audit_report
+        .entries
+        .iter()
+        .any(|e| e.event == "study_archive_export" && e.details["deidentified"] == true));
+    assert!(audit_report
+        .entries
+        .iter()
+        .any(|e| e.event == "series_archive_export" && e.details["deidentified"] == true));
+}
