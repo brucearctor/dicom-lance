@@ -15,6 +15,7 @@ import {
   deleteSeries,
   deleteStudy,
   downloadCohortExport,
+  downloadSeriesZip,
   downloadStudyZip,
   fetchAuditLog,
   fetchDatasetVersions,
@@ -44,6 +45,7 @@ import {
 } from './api/client';
 import { DicomWorkspace } from './cornerstone/DicomWorkspace';
 import { purgeCornerstoneMemory } from './cornerstone/init';
+import { isEditableEventTarget, WORKSTATION_SHORTCUTS } from './cornerstone/workstationShortcuts';
 
 const MODALITY_FILTERS = ['ALL', 'CT', 'MR', 'SR', 'SEG'];
 const SEARCH_MODES: { id: SearchMode; label: string }[] = [
@@ -193,6 +195,7 @@ export function App() {
   const [routeSeriesUid, setRouteSeriesUid] = useState('');
   const [routeBusy, setRouteBusy] = useState(false);
   const [routeError, setRouteError] = useState<string | null>(null);
+  const shortcutsDialogRef = useRef<HTMLDialogElement | null>(null);
 
   const bulkTargetSeries = useMemo<BulkTagSeriesTarget[]>(() => {
     const targets: BulkTagSeriesTarget[] = [];
@@ -291,6 +294,7 @@ export function App() {
       bulkTagDialogRef.current,
       auditDialogRef.current,
       routeDialogRef.current,
+      shortcutsDialogRef.current,
     ].filter((d): d is HTMLDialogElement => d !== null);
     if (dialogs.length === 0) return;
 
@@ -320,6 +324,25 @@ export function App() {
         cleanup();
       }
     };
+  }, []);
+
+  // Toggle Keyboard Shortcuts modal with `?` from anywhere outside editable controls
+  useEffect(() => {
+    const onKeyDown = (evt: KeyboardEvent) => {
+      if (evt.ctrlKey || evt.metaKey || evt.altKey || evt.key !== '?') return;
+      const dialog = shortcutsDialogRef.current;
+      if (!dialog) return;
+      if (dialog.open) {
+        evt.preventDefault();
+        dialog.close();
+        return;
+      }
+      if (isEditableEventTarget(evt.target)) return;
+      evt.preventDefault();
+      dialog.showModal();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
   const currentFacetFilters = (): SearchFacetFilters => ({
@@ -829,6 +852,31 @@ export function App() {
     }
   };
 
+  const handleDownloadSeriesZip = async (
+    study: StudySummary,
+    ser: SeriesSummary,
+    deidentify = false,
+  ) => {
+    setBusy(true);
+    try {
+      const result = await downloadSeriesZip(
+        study.study_instance_uid,
+        ser.series_instance_uid,
+        { deidentify },
+      );
+      triggerBlobDownload(result.blob, result.filename);
+      setStatusMessage(
+        deidentify
+          ? `Downloaded de-identified series ZIP archive (${result.filename}).`
+          : `Downloaded series ZIP archive (${result.filename}).`,
+      );
+    } catch (err) {
+      handleApiError(err, 'Series ZIP export failed');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const openRouteDialog = (study: StudySummary) => {
     const destinations = stats?.dimse_move_destinations ?? [];
     setRouteStudy(study);
@@ -1089,6 +1137,7 @@ export function App() {
               <span className="pill">DIMSE :{stats.dimse_port}</span>
             )}
             {stats?.auth_enabled && <span className="pill">Role: {currentRole}</span>}
+            {stats?.oidc_enabled && <span className="pill">OIDC</span>}
             {stats?.audit_sink_enabled && <span className="pill">Audit: NDJSON</span>}
             {activeJobCount > 0 && (
               <span className="pill pill-warn">Jobs: {activeJobCount} active</span>
@@ -1148,6 +1197,15 @@ export function App() {
             onClick={() => void openAuditDialog()}
           >
             Audit Log
+          </button>
+          <button
+            type="button"
+            className="btn"
+            aria-label="Keyboard shortcuts"
+            title="Keyboard shortcuts (?)"
+            onClick={() => shortcutsDialogRef.current?.showModal()}
+          >
+            Shortcuts (?)
           </button>
         </div>
       </header>
@@ -1476,47 +1534,73 @@ export function App() {
                             )}
                           </div>
                         </button>
-                        {confirmDeleteSeriesKey === seriesDeleteKey ? (
-                          <div
-                            className="delete-confirm-group"
-                            role="group"
-                            aria-label={`Confirm delete series ${ser.series_description}`}
-                          >
-                            <button
-                              type="button"
-                              className="btn btn-danger series-delete-btn"
-                              disabled={busy}
-                              aria-label={`Confirm delete series ${ser.series_description}`}
-                              onClick={() =>
-                                void handleConfirmDeleteSeries(
-                                  study.study_instance_uid,
-                                  ser.series_instance_uid,
-                                )
-                              }
-                            >
-                              Confirm
-                            </button>
-                            <button
-                              type="button"
-                              className="btn series-delete-btn"
-                              disabled={busy}
-                              onClick={() => setConfirmDeleteSeriesKey(null)}
-                            >
-                              Cancel
-                            </button>
-                          </div>
-                        ) : (
+                        <div
+                          className="series-item-actions"
+                          role="group"
+                          aria-label={`Actions for ${ser.series_description}`}
+                        >
                           <button
                             type="button"
-                            className="btn btn-danger-outline series-delete-btn"
-                            disabled={busy || !canAdmin}
-                            title={!canAdmin ? 'Requires admin role' : undefined}
-                            aria-label={`Delete series ${ser.series_description}`}
-                            onClick={() => setConfirmDeleteSeriesKey(seriesDeleteKey)}
+                            className="btn series-action-btn"
+                            disabled={busy || authRequired}
+                            title="Export single-series DICOM Part-10 ZIP archive"
+                            aria-label={`Download series ZIP for ${ser.series_description}`}
+                            onClick={() => void handleDownloadSeriesZip(study, ser)}
                           >
-                            Delete
+                            ZIP
                           </button>
-                        )}
+                          <button
+                            type="button"
+                            className="btn series-action-btn"
+                            disabled={busy || authRequired}
+                            title="Export PS3.15 de-identified series ZIP archive"
+                            aria-label={`De-ID series ZIP for ${ser.series_description}`}
+                            onClick={() => void handleDownloadSeriesZip(study, ser, true)}
+                          >
+                            De-ID
+                          </button>
+                          {confirmDeleteSeriesKey === seriesDeleteKey ? (
+                            <div
+                              className="delete-confirm-group"
+                              role="group"
+                              aria-label={`Confirm delete series ${ser.series_description}`}
+                            >
+                              <button
+                                type="button"
+                                className="btn btn-danger series-action-btn"
+                                disabled={busy}
+                                aria-label={`Confirm delete series ${ser.series_description}`}
+                                onClick={() =>
+                                  void handleConfirmDeleteSeries(
+                                    study.study_instance_uid,
+                                    ser.series_instance_uid,
+                                  )
+                                }
+                              >
+                                Confirm
+                              </button>
+                              <button
+                                type="button"
+                                className="btn series-action-btn"
+                                disabled={busy}
+                                onClick={() => setConfirmDeleteSeriesKey(null)}
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              className="btn btn-danger-outline series-action-btn"
+                              disabled={busy || !canAdmin}
+                              title={!canAdmin ? 'Requires admin role' : undefined}
+                              aria-label={`Delete series ${ser.series_description}`}
+                              onClick={() => setConfirmDeleteSeriesKey(seriesDeleteKey)}
+                            >
+                              Delete
+                            </button>
+                          )}
+                        </div>
                       </div>
                     );
                   })}
@@ -2571,6 +2655,50 @@ export function App() {
             </button>
           </div>
         </form>
+      </dialog>
+
+      <dialog
+        ref={shortcutsDialogRef}
+        closedby="any"
+        className="modal-dialog shortcuts-dialog"
+        aria-labelledby="shortcuts-dialog-title"
+      >
+        <div className="dialog-form">
+          <h2 id="shortcuts-dialog-title">Keyboard Shortcuts</h2>
+          <p className="dialog-help">
+            Single-key shortcuts apply when the cursor is outside text inputs and dialogs.
+          </p>
+          <ul className="shortcuts-list">
+            {WORKSTATION_SHORTCUTS.map((entry) => (
+              <li key={entry.label} className="shortcut-row">
+                <span className="shortcut-keys">
+                  {entry.keys.map((k, idx) =>
+                    k === '–' ? (
+                      <span key={`${entry.label}-${idx}`} className="shortcut-sep" aria-hidden="true">
+                        –
+                      </span>
+                    ) : (
+                      <kbd key={`${entry.label}-${k}`} className="shortcut-kbd">
+                        {k}
+                      </kbd>
+                    ),
+                  )}
+                </span>
+                <span className="shortcut-label">{entry.label}</span>
+                <span className="shortcut-scope">{entry.scope}</span>
+              </li>
+            ))}
+          </ul>
+          <div className="dialog-actions">
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => shortcutsDialogRef.current?.close()}
+            >
+              Close
+            </button>
+          </div>
+        </div>
       </dialog>
     </div>
   );

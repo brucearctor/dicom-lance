@@ -83,7 +83,7 @@ jobs:
         run: |
           helm lint deploy/helm/dicom-lance
           helm template dicom-lance deploy/helm/dicom-lance >/dev/null
-          helm template dicom-lance deploy/helm/dicom-lance --set ingress.enabled=true --set networkPolicy.enabled=true --set serviceMonitor.enabled=true --set rbac.readTokens=r1 --set rbac.annotateTokens=a1 --set rbac.adminTokens=ad1 --set dimse.moveDestinations="PACS=10.0.0.5:104" >/dev/null
+          helm template dicom-lance deploy/helm/dicom-lance --set ingress.enabled=true --set networkPolicy.enabled=true --set serviceMonitor.enabled=true --set rbac.readTokens=r1 --set rbac.annotateTokens=a1 --set rbac.adminTokens=ad1 --set dimse.moveDestinations="PACS=10.0.0.5:104" --set oidc.enabled=true --set oidc.issuer=https://idp.example.org --set oidc.audience=tomo-api --set oidc.roleClaim=realm_access.roles >/dev/null
 
   licenses:
     runs-on: ubuntu-latest

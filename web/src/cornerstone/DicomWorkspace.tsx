@@ -1253,14 +1253,14 @@ export function DicomWorkspace({
     setShowTags((prev) => !prev);
   };
 
-  const handleToggleHeaderInspector = () => {
+  const handleToggleHeaderInspector = useCallback(() => {
     setShowSimilar(false);
     setShowMeasurements(false);
     setShowReports(false);
     setShowTags(false);
     setHeaderCopyStatus(null);
     setShowHeaderInspector((prev) => !prev);
-  };
+  }, []);
 
   useEffect(() => {
     if (!showHeaderInspector || !series || !activeFrame?.sop_instance_uid) {
@@ -1719,6 +1719,13 @@ export function DicomWorkspace({
         case 'toggleSegOverlay':
           setSegOverlayEnabled((prev) => !prev);
           break;
+        case 'toggleHeaderInspector':
+          if (activeFrame) {
+            handleToggleHeaderInspector();
+          }
+          break;
+        case 'toggleShortcutsHelp':
+          break;
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -1735,9 +1742,11 @@ export function DicomWorkspace({
     activePresets,
     sliceIndex,
     frames.length,
+    activeFrame,
     handleSliceChange,
     handlePreset,
     handleResetView,
+    handleToggleHeaderInspector,
   ]);
 
   if (!series) {
@@ -1941,7 +1950,7 @@ export function DicomWorkspace({
             className="btn"
             disabled={!activeFrame}
             aria-expanded={showHeaderInspector}
-            title="Inspect active slice DICOM header tags (PS3.18 WADO-RS)"
+            title="Inspect active slice DICOM header tags (H · PS3.18 WADO-RS)"
             onClick={handleToggleHeaderInspector}
           >
             Header

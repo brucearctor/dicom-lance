@@ -402,8 +402,8 @@ pub fn build_openapi_spec() -> Value {
                 "bearerAuth": {
                     "type": "http",
                     "scheme": "bearer",
-                    "bearerFormat": "token",
-                    "description": "Scoped Bearer token (API_TOKEN / API_TOKEN_READ / API_TOKEN_ANNOTATE / API_TOKEN_ADMIN)."
+                    "bearerFormat": "JWT / opaque token",
+                    "description": "Scoped static Bearer token (API_TOKEN / API_TOKEN_READ / API_TOKEN_ANNOTATE / API_TOKEN_ADMIN) or OIDC/JWKS JWT Bearer token (OIDC_ISSUER)."
                 }
             }
         },

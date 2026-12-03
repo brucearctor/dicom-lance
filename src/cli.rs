@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use crate::api::{parse_cors_origins, ServerConfig};
 use crate::audit::AuditSink;
+use crate::auth::{OidcConfig, Role};
 use crate::deid::DeidConfig;
 use crate::dimse::{
     parse_move_destinations, serve_dimse_scp_with_audit_and_shutdown, validate_ae_title,
@@ -60,6 +61,12 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                        --dimse-ae-title <AE>      Local DIMSE AE Title (default: DICOMLANCE)\n  \
                        --dimse-move-dest <AE=H:P> Register C-MOVE / HTTP PACS destination\n  \
                        --api-token <TOKEN>        Legacy Admin Bearer token (or use --api-token-read/-annotate/-admin)\n  \
+                       --oidc-issuer <URL>        OIDC issuer URL for JWKS JWT Bearer verification\n  \
+                       --oidc-audience <AUD>      Expected JWT `aud` claim (optional)\n  \
+                       --oidc-jwks-url <URL>      Override OIDC JWKS URL (defaults to .well-known discovery)\n  \
+                       --oidc-role-claim <CLAIM>  JWT claim path mapping to read/annotate/admin (default: roles)\n  \
+                       --oidc-default-role <ROLE> Fallback RBAC role when token lacks role claim (optional)\n  \
+                       --oidc-jwks-ttl-secs <N>   JWKS cache TTL in seconds (default: 300)\n  \
                        --audit-log <PATH>         Enable SHA-256 hash-chained NDJSON audit sink\n  \
                        --deidentify               Enable PS3.15 Basic Profile de-identification on ingest\n  \
                        -V, --version              Print version and exit\n  \
@@ -117,6 +124,33 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut read_tokens = parse_token_list_env("API_TOKEN_READ");
     let mut annotate_tokens = parse_token_list_env("API_TOKEN_ANNOTATE");
     let mut admin_tokens = parse_token_list_env("API_TOKEN_ADMIN");
+    let mut oidc_issuer = std::env::var("OIDC_ISSUER")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let mut oidc_audience = std::env::var("OIDC_AUDIENCE")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let mut oidc_jwks_url = std::env::var("OIDC_JWKS_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let mut oidc_role_claim = std::env::var("OIDC_ROLE_CLAIM")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "roles".to_string());
+    let mut oidc_default_role: Option<Role> = std::env::var("OIDC_DEFAULT_ROLE")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|s| Role::parse(&s))
+        .transpose()?;
+    let mut oidc_jwks_ttl_secs: u64 = std::env::var("OIDC_JWKS_TTL_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(300);
     let mut audit_log_path = std::env::var("AUDIT_LOG_PATH")
         .ok()
         .map(|s| s.trim().to_string())
@@ -255,6 +289,47 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     if !trimmed.is_empty() {
                         admin_tokens.push(trimmed);
                     }
+                }
+            }
+            "--oidc-issuer" => {
+                if let Some(v) = args.next() {
+                    let trimmed = v.trim().to_string();
+                    oidc_issuer = (!trimmed.is_empty()).then_some(trimmed);
+                }
+            }
+            "--oidc-audience" => {
+                if let Some(v) = args.next() {
+                    let trimmed = v.trim().to_string();
+                    oidc_audience = (!trimmed.is_empty()).then_some(trimmed);
+                }
+            }
+            "--oidc-jwks-url" => {
+                if let Some(v) = args.next() {
+                    let trimmed = v.trim().to_string();
+                    oidc_jwks_url = (!trimmed.is_empty()).then_some(trimmed);
+                }
+            }
+            "--oidc-role-claim" => {
+                if let Some(v) = args.next() {
+                    let trimmed = v.trim().to_string();
+                    if !trimmed.is_empty() {
+                        oidc_role_claim = trimmed;
+                    }
+                }
+            }
+            "--oidc-default-role" => {
+                if let Some(v) = args.next() {
+                    let trimmed = v.trim().to_string();
+                    oidc_default_role = if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(Role::parse(&trimmed)?)
+                    };
+                }
+            }
+            "--oidc-jwks-ttl-secs" => {
+                if let Some(v) = args.next() {
+                    oidc_jwks_ttl_secs = v.parse()?;
                 }
             }
             "--audit-log" => {
@@ -453,11 +528,21 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
+    let oidc = oidc_issuer.map(|issuer| OidcConfig {
+        issuer,
+        audience: oidc_audience,
+        jwks_url: oidc_jwks_url,
+        role_claim: oidc_role_claim,
+        default_role: oidc_default_role,
+        jwks_cache_ttl_secs: oidc_jwks_ttl_secs,
+    });
+
     let server_config = ServerConfig {
         api_token,
         read_tokens,
         annotate_tokens,
         admin_tokens,
+        oidc,
         cors_origins,
         allow_directory_ingest,
         deid: deid.clone(),
@@ -468,6 +553,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     tracing::info!(
         auth_enabled = server_config.auth_enabled(),
+        oidc_enabled = server_config.oidc.is_some(),
         rbac_enabled = server_config.rbac_enabled(),
         audit_sink_enabled = server_config.audit_log_path.is_some(),
         cors_allowlist_count = server_config.cors_origins.len(),

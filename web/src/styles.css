@@ -386,12 +386,13 @@ select:focus-visible {
 
 .series-row {
   display: flex;
-  align-items: center;
-  gap: 0.35rem;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 0.3rem;
 }
 
 .series-btn {
-  flex: 1;
+  width: 100%;
   min-width: 0;
   display: flex;
   align-items: center;
@@ -406,11 +407,19 @@ select:focus-visible {
   cursor: pointer;
 }
 
+.series-item-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 0.3rem;
+}
+
+.series-action-btn,
 .series-delete-btn {
   flex-shrink: 0;
-  min-height: 30px;
-  min-width: 30px;
-  padding: 0.25rem 0.5rem;
+  min-height: 28px;
+  min-width: 28px;
+  padding: 0.2rem 0.5rem;
   font-size: 0.74rem;
 }
 
@@ -1647,4 +1656,60 @@ dialog.audit-dialog[open] {
     color: #94a3b8;
     font-weight: 600;
   }
+}
+
+.shortcuts-dialog {
+  max-width: 36rem;
+}
+
+.shortcuts-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+.shortcut-row {
+  display: grid;
+  grid-template-columns: 5.5rem 1fr auto;
+  align-items: center;
+  gap: 0.6rem;
+  padding: 0.35rem 0.5rem;
+  border-radius: 0.4rem;
+  border: 1px solid var(--border-color);
+  background-color: var(--bg-muted);
+}
+
+.shortcut-keys {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+}
+
+.shortcut-kbd {
+  display: inline-block;
+  min-width: 1.5rem;
+  padding: 0.12rem 0.42rem;
+  text-align: center;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--text-primary);
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-color);
+  border-bottom-width: 2px;
+  border-radius: 0.3rem;
+}
+
+.shortcut-sep,
+.shortcut-scope {
+  font-size: 0.76rem;
+  color: var(--text-muted);
+}
+
+.shortcut-label {
+  font-size: 0.85rem;
+  color: var(--text-primary);
 }

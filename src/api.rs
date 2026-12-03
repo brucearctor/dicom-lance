@@ -27,7 +27,9 @@ use tower_http::services::{ServeDir, ServeFile};
 use tower_http::set_header::SetResponseHeaderLayer;
 
 pub use crate::audit::{AuditEntry, AuditSink, AuditTailReport};
-pub use crate::auth::{constant_time_token_eq, AuthContext, Role};
+pub use crate::auth::{
+    constant_time_token_eq, AuthContext, OidcAuthError, OidcConfig, OidcVerifier, Role,
+};
 use crate::auth::{authenticate_token, required_role_for_request, token_fingerprint};
 
 use crate::codecs::{
@@ -81,6 +83,7 @@ pub struct ServerConfig {
     pub read_tokens: Vec<String>,
     pub annotate_tokens: Vec<String>,
     pub admin_tokens: Vec<String>,
+    pub oidc: Option<OidcConfig>,
     pub cors_origins: Vec<String>,
     pub allow_directory_ingest: bool,
     pub deid: DeidConfig,
@@ -98,12 +101,14 @@ impl ServerConfig {
             || self.read_tokens.iter().any(|t| !t.trim().is_empty())
             || self.annotate_tokens.iter().any(|t| !t.trim().is_empty())
             || self.admin_tokens.iter().any(|t| !t.trim().is_empty())
+            || self.oidc.is_some()
     }
 
     pub fn rbac_enabled(&self) -> bool {
         self.read_tokens.iter().any(|t| !t.trim().is_empty())
             || self.annotate_tokens.iter().any(|t| !t.trim().is_empty())
             || self.admin_tokens.iter().any(|t| !t.trim().is_empty())
+            || self.oidc.is_some()
     }
 }
 
@@ -114,6 +119,7 @@ impl Default for ServerConfig {
             read_tokens: Vec::new(),
             annotate_tokens: Vec::new(),
             admin_tokens: Vec::new(),
+            oidc: None,
             cors_origins: Vec::new(),
             allow_directory_ingest: true,
             deid: DeidConfig::default(),
@@ -129,6 +135,7 @@ impl Default for ServerConfig {
 pub struct AppState {
     pub store: Arc<DicomLanceStore>,
     pub config: Arc<ServerConfig>,
+    pub oidc_verifier: Option<Arc<OidcVerifier>>,
     pub metrics: Arc<AppMetrics>,
     pub jobs: Arc<JobManager>,
     pub audit: Arc<AuditSink>,
@@ -283,7 +290,7 @@ async fn require_bearer_auth(
             }
         });
 
-    let matched = provided.and_then(|tok| {
+    let mut matched = provided.and_then(|tok| {
         authenticate_token(
             tok,
             state.config.api_token.as_deref(),
@@ -293,6 +300,40 @@ async fn require_bearer_auth(
         )
         .map(|role| (role, token_fingerprint(tok)))
     });
+
+    if matched.is_none() {
+        if let (Some(verifier), Some(tok)) = (&state.oidc_verifier, provided) {
+            match verifier.verify_token(tok).await {
+                Ok((role, fingerprint)) => {
+                    matched = Some((role, fingerprint));
+                }
+                Err(OidcAuthError::MissingRole { actor_fingerprint }) => {
+                    let auth_ctx = AuthContext {
+                        role: Role::Read,
+                        actor_fingerprint: Some(actor_fingerprint),
+                        auth_enabled: true,
+                    };
+                    state.metrics.record_auth_forbidden();
+                    audit_auth_forbidden(&method, route, "none", "role_claim");
+                    state.audit.record(
+                        "auth_forbidden",
+                        "denied",
+                        Some(&auth_ctx),
+                        serde_json::json!({
+                            "method": method,
+                            "route": route,
+                            "reason": "oidc_missing_role",
+                        }),
+                    );
+                    return ApiError::Forbidden(
+                        "forbidden: OIDC token does not carry a recognized role".to_string(),
+                    )
+                    .into_response();
+                }
+                Err(OidcAuthError::InvalidToken(_)) => {}
+            }
+        }
+    }
 
     let Some((role, fingerprint)) = matched else {
         state.metrics.record_auth_failure();
@@ -449,6 +490,7 @@ pub struct ApiStatsResponse {
     pub stats: StoreStats,
     pub deidentify_enabled: bool,
     pub auth_enabled: bool,
+    pub oidc_enabled: bool,
     pub rbac_enabled: bool,
     pub current_role: Role,
     pub audit_sink_enabled: bool,
@@ -521,9 +563,14 @@ pub fn build_router_with_metrics_jobs_and_audit(
         .expect("CORS origins should be validated at server startup");
     let has_cors_allowlist = !parsed_origins.is_empty();
     let config_arc = Arc::new(config);
+    let oidc_verifier = config_arc
+        .oidc
+        .clone()
+        .map(|cfg| Arc::new(OidcVerifier::new(cfg)));
     let state = AppState {
         store,
         config: config_arc,
+        oidc_verifier,
         metrics: Arc::clone(&metrics),
         jobs,
         audit,
@@ -730,6 +777,7 @@ fn build_api_stats_response(
         stats,
         deidentify_enabled: cfg.deid.enabled,
         auth_enabled: cfg.auth_enabled(),
+        oidc_enabled: cfg.oidc.is_some(),
         rbac_enabled: cfg.rbac_enabled(),
         current_role: role,
         audit_sink_enabled: audit.is_enabled(),

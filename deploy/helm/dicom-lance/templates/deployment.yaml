@@ -97,6 +97,26 @@ spec:
                   name: {{ include "dicom-lance.secretName" . }}
                   key: API_TOKEN_ADMIN
             {{- end }}
+            {{- if .Values.oidc.enabled }}
+            - name: OIDC_ISSUER
+              value: {{ .Values.oidc.issuer | quote }}
+            {{- if .Values.oidc.audience }}
+            - name: OIDC_AUDIENCE
+              value: {{ .Values.oidc.audience | quote }}
+            {{- end }}
+            {{- if .Values.oidc.jwksUrl }}
+            - name: OIDC_JWKS_URL
+              value: {{ .Values.oidc.jwksUrl | quote }}
+            {{- end }}
+            - name: OIDC_ROLE_CLAIM
+              value: {{ .Values.oidc.roleClaim | quote }}
+            {{- if .Values.oidc.defaultRole }}
+            - name: OIDC_DEFAULT_ROLE
+              value: {{ .Values.oidc.defaultRole | quote }}
+            {{- end }}
+            - name: OIDC_JWKS_TTL_SECS
+              value: {{ .Values.oidc.jwksTtlSecs | quote }}
+            {{- end }}
             - name: DEIDENTIFY_SALT
               valueFrom:
                 secretKeyRef:

@@ -11,6 +11,7 @@ use dicom_lance::api::{
     constant_time_token_eq, encode_multipart_related, extract_boundary, parse_cors_origins,
     parse_frame_numbers, parse_range_header, seed_phantoms_into_store, split_multipart_related,
 };
+use dicom_lance::auth::{extract_oidc_role, oidc_actor_fingerprint, Role as AuthRole};
 use dicom_lance::codecs::{
     encode_rle_lossless_frame, negotiate_wado_accept, NegotiatedTransferSyntax, TS_DEFLATED_IMAGE_FRAME,
     TS_EXPLICIT_VR_LE, TS_IMPLICIT_VR_LE, TS_RLE_LOSSLESS,
@@ -2764,4 +2765,52 @@ fn pbt_retention_policy_cutoff_and_tag_protection_invariants(tc: TestCase) {
     assert_eq!(protected, 1);
     assert_eq!(cands.len(), 1);
     assert_eq!(cands[0].study_instance_uid, "1.1");
+}
+
+#[hegel::test]
+fn prop_oidc_role_extraction_is_monotonic_and_fingerprint_stable(tc: TestCase) {
+    let roles_pool = [
+        "read",
+        "viewer",
+        "annotate",
+        "curator",
+        "tomo:admin",
+        "dicom-lance:annotate",
+        "offline_access",
+        "uma_authorization",
+        "unknown_role",
+    ];
+    let n = tc.draw(gs::integers::<usize>().min_value(0).max_value(5));
+    let mut chosen = Vec::with_capacity(n);
+    let mut expected: Option<AuthRole> = None;
+    for _ in 0..n {
+        let role_str = tc.draw(gs::sampled_from(&roles_pool));
+        chosen.push(role_str);
+        let mapped = match role_str {
+            "read" | "viewer" => Some(AuthRole::Read),
+            "annotate" | "curator" | "dicom-lance:annotate" => Some(AuthRole::Annotate),
+            "tomo:admin" => Some(AuthRole::Admin),
+            _ => None,
+        };
+        if let Some(m) = mapped {
+            expected = Some(match expected {
+                Some(prev) => prev.max(m),
+                None => m,
+            });
+        }
+    }
+
+    let claims = serde_json::json!({
+        "realm_access": { "roles": chosen },
+    });
+    assert_eq!(extract_oidc_role(&claims, "realm_access.roles", None), expected);
+
+    let issuer = "https://idp.example.org/realms/tomo";
+    let sub_suffix = tc.draw(gs::integers::<u64>().min_value(1).max_value(1_000_000));
+    let sub = format!("subject-{sub_suffix}");
+    let fp1 = oidc_actor_fingerprint(issuer, &sub);
+    let fp2 = oidc_actor_fingerprint(issuer, &sub);
+    assert_eq!(fp1, fp2);
+    assert!(fp1.starts_with("oidc:"));
+    assert_eq!(fp1.len(), 17);
 }

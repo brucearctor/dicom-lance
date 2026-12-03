@@ -27,6 +27,11 @@ services:
       # API_TOKEN_READ: "replace-with-read-token"
       # API_TOKEN_ANNOTATE: "replace-with-annotate-token"
       # API_TOKEN_ADMIN: "replace-with-admin-token"
+      # Or verify OIDC/JWKS JWT Bearer tokens alongside static tokens:
+      # OIDC_ISSUER: "https://idp.example.org/realms/imaging"
+      # OIDC_AUDIENCE: "tomo-api"
+      # OIDC_ROLE_CLAIM: "realm_access.roles"
+      # OIDC_DEFAULT_ROLE: "read"
       # AUDIT_LOG_PATH: "/data/audit.ndjson"
       # CORS_ORIGINS: "https://viewer.example.org"
       # DEIDENTIFY: "true"

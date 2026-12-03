@@ -47,13 +47,16 @@ kubectl apply -f deploy/k8s/dicom-lance.yaml
 kubectl rollout status deployment/dicom-lance
 ```
 
-Or install using the **Helm v3 Chart** (`deploy/helm/dicom-lance/`), which supports optional `Ingress`, DIMSE `NetworkPolicy` CIDR isolation, Prometheus `ServiceMonitor`, and scoped RBAC tokens:
+Or install using the **Helm v3 Chart** (`deploy/helm/dicom-lance/` — or published OCI chart `oci://ghcr.io/opentomo/charts/tomo`), which supports optional `Ingress`, DIMSE `NetworkPolicy` CIDR isolation, Prometheus `ServiceMonitor`, OIDC/JWKS SSO, and scoped RBAC tokens:
 
 ```bash
-helm upgrade --install dicom-lance ./deploy/helm/dicom-lance \
+helm upgrade --install tomo ./deploy/helm/dicom-lance \
   --set corsOrigins="https://viewer.example.org" \
   --set networkPolicy.enabled=true \
   --set ingress.enabled=true
+
+# Or directly from GHCR OCI registry on tagged releases:
+# helm upgrade --install tomo oci://ghcr.io/opentomo/charts/tomo --version 0.12.0
 ```
 
 ### Key Manifest Design Decisions
@@ -100,7 +103,7 @@ curl -sf -X POST -H "Authorization: Bearer $API_TOKEN" \
   - **DIMSE SCP & Move Counters**: `dicom_lance_dimse_associations_total`, `dicom_lance_dimse_associations_active`, `dicom_lance_dimse_commands_total`, `dicom_lance_dimse_c_get_instances_sent_total`, `dicom_lance_dimse_c_move_instances_sent_total` (`DIMSE_MOVE_DESTINATIONS` / `--dimse-move-dest AE=host:port`), `dicom_lance_jobs_active`
   - **Live Lance v2.2 Gauges**: `dicom_lance_dataset_rows`, `dicom_lance_dataset_fragments`, `dicom_lance_dataset_version`, `dicom_lance_dataset_cache_hits_total`, `dicom_lance_stale_series_embeddings`, `dicom_lance_stale_frames_embeddings`
 - **WADO-RS Metadata, Thumbnails, Series Deletion, De-Identified Study/Series ZIP Export, HTTP-to-PACS Routing, Study Retention & OpenAPI 3.1**: `GET /dicomweb/studies/{study}/metadata` and `GET /dicomweb/studies/{study}/series/{series}/instances/{sop}/metadata` (`read` role) stream PS3.18 `application/dicom+json` headers with zero `pixel_frame_blob` I/O; `GET /dicomweb/studies/{study}/thumbnail`, `GET /dicomweb/studies/{study}/series/{series}/thumbnail`, and `GET /dicomweb/studies/{study}/series/{series}/instances/{sop}/thumbnail` (`read` role) render PNG/JPEG previews (default `viewport=128,128`); `DELETE /api/studies/{study}/series/{series}` (`admin` role) deletes a single series and its frames while preserving sibling series in the same study (`series_deleted` audit event); `GET /api/studies/{study}/archive.zip` and `GET /api/studies/{study}/series/{series}/archive.zip` (`read` role, optional `?deidentify=true` PS3.15 Basic Profile de-identification) stream verified PKZIP archives containing `manifest.json` and DICOM Part-10 `.dcm` files (`study_archive_export` / `series_archive_export` audit events); `POST /api/studies/{study}/route` (`annotate` role) forwards a study or series via DIMSE `C-STORE` to any AE configured in `DIMSE_MOVE_DESTINATIONS` (`study_routed` audit event); `POST /api/maintenance/retention` (`admin` role) previews (`dry_run: true` default) or applies age/date-based study expiration with `exclude_tags` cohort protection and optional compaction (`retention_policy_run` audit event); `GET /api/openapi.json` (`read` role) serves the OpenAPI `3.1.0` contract.
-- **Authentication & Scoped RBAC**: Configure `API_TOKEN` (legacy `admin` token) or role-scoped `API_TOKEN_READ`, `API_TOKEN_ANNOTATE`, and `API_TOKEN_ADMIN` (`--api-token-read`, `--api-token-annotate`, `--api-token-admin`). `read` permits searches, QIDO/WADO-RS reads, OpenAPI schema inspection, cohort exports, and `/metrics`; `annotate` adds cohort tagging, bulk tagging, study PACS routing, measurement SR creation, and STOW-RS; `admin` adds study/series deletion, ingest, compaction/re-embedding/retention, cache invalidation, and `GET /api/audit`.
+- **Authentication, Scoped RBAC & OIDC/JWKS SSO**: Configure static Bearer tokens via `API_TOKEN` (legacy `admin`), or role-scoped `API_TOKEN_READ`, `API_TOKEN_ANNOTATE`, and `API_TOKEN_ADMIN` (`--api-token-read`, `--api-token-annotate`, `--api-token-admin`), and/or enable asymmetric JWT verification via `OIDC_ISSUER` (`--oidc-issuer`), optional `OIDC_AUDIENCE` (`--oidc-audience`), optional `OIDC_JWKS_URL`, `OIDC_ROLE_CLAIM` (dotted or URL-namespaced claim path such as `realm_access.roles`, default `roles`), `OIDC_DEFAULT_ROLE`, and `OIDC_JWKS_TTL_SECS`. Static tokens and OIDC JWTs work simultaneously: `read` permits searches, QIDO/WADO-RS reads, OpenAPI schema inspection, cohort exports, and `/metrics`; `annotate` adds cohort tagging, bulk tagging, study PACS routing, measurement SR creation, and STOW-RS; `admin` adds study/series deletion, ingest, compaction/re-embedding/retention, cache invalidation, and `GET /api/audit`.
 - **Structured & Durable Audit Logs**: Security and lifecycle events (`auth_failure`, `auth_forbidden`, `directory_ingest_blocked`, `ingest`, `study_deleted`, `series_deleted`, `study_archive_export`, `series_archive_export`, `study_routed`, `retention_policy_run`, `lance_compaction`, `lance_reembed`, `async_maintenance_job`, `series_tags_updated`, `bulk_tags_updated`, `dimse_association`, `dimse_command`) emit to the `tracing` target `"audit"` without logging PHI or raw tokens (`RUST_LOG=info,audit=info`). When `AUDIT_LOG_PATH` (`--audit-log`) is configured, events also append to a SHA-256 hash-chained NDJSON file queryable and verifiable via Admin `GET /api/audit`.
 
 ---

@@ -604,10 +604,14 @@ describe('DICOM Lance API helpers', () => {
     };
     expect(resolveWorkstationShortcut('[', {}, baseCtx)).toEqual({ type: 'sliceDelta', delta: -1 });
     expect(resolveWorkstationShortcut(']', {}, baseCtx)).toEqual({ type: 'sliceDelta', delta: 1 });
+    expect(resolveWorkstationShortcut('k', {}, baseCtx)).toEqual({ type: 'sliceDelta', delta: -1 });
+    expect(resolveWorkstationShortcut('j', {}, baseCtx)).toEqual({ type: 'sliceDelta', delta: 1 });
     expect(resolveWorkstationShortcut('2', {}, baseCtx)).toEqual({ type: 'presetIndex', index: 1 });
     expect(resolveWorkstationShortcut('r', {}, baseCtx)).toEqual({ type: 'resetView' });
     expect(resolveWorkstationShortcut('m', {}, baseCtx)).toEqual({ type: 'toggleViewMode' });
     expect(resolveWorkstationShortcut('s', {}, baseCtx)).toEqual({ type: 'toggleSegOverlay' });
+    expect(resolveWorkstationShortcut('h', {}, baseCtx)).toEqual({ type: 'toggleHeaderInspector' });
+    expect(resolveWorkstationShortcut('?', {}, baseCtx)).toEqual({ type: 'toggleShortcutsHelp' });
     expect(resolveWorkstationShortcut('Escape', {}, { ...baseCtx, hasOpenDrawer: true })).toEqual({
       type: 'closeDrawer',
     });

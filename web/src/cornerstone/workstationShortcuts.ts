@@ -12,7 +12,25 @@ export type WorkstationAction =
   | { type: 'resetView' }
   | { type: 'toggleViewMode' }
   | { type: 'toggleSegOverlay' }
+  | { type: 'toggleHeaderInspector' }
+  | { type: 'toggleShortcutsHelp' }
   | { type: 'closeDrawer' };
+
+export const WORKSTATION_SHORTCUTS: ReadonlyArray<{
+  keys: readonly string[];
+  label: string;
+  scope: string;
+}> = [
+  { keys: ['[', 'K'], label: 'Previous slice', scope: '2D Stack / Compare' },
+  { keys: [']', 'J'], label: 'Next slice', scope: '2D Stack / Compare' },
+  { keys: ['1', '–', '5'], label: 'Apply W/L window preset', scope: 'Viewport' },
+  { keys: ['R'], label: 'Reset W/L and camera pan/zoom', scope: 'Viewport' },
+  { keys: ['M'], label: 'Toggle 2D Stack / 3D MPR', scope: 'Volumetric series' },
+  { keys: ['S'], label: 'Toggle DICOM SEG overlay', scope: 'Series with SEG' },
+  { keys: ['H'], label: 'Toggle DICOM Header Inspector', scope: 'Active slice' },
+  { keys: ['?'], label: 'Show or hide Keyboard Shortcuts', scope: 'Global' },
+  { keys: ['Esc'], label: 'Close open drawer or dialog', scope: 'Global' },
+];
 
 export function isEditableEventTarget(target: EventTarget | null): boolean {
   if (!target || typeof target !== 'object') {
@@ -51,10 +69,14 @@ export function resolveWorkstationShortcut(
     return { type: 'closeDrawer' };
   }
 
-  if (key === '[' && (ctx.viewMode === 'stack' || ctx.viewMode === 'compare')) {
+  if (key === '?' || key === '¿') {
+    return { type: 'toggleShortcutsHelp' };
+  }
+
+  if ((key === '[' || key === 'k' || key === 'K') && (ctx.viewMode === 'stack' || ctx.viewMode === 'compare')) {
     return { type: 'sliceDelta', delta: -1 };
   }
-  if (key === ']' && (ctx.viewMode === 'stack' || ctx.viewMode === 'compare')) {
+  if ((key === ']' || key === 'j' || key === 'J') && (ctx.viewMode === 'stack' || ctx.viewMode === 'compare')) {
     return { type: 'sliceDelta', delta: 1 };
   }
 
@@ -74,6 +96,9 @@ export function resolveWorkstationShortcut(
   }
   if ((key === 's' || key === 'S') && ctx.hasSegmentations) {
     return { type: 'toggleSegOverlay' };
+  }
+  if (key === 'h' || key === 'H') {
+    return { type: 'toggleHeaderInspector' };
   }
 
   return null;

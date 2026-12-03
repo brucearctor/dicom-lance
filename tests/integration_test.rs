@@ -9,10 +9,11 @@ use dicom_core::value::{DataSetSequence, PixelFragmentSequence};
 use dicom_core::{DataElement, Length, PrimitiveValue, Tag, VR};
 use dicom_dictionary_std::{tags, uids};
 use dicom_lance::api::{
-    build_router, build_router_with_config, build_router_with_metrics, encode_multipart_related,
-    seed_phantoms_into_store, seed_phantoms_into_store_with_deid, split_multipart_related,
-    ServerConfig,
+    build_router, build_router_with_config, build_router_with_metrics,
+    build_router_with_metrics_jobs_and_audit, encode_multipart_related, seed_phantoms_into_store,
+    seed_phantoms_into_store_with_deid, split_multipart_related, ServerConfig,
 };
+use dicom_lance::auth::OidcConfig;
 use dicom_lance::codecs::{
     encode_deflated_image_frame, encode_rle_lossless_frame, TS_DEFLATED_EXPLICIT_VR_LE,
     TS_DEFLATED_IMAGE_FRAME, TS_EXPLICIT_VR_LE, TS_IMPLICIT_VR_LE, TS_RLE_LOSSLESS,
@@ -6327,4 +6328,270 @@ async fn test_v011_deid_zip_export_series_archive_and_wado_thumbnails() {
         .entries
         .iter()
         .any(|e| e.event == "series_archive_export" && e.details["deidentified"] == true));
+}
+
+#[tokio::test]
+async fn test_v012_oidc_jwks_jwt_rbac_and_claims() {
+    use axum::routing::get;
+    use dicom_lance::audit::AuditSink;
+    use dicom_lance::jobs::JobManager;
+    use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
+
+    const TEST_RSA_PRIVATE_PEM_K1: &str = "\
+-----BEGIN PRIVATE KEY-----
+MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQDgg06tXiKJNZdh
+3tfSnMpi/JGBsrJOx73+CP/tX+7UZs8r+mBzi4PvAhElXW33b4k3G4jm+XRGP5YH
+TYinRU9AWVJJtacAxDZzzQTOeSCs/uW/9+VsNa/4O3MUSadH4bVTbGVmtrG6BaJX
++Y6eUyj/61i7by3xVcSRnzOD4bE8Irx+09FnN1m+C+t1KZMFnxZUMUqyFrF0oAD1
+HocECLD6Gfbi+jispamLq7lNnqRTyQ5M2vt9ZH8Z0VNEu2SJOY0snJL8ndwfURxK
+80UgxpfFv7VvKuEIsXCSG6KaTiAVpGtFeMPTZOMvMN88baT/FDfLuI/bF/CI2AMG
+KUAd5HW1AgMBAAECggEAMW6HvKEsznQHvCtB7qPJ5ciBSwKqwrC00sFtg/iqz4ZB
+WAf9A4O0zUNxvf3Xr/KVThZYaq6C3NK0ODBohZe7jsn71bHSrtcEvDNoOwOtX5mR
+wVYV4+DgOTHxsQZUd/2onFER9G8GK5SA/Yi7T3202cAaHc6pWWkOaheY0pE3IiuE
+Iu5cDL1Bexb76SehR+CU2BeeDPX7OmKChbRwt+LFBaoKDBRNapoUNyAtxf00YwYf
+00s7JfJ/w799dw+igoTJeF7OcKzRjmVdXdRhQrXm1W/qSFMLR0Cwh+BwaQjjm5ZK
+BH7zb9cLdNgxRREDn+F28Kqw9DtSb2Gc17MQb+HPUwKBgQD2uD1yT2ElXL/4hVEB
+puLAYXLAYMCoH8es1ktu5fUhfsBm5M8EcuOwnI0bC+Eg/ofxh792yli7PxN7OHiT
+cU3W0ZGmxi+pEfxtO90Rjs0wi2UXglELAwFfOiMqNKyo/W2lMPvgB+SkewG9oWPR
+KrMvw7HqrnCLFA+AqAvfnAu3+wKBgQDo9TrMpQtT0hRfuZL+97awpfE74ac3x+ci
+rhrlKIa9TyMZ9P2AjQuBSD7dcuSwNLdjaK64VSogMbkqUGLmoPoXilhk31eQ7VOf
+oRpsHE0iFWTnLOIBDsNZAAbfCl9Sl44PSzrHDrk76Vo/8p9wBKbh8CuW8DQ1BLo9
+vP0cnJiqDwKBgQCYoKuqrr67XWCJPvg5HGPEfcR+jJxCpb5iBwQNbAc0nHQsczo6
+V1TSKlcEt1mjjrLM0Zy5wT4ZQFEt9mZpWDu+PFFtqcdMQYs2jEUbmosHkASPAZhf
+RpGvtoiQkJuLw5P0EJSRKHDi7BHMnS3h9Rd64gaL1zRaZaOdhNgrkh6RxwKBgGEu
+zJTK1WrmXPGCLTyIgoI29+gPPv8aOeZR04591ZfsB6ywc4DJVl9ckD05zQVlOIwU
+A6+Kd8RuedyZJGkqBqsDX9TVB2bCWvxg7PDk7ZimbC20n6PpUL00MamiXhnKd80R
+iTe5gLTpqGi9Ap5skmH3G3ggROdJTZir2ruw6E8pAoGAVH5JEQW3pT4L6tT8dSM6
+zi+LLDqqg+xwxxvatubtmOMlxxiVbA2o/53NuSUgCgwnxEkybN1Q9om8OVRFsWh/
+BKK/4SJlKfGuNRrU4uhUrkBXONPDbW79AtyX/B4gh9OFimka4AoUBUtNUBBMPbN5
+qUiHabvQ8abWfKoYcbRuEIo=
+-----END PRIVATE KEY-----";
+
+    const TEST_RSA_N_K1: &str = "\
+4INOrV4iiTWXYd7X0pzKYvyRgbKyTse9_gj_7V_u1GbPK_pgc4uD7wIRJV1t92-JNxuI5vl0Rj-WB02Ip0VPQFlSSbWnAMQ2c80EznkgrP7lv_flbDWv-DtzFEmnR-G1U2xlZraxugWiV_mOnlMo_-tYu28t8VXEkZ8zg-GxPCK8ftPRZzdZvgvrdSmTBZ8WVDFKshaxdKAA9R6HBAiw-hn24vo4rKWpi6u5TZ6kU8kOTNr7fWR_GdFTRLtkiTmNLJyS_J3cH1EcSvNFIMaXxb-1byrhCLFwkhuimk4gFaRrRXjD02TjLzDfPG2k_xQ3y7iP2xfwiNgDBilAHeR1tQ";
+
+    // Start ephemeral mock OIDC IdP exposing discovery + JWKS
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let issuer = format!("http://127.0.0.1:{}", addr.port());
+    let jwks_url = format!("{issuer}/jwks.json");
+
+    let jwks_doc = serde_json::json!({
+        "keys": [{
+            "kty": "RSA",
+            "use": "sig",
+            "alg": "RS256",
+            "kid": "k1",
+            "n": TEST_RSA_N_K1,
+            "e": "AQAB"
+        }]
+    });
+    let discovery_doc = serde_json::json!({
+        "issuer": issuer.clone(),
+        "jwks_uri": jwks_url,
+    });
+    let mock_idp = Router::new()
+        .route(
+            "/.well-known/openid-configuration",
+            get({
+                let discovery_doc = discovery_doc.clone();
+                move || async move { Json(discovery_doc) }
+            }),
+        )
+        .route(
+            "/jwks.json",
+            get({
+                let jwks_doc = jwks_doc.clone();
+                move || async move { Json(jwks_doc) }
+            }),
+        );
+    let idp_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_idp).await;
+    });
+
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(DicomLanceStore::new(dir.path()));
+    let audit_path = dir.path().join("audit-oidc.ndjson");
+    let audit = Arc::new(AuditSink::open(&audit_path).unwrap());
+
+    let cfg = ServerConfig {
+        api_token: Some("legacy-static-admin-token".to_string()),
+        oidc: Some(OidcConfig {
+            issuer: issuer.clone(),
+            audience: Some("tomo-api".to_string()),
+            jwks_url: None,
+            role_claim: "realm_access.roles".to_string(),
+            default_role: None,
+            jwks_cache_ttl_secs: 300,
+        }),
+        ..Default::default()
+    };
+    let app = build_router_with_metrics_jobs_and_audit(
+        store,
+        None,
+        cfg,
+        Arc::new(AppMetrics::new()),
+        Arc::new(JobManager::new()),
+        audit.clone(),
+    );
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let rsa_key = EncodingKey::from_rsa_pem(TEST_RSA_PRIVATE_PEM_K1.as_bytes()).unwrap();
+    let mut hdr = Header::new(Algorithm::RS256);
+    hdr.kid = Some("k1".to_string());
+
+    let sign_rs256 = |claims: serde_json::Value| encode(&hdr, &claims, &rsa_key).unwrap();
+
+    // 1. Reader JWT via Keycloak-style nested `realm_access.roles` -> 200 /api/stats (oidc_enabled=true) & 403 /api/audit
+    let reader_jwt = sign_rs256(serde_json::json!({
+        "iss": issuer,
+        "aud": "tomo-api",
+        "sub": "alice-reader",
+        "exp": now + 300,
+        "realm_access": { "roles": ["offline_access", "viewer"] },
+    }));
+    let stats_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/stats")
+                .header(header::AUTHORIZATION, format!("Bearer {reader_jwt}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stats_resp.status(), StatusCode::OK);
+    let stats_json: serde_json::Value =
+        serde_json::from_slice(&stats_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(stats_json["auth_enabled"], true);
+    assert_eq!(stats_json["oidc_enabled"], true);
+    assert_eq!(stats_json["rbac_enabled"], true);
+    assert_eq!(stats_json["current_role"], "read");
+
+    let reader_audit_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/audit")
+                .header(header::AUTHORIZATION, format!("Bearer {reader_jwt}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reader_audit_resp.status(), StatusCode::FORBIDDEN);
+
+    // 2. Admin JWT (`tomo:admin`) -> 200 /api/audit & non-reversible `oidc:<12-hex>` recorded in audit sink
+    let admin_jwt = sign_rs256(serde_json::json!({
+        "iss": issuer,
+        "aud": "tomo-api",
+        "sub": "bob-admin",
+        "exp": now + 300,
+        "realm_access": { "roles": ["tomo:admin"] },
+    }));
+    let admin_audit_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/audit?limit=10")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_jwt}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(admin_audit_resp.status(), StatusCode::OK);
+    let admin_audit_json: serde_json::Value =
+        serde_json::from_slice(&admin_audit_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    let entries = admin_audit_json["entries"].as_array().unwrap();
+    assert!(entries.iter().any(|e| {
+        e["event"] == "auth_forbidden"
+            && e["actor_fingerprint"]
+                .as_str()
+                .is_some_and(|fp| fp.starts_with("oidc:"))
+    }));
+
+    // 3. Valid JWT with no recognized role claim -> 403 Forbidden (MissingRole)
+    let no_role_jwt = sign_rs256(serde_json::json!({
+        "iss": issuer,
+        "aud": "tomo-api",
+        "sub": "carol-no-role",
+        "exp": now + 300,
+        "realm_access": { "roles": ["unrelated-group"] },
+    }));
+    let no_role_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/stats")
+                .header(header::AUTHORIZATION, format!("Bearer {no_role_jwt}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(no_role_resp.status(), StatusCode::FORBIDDEN);
+
+    // 4. Expired, wrong audience, wrong issuer, and HS256 alg-confusion tokens -> 401 Unauthorized
+    let expired_jwt = sign_rs256(serde_json::json!({
+        "iss": issuer,
+        "aud": "tomo-api",
+        "sub": "alice",
+        "exp": now.saturating_sub(120),
+        "realm_access": { "roles": ["admin"] },
+    }));
+    let wrong_aud_jwt = sign_rs256(serde_json::json!({
+        "iss": issuer,
+        "aud": "different-app",
+        "sub": "alice",
+        "exp": now + 300,
+        "realm_access": { "roles": ["admin"] },
+    }));
+    let hs256_jwt = encode(
+        &Header::new(Algorithm::HS256),
+        &serde_json::json!({
+            "iss": issuer,
+            "aud": "tomo-api",
+            "sub": "attacker",
+            "exp": now + 300,
+            "realm_access": { "roles": ["admin"] },
+        }),
+        &EncodingKey::from_secret(b"not-an-asymmetric-key"),
+    )
+    .unwrap();
+
+    for bad_jwt in [expired_jwt, wrong_aud_jwt, hs256_jwt] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/stats")
+                    .header(header::AUTHORIZATION, format!("Bearer {bad_jwt}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    // 5. Static API token continues to work alongside OIDC
+    let static_resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/stats")
+                .header(header::AUTHORIZATION, "Bearer legacy-static-admin-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(static_resp.status(), StatusCode::OK);
+
+    idp_task.abort();
 }

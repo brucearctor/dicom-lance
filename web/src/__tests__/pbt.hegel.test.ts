@@ -302,7 +302,9 @@ describe('Hegel PBT — frontend helpers & Cornerstone frame mapping', () => {
         expect(bestDist).toBeLessThanOrEqual(Math.abs(f.ipp_z - target) + 1e-9);
       }
 
-      const key = tc.draw(gs.sampledFrom(['[', ']', '1', '2', 'r', 'm', 's', 'Escape'] as const));
+      const key = tc.draw(
+        gs.sampledFrom(['[', ']', 'j', 'k', '1', '2', 'r', 'm', 's', 'h', '?', 'Escape'] as const),
+      );
       expect(
         resolveWorkstationShortcut(
           key,

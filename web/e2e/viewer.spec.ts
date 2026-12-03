@@ -258,6 +258,20 @@ test.describe('Tomo Workstation (Hermetic Tier-2 E2E)', () => {
       }),
     );
 
+    await page.route('**/api/studies/**/series/**/archive.zip*', (route) => {
+      const url = new URL(route.request().url());
+      const deid = url.searchParams.get('deidentify') === 'true';
+      const fname = deid ? 'series-deid.zip' : 'series.zip';
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/zip',
+        headers: {
+          'content-disposition': `attachment; filename="${fname}"`,
+        },
+        body: Buffer.from([0x50, 0x4b, 0x05, 0x06, ...new Array<number>(18).fill(0)]),
+      });
+    });
+
     await page.route('**/dicomweb/**/frames/**', (route) => {
       const isSeg = route.request().url().includes(SEG_SERIES_UID);
       return route.fulfill({
@@ -640,6 +654,41 @@ test.describe('Tomo Workstation (Hermetic Tier-2 E2E)', () => {
 
     await page.keyboard.press('Escape');
     await expect(headerPanel).toBeHidden();
+
+    // Verify `h` hotkey toggles DICOM Header Inspector and `?` toggles Keyboard Shortcuts modal
+    await page.keyboard.press('h');
+    await expect(headerPanel).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(headerPanel).toBeHidden();
+
+    await page.keyboard.press('?');
+    const shortcutsDialog = page.getByRole('dialog', { name: 'Keyboard Shortcuts' });
+    await expect(shortcutsDialog).toBeVisible();
+    await expect(shortcutsDialog.getByText('Toggle DICOM Header Inspector')).toBeVisible();
+    const shortcutsA11y = await new AxeBuilder({ page })
+      .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'])
+      .options({ rules: { 'target-size': { enabled: true } } })
+      .analyze();
+    expect(shortcutsA11y.violations).toEqual([]);
+    await shortcutsDialog.getByRole('button', { name: 'Close' }).click();
+    await expect(shortcutsDialog).toBeHidden();
+
+    // Verify per-series ZIP & De-ID download actions wire /api/studies/.../series/.../archive.zip
+    const [seriesZipDownload] = await Promise.all([
+      page.waitForEvent('download'),
+      page
+        .getByRole('button', { name: /Download series ZIP for Axial Lung 2\.5mm RUL Spiculated Nodule/i })
+        .click(),
+    ]);
+    expect(seriesZipDownload.suggestedFilename()).toBe('series.zip');
+
+    const [seriesDeidDownload] = await Promise.all([
+      page.waitForEvent('download'),
+      page
+        .getByRole('button', { name: /De-ID series ZIP for Axial Lung 2\.5mm RUL Spiculated Nodule/i })
+        .click(),
+    ]);
+    expect(seriesDeidDownload.suggestedFilename()).toBe('series-deid.zip');
 
     // Verify toolbar ArrowRight / Home roving focus navigation (skipping disabled 3D MPR)
     const stackBtn = page.getByRole('button', { name: '2D Stack' });

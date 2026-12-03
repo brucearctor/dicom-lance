@@ -198,6 +198,7 @@ export interface StoreStats {
   cache_hits_frames?: number;
   deidentify_enabled?: boolean;
   auth_enabled?: boolean;
+  oidc_enabled?: boolean;
   rbac_enabled?: boolean;
   current_role?: ApiRole;
   audit_sink_enabled?: boolean;

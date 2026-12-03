@@ -23,6 +23,15 @@ rbac:
   annotateTokens: ""
   adminTokens: ""
 
+oidc:
+  enabled: false
+  issuer: ""
+  audience: ""
+  jwksUrl: ""
+  roleClaim: "roles"
+  defaultRole: ""
+  jwksTtlSecs: 300
+
 audit:
   enabled: true
   path: "/data/audit.ndjson"
