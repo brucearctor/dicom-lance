@@ -129,7 +129,7 @@ const MOCK_STUDIES = [
   },
 ];
 
-test.describe('DICOM on Lance Workstation (Hermetic Tier-2 E2E)', () => {
+test.describe('Tomo Workstation (Hermetic Tier-2 E2E)', () => {
   test.beforeEach(async ({ page }) => {
     let ctTags = ['baseline'];
 
@@ -539,7 +539,7 @@ test.describe('DICOM on Lance Workstation (Hermetic Tier-2 E2E)', () => {
     const errors = collectErrors(page);
     await page.goto('/');
 
-    await expect(page.getByRole('heading', { name: 'DICOM on Lance v2.2' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Tomo · Lance v2.2' })).toBeVisible();
     await expect(page.getByText('Blob V2: Packed')).toBeVisible();
     await expect(page.getByText(/Embedder: local-multimodal-768 \(2 stale\)/)).toBeVisible();
     await expect(page.getByText('Rivera^Elena')).toBeVisible();

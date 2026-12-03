@@ -1,9 +1,9 @@
 apiVersion: v2
 name: dicom-lance
-description: CPU-only DICOMweb, DIMSE, Lance v2.2 Blob V2 multimodal lakehouse & Cornerstone3D viewer
+description: Tomo (dicom-lance) — Open Medical Imaging Lakehouse (CPU-only DICOMweb, DIMSE, Lance v2.2 Blob V2 & Cornerstone3D viewer)
 type: application
-version: 0.10.0
-appVersion: "0.10.0"
+version: 0.11.0
+appVersion: "0.11.0"
 home: https://github.com/brucearctor/dicom-lance
 keywords:
   - dicom

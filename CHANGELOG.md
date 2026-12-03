@@ -1,8 +1,28 @@
 # Changelog
 
-All notable changes to `dicom-lance` are documented in this file.
+All notable changes to **Tomo (`dicom-lance`)** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.11.0] - 2026-12-02
+
+### Added
+- **Tomo Brand & `tomo` CLI Binary Alias (`Cargo.toml`, `src/main.rs`, `Dockerfile`, `src/openapi.rs`, `web/`)**:
+  - Added the `tomo` CLI binary alongside `dicom-lance` (`tomo` symlinked in the container image as well), added `-h`/`--help` and `-V`/`--version` flags, updated the OpenAPI title to `Tomo (dicom-lance) API`, and updated the workstation brand heading to `Tomo · Lance v2.2` while maintaining full `dicom-lance` backwards compatibility.
+- **PS3.18 Study & Instance WADO-RS Metadata + Thumbnails (`src/store.rs`, `src/api.rs`, `src/metrics.rs`, `src/openapi.rs`)**:
+  - Added zero-pixel-I/O study-level (`GET /dicomweb/studies/{study}/metadata`) and instance-level (`GET /dicomweb/studies/{study}/series/{series}/instances/{sop}/metadata`) WADO-RS metadata endpoints (`application/dicom+json`, `Read` role).
+  - Added PS3.18 WADO-RS thumbnail endpoints at `/dicomweb/studies/{study}/thumbnail` (deterministic non-`SEG` representative series selection via `read_study_representative_frame_for_render`), `/dicomweb/studies/{study}/series/{series}/thumbnail`, and `/dicomweb/studies/{study}/series/{series}/instances/{sop}/thumbnail` (`image/png` / `image/jpeg`, default `viewport=128,128`).
+- **On-the-Fly PS3.15 De-Identified ZIP Export & Single-Series Archives (`src/part10.rs`, `src/api.rs`, `src/metrics.rs`, `web/src/`)**:
+  - Added `encode_reconstructed_part10_with_deid`, `?deidentify=true` support on `GET /api/studies/{study}/archive.zip`, and `GET /api/studies/{study}/series/{series}/archive.zip`, stripping PHI and remapping Study/Series/SOP UIDs in `manifest.json`, filenames, and `.dcm` payloads while preserving `CT` <-> `SEG` cross-references and recording `"series_archive_export"` / `"study_archive_export"` (`deidentified`) audit events.
+  - Added a per-study **De-ID ZIP** button (`downloadStudyZip(..., { deidentify: true })` and `downloadSeriesZip`) in the sidebar.
+- **Series-Level Soft Deletion (`src/store.rs`, `src/api.rs`, `src/metrics.rs`, `web/src/`)**:
+  - Added `DicomLanceStore::delete_series` (`DeleteSeriesReport`) and `DELETE /api/studies/{study}/series/{series}` (`Admin` role), preserving sibling series in the same study, recording `dicom_lance_series_deleted_total` + `"series_deleted"` durable audit entries, and exposing two-step **Delete** -> **Confirm**/**Cancel** controls per series row (`deleteSeries`).
+- **Interactive Searchable DICOM Header Inspector Drawer (`web/src/cornerstone/dicomTags.ts`, `DicomWorkspace.tsx`, `styles.css`)**:
+  - Added the **Header** toolbar button and `DICOM Header Tags` drawer (`extractDicomTagRows`, `filterDicomTagRows`, `formatDicomJsonValue`) with per-SOP RAM caching (Zero Browser Storage), live tag/keyword/value filter, **Copy JSON** action, sticky headers + `@container` stacked layout fallback, and keyboard `Escape` dismissal.
+
+### Changed
+- **Zero-Overhead New-Series Ingest Reconciliation (`src/store.rs`)**:
+  - Updated `DicomLanceStore::ingest_inner` to scan `dicom_series.lance` once (filtered by incoming `series_instance_uid`s) for both `cohort_tags` preservation and existing series discovery, skipping `dicom_frames.lance` count scans altogether for fresh bulk ingests while keeping single-slice `C-STORE` / `STOW-RS` reconciliation exact.
 
 ## [0.10.0] - 2026-11-30
 

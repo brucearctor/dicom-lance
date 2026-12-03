@@ -59,7 +59,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: dicom-lance
-          image: ghcr.io/brucearctor/dicom-lance:0.10.0
+          image: ghcr.io/brucearctor/dicom-lance:0.11.0
           imagePullPolicy: IfNotPresent
           ports:
             - name: http

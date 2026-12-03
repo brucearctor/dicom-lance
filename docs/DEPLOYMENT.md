@@ -122,5 +122,7 @@ curl -sf -X POST -H "Authorization: Bearer $API_TOKEN" \
 - **Native ARM64 Containers**: Published GHCR images target `linux/amd64`. On Apple Silicon or AWS Graviton hosts, build natively with zero emulation overhead:
 
 ```bash
-docker build -t dicom-lance:0.10.0 .
+docker build -t dicom-lance:0.11.0 .
 ```
+
+The container image provides both `/usr/local/bin/dicom-lance` and `/usr/local/bin/tomo` (symlinked aliases), so either CLI name works seamlessly.

@@ -1065,7 +1065,7 @@ export function App() {
     <div className="app-shell">
       <header className="topbar">
         <div className="brand-block">
-          <h1 className="brand-title">DICOM on Lance v2.2</h1>
+          <h1 className="brand-title">Tomo · Lance v2.2</h1>
           <div className="telemetry-pills" aria-label="Lance Storage Telemetry">
             <span className="pill">
               Lance {stats?.frames_dataset.storage_version ?? '2.2'}

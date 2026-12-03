@@ -167,6 +167,12 @@ jobs:
           curl -sf http://127.0.0.1:18095/metrics | grep -q 'dicom_lance_jobs_total'
           curl -sf "http://127.0.0.1:18095/api/studies/1.2.826.0.1.3680043.10.5432.2001/archive.zip" -o /tmp/study.zip
           test "$(od -An -N4 -tx1 /tmp/study.zip | tr -d ' \n')" = "504b0304"
+          curl -sf "http://127.0.0.1:18095/api/studies/1.2.826.0.1.3680043.10.5432.2001/archive.zip?deidentify=true" -o /tmp/study-deid.zip
+          test "$(od -An -N4 -tx1 /tmp/study-deid.zip | tr -d ' \n')" = "504b0304"
+          docker exec dicom-lance-smoke /usr/local/bin/tomo --version | grep -q '0.11.0'
+          curl -sf "http://127.0.0.1:18095/dicomweb/studies/1.2.826.0.1.3680043.10.5432.1001/metadata" | jq -e 'length == 65'
+          curl -sf -H 'Accept: image/png' "http://127.0.0.1:18095/dicomweb/studies/1.2.826.0.1.3680043.10.5432.1001/thumbnail" -o /tmp/thumb.png
+          test "$(od -An -N4 -tx1 /tmp/thumb.png | tr -d ' \n')" = "89504e47"
           curl -sf "http://127.0.0.1:18095/api/audit?limit=20" | jq -e '.enabled == true and .chain_valid == true and .total_entries >= 2'
           curl -sf http://127.0.0.1:18095/api/openapi.json | jq -e '.openapi == "3.1.0" and .info.version == "0.10.0" and (.paths["/api/studies/{study}/route"] != null) and (.paths["/api/maintenance/retention"] != null)'
           curl -sf -X POST -H 'Content-Type: application/json' -d '{"older_than_date":"2027-01-01","exclude_tags":["baseline"],"dry_run":true}' "http://127.0.0.1:18095/api/maintenance/retention" | jq -e '.dry_run == true and .matched_studies == 1 and .protected_by_tags == 1 and .deleted_studies == 0'

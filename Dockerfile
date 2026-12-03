@@ -36,6 +36,7 @@ RUN apt-get update \
     && chown -R dicom:dicom /data /app
 
 COPY --from=rust-builder /build/target/release/dicom-lance /usr/local/bin/dicom-lance
+RUN ln -s /usr/local/bin/dicom-lance /usr/local/bin/tomo
 COPY --from=web-builder /build/web/dist /app/web/dist
 
 USER dicom

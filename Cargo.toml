@@ -1,12 +1,25 @@
 [package]
 name = "dicom-lance"
-version = "0.10.0"
+version = "0.11.0"
 edition = "2021"
 license = "Apache-2.0"
 readme = "README.md"
-description = "DICOM ingestion, Lance v2.2 Blob V2 multimodal storage, DICOMweb server, and TypeScript Cornerstone3D viewer"
+default-run = "dicom-lance"
+description = "Tomo (dicom-lance) — Open Medical Imaging Lakehouse: DICOM Part-10, Lance v2.2 Blob V2, DICOMweb/DIMSE, and Cornerstone3D viewer"
 keywords = ["dicom", "lance", "dicomweb", "medical-imaging", "cornerstone3d"]
 categories = ["science", "multimedia::images", "web-programming"]
+
+[[bin]]
+name = "dicom-lance"
+path = "src/main.rs"
+
+[[bin]]
+name = "tomo"
+path = "src/bin/tomo.rs"
+
+[[bin]]
+name = "dicom-lance-bench"
+path = "src/bin/dicom-lance-bench.rs"
 
 [features]
 default = []

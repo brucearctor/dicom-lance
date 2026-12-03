@@ -390,9 +390,9 @@ pub fn build_openapi_spec() -> Value {
     json!({
         "openapi": "3.1.0",
         "info": {
-            "title": "dicom-lance API",
+            "title": "Tomo (dicom-lance) API",
             "version": version,
-            "description": "DICOM Part-10 ingestion, Lance v2.2 Blob V2 multimodal storage, Hybrid BM25 + 768-d Vector Search, DICOMweb (STOW-RS/QIDO-RS/WADO-RS), DIMSE routing, RBAC, and tamper-evident audit logging.",
+            "description": "Tomo — Open Medical Imaging Lakehouse: DICOM Part-10 ingestion, Lance v2.2 Blob V2 multimodal storage, Hybrid BM25 + 768-d Vector Search, DICOMweb (STOW-RS/QIDO-RS/WADO-RS), DIMSE routing, PS3.15 de-identified exports, RBAC, and tamper-evident audit logging.",
             "license": {
                 "name": "Apache-2.0"
             }
