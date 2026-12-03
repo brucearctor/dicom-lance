@@ -29,7 +29,9 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           enable-cache: true
-          cache-dependency-glob: "examples/pylance-embeddings/uv.lock"
+          cache-dependency-glob: |
+            examples/pylance-embeddings/uv.lock
+            examples/lakehouse-sql/uv.lock
 
       - name: Run Rust Hegel PBT, integration, and error-path tests
         run: cargo test --locked
@@ -42,6 +44,13 @@ jobs:
 
       - name: Run Python (uv + pylance) interop lint and tests
         working-directory: examples/pylance-embeddings
+        run: |
+          uv sync --locked
+          uv run ruff check
+          uv run pytest -v
+
+      - name: Run DuckDB Lakehouse SQL interop lint and tests (zero pylance)
+        working-directory: examples/lakehouse-sql
         run: |
           uv sync --locked
           uv run ruff check
