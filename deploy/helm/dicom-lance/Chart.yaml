@@ -4,7 +4,7 @@ description: Tomo (dicom-lance) — Open Medical Imaging Lakehouse (CPU-only DIC
 type: application
 version: 0.11.0
 appVersion: "0.11.0"
-home: https://github.com/brucearctor/dicom-lance
+home: https://github.com/opentomo/tomo
 keywords:
   - dicom
   - dicomweb
@@ -12,4 +12,4 @@ keywords:
   - medical-imaging
   - pacs
 maintainers:
-  - name: dicom-lance maintainers
+  - name: OpenTomo maintainers

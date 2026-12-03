@@ -1,11 +1,11 @@
 # Tomo (`dicom-lance`)
 
-[![CI](https://github.com/brucearctor/dicom-lance/actions/workflows/ci.yml/badge.svg)](https://github.com/brucearctor/dicom-lance/actions/workflows/ci.yml)
+[![CI](https://github.com/opentomo/tomo/actions/workflows/ci.yml/badge.svg)](https://github.com/opentomo/tomo/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
 **Tomo — Open Medical Imaging Lakehouse** powered by **Rust**, **Lance v2.2 (`Blob V2`)** multimodal storage + Hybrid BM25 & 768-d Vector Search, **DICOMweb (`STOW-RS`, `QIDO-RS`, `WADO-RS`)** & **DIMSE**, and a **React 19 + TypeScript + Cornerstone3D v4** 2D Stack, 2-Up Compare, & 3D MPR workstation *(runs as `tomo` or `dicom-lance` CLI binaries for full backwards compatibility)*.
 
-![dicom-lance Chest CT DICOM SEG Overlay and Similar Slices viewer](docs/preview.png)
+![Tomo (dicom-lance) Chest CT DICOM SEG Overlay and DICOM Header Inspector](docs/preview.png)
 
 ## Architecture
 
@@ -92,7 +92,7 @@ cargo run --release -- --seed-on-start --port 8090 --data-dir ./data
 
 ```bash
 # Run the published container image from GHCR (amd64, CPU-only)
-docker run --rm -p 8090:8090 -e SEED_ON_START=true ghcr.io/brucearctor/dicom-lance:latest
+docker run --rm -p 8090:8090 -e SEED_ON_START=true ghcr.io/opentomo/tomo:latest
 
 # Or start HTTP (:8090) + DIMSE SCP (:11112) with persistent storage via Docker Compose
 docker compose up -d

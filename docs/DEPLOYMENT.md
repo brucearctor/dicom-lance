@@ -8,7 +8,7 @@
 
 ## 1. Docker Compose (Single-Host)
 
-Start the server with the published image (`ghcr.io/brucearctor/dicom-lance:0.10.0`) and a persistent named Docker volume mounted at `/data`:
+Start the server with the published image (`ghcr.io/opentomo/tomo:0.11.0`) and a persistent named Docker volume mounted at `/data`:
 
 ```bash
 docker compose up -d

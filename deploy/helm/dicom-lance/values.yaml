@@ -1,7 +1,7 @@
 replicaCount: 1
 
 image:
-  repository: ghcr.io/brucearctor/dicom-lance
+  repository: ghcr.io/opentomo/tomo
   tag: ""
   pullPolicy: IfNotPresent
 
