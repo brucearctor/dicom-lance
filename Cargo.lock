@@ -2374,9 +2374,13 @@ version = "0.12.0"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
+ "arrow-cast",
+ "arrow-csv",
+ "arrow-json",
  "arrow-schema",
  "axum",
  "bytes",
+ "datafusion",
  "dicom-core",
  "dicom-dictionary-std",
  "dicom-encoding",

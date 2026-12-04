@@ -12,6 +12,7 @@ use dicom_lance::api::{
     parse_frame_numbers, parse_range_header, seed_phantoms_into_store, split_multipart_related,
 };
 use dicom_lance::auth::{extract_oidc_role, oidc_actor_fingerprint, Role as AuthRole};
+use dicom_lance::sql::{validate_readonly_sql, QueryFormat};
 use dicom_lance::codecs::{
     encode_rle_lossless_frame, negotiate_wado_accept, NegotiatedTransferSyntax, TS_DEFLATED_IMAGE_FRAME,
     TS_EXPLICIT_VR_LE, TS_IMPLICIT_VR_LE, TS_RLE_LOSSLESS,
@@ -2813,4 +2814,34 @@ fn prop_oidc_role_extraction_is_monotonic_and_fingerprint_stable(tc: TestCase) {
     assert_eq!(fp1, fp2);
     assert!(fp1.starts_with("oidc:"));
     assert_eq!(fp1.len(), 17);
+}
+
+#[hegel::test]
+fn prop_sql_readonly_guard_and_format_parse(tc: TestCase) {
+    let fmt_pairs = [
+        ("table", QueryFormat::Table),
+        ("TABLE", QueryFormat::Table),
+        ("json", QueryFormat::Json),
+        ("JSON", QueryFormat::Json),
+        ("ndjson", QueryFormat::Ndjson),
+        ("jsonl", QueryFormat::Ndjson),
+        ("csv", QueryFormat::Csv),
+        ("CSV", QueryFormat::Csv),
+    ];
+    let idx = tc.draw(gs::integers::<usize>().min_value(0).max_value(fmt_pairs.len() - 1));
+    let (raw, expected) = fmt_pairs[idx];
+    assert_eq!(QueryFormat::parse(raw).unwrap(), expected);
+
+    let mutating_kw = tc.draw(gs::sampled_from(&[
+        "DROP", "DELETE", "INSERT", "UPDATE", "ALTER", "CREATE", "COPY", "TRUNCATE", "MERGE",
+    ]));
+    assert!(validate_readonly_sql(&format!("{mutating_kw} TABLE dicom_series")).is_err());
+
+    let limit = tc.draw(gs::integers::<usize>().min_value(1).max_value(1000));
+    let ok_sql = format!("SELECT modality, frame_count FROM dicom_series LIMIT {limit};");
+    assert_eq!(
+        validate_readonly_sql(&ok_sql).unwrap(),
+        format!("SELECT modality, frame_count FROM dicom_series LIMIT {limit}")
+    );
+    assert!(validate_readonly_sql(&format!("{ok_sql} SELECT 1")).is_err());
 }

@@ -6595,3 +6595,76 @@ qUiHabvQ8abWfKoYcbRuEIo=
 
     idp_task.abort();
 }
+
+#[tokio::test]
+async fn test_v013_embedded_datafusion_sql_query_and_formats() {
+    use dicom_lance::sql::{execute_lance_sql, format_batches, QueryFormat, QueryOptions};
+
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(DicomLanceStore::new(dir.path()));
+    seed_phantoms_into_store(&store).await.unwrap();
+
+    let dataset_uri = dir.path().to_string_lossy().to_string();
+    let opts = QueryOptions {
+        dataset_uri: dataset_uri.clone(),
+        format: QueryFormat::Json,
+        series_version: None,
+        frames_version: None,
+    };
+
+    // 1. Multi-table JOIN across dicom_series + dicom_frames (zero blob projection)
+    let join_sql = "\
+        SELECT s.modality, COUNT(f.sop_instance_uid) AS frames, \
+               MIN(f.ipp_z) AS z_min, MAX(f.ipp_z) AS z_max \
+        FROM dicom_series s \
+        JOIN dicom_frames f USING (study_instance_uid, series_instance_uid) \
+        GROUP BY s.modality \
+        ORDER BY s.modality";
+    let batches = execute_lance_sql(join_sql, &opts).await.unwrap();
+
+    let json_out = format_batches(&batches, QueryFormat::Json).unwrap();
+    let rows: Vec<serde_json::Value> = serde_json::from_str(&json_out).unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0]["modality"], "CT");
+    assert_eq!(rows[0]["frames"], 64);
+    assert_eq!(rows[1]["modality"], "MR");
+    assert_eq!(rows[1]["frames"], 48);
+    assert_eq!(rows[2]["modality"], "SEG");
+    assert_eq!(rows[2]["frames"], 16);
+
+    let ndjson_out = format_batches(&batches, QueryFormat::Ndjson).unwrap();
+    assert_eq!(ndjson_out.lines().count(), 3);
+
+    let csv_out = format_batches(&batches, QueryFormat::Csv).unwrap();
+    assert!(csv_out.starts_with("modality,frames,z_min,z_max\n"));
+
+    let table_out = format_batches(&batches, QueryFormat::Table).unwrap();
+    assert!(table_out.contains("(3 rows)"));
+
+    // 2. Time-travel query pinned to snapshot version 1
+    let versions = store.list_dataset_versions().await.unwrap();
+    let v1_opts = QueryOptions {
+        dataset_uri,
+        format: QueryFormat::Json,
+        series_version: Some(versions.series.first().unwrap().version),
+        frames_version: Some(versions.frames.first().unwrap().version),
+    };
+    let v1_batches = execute_lance_sql(
+        "SELECT COUNT(*) AS series_cnt FROM dicom_series",
+        &v1_opts,
+    )
+    .await
+    .unwrap();
+    let v1_json: Vec<serde_json::Value> =
+        serde_json::from_str(&format_batches(&v1_batches, QueryFormat::Json).unwrap()).unwrap();
+    assert_eq!(v1_json[0]["series_cnt"], 4);
+
+    // 3. Read-only enforcement rejects DDL / DML / stacked statements
+    for bad in [
+        "DROP TABLE dicom_series",
+        "DELETE FROM dicom_series",
+        "SELECT 1; SELECT 2",
+    ] {
+        assert!(execute_lance_sql(bad, &opts).await.is_err());
+    }
+}

@@ -54,6 +54,29 @@ Primary merge key: `(study_instance_uid, series_instance_uid, sop_instance_uid, 
 
 ---
 
+## 1a. Embedded Apache DataFusion SQL CLI (`tomo query` — Zero Extra Tools)
+
+You can run read-only ANSI SQL (`SELECT`, `WITH`, `SHOW`, `DESCRIBE`, `EXPLAIN`) directly inside the `tomo` binary using embedded **Apache DataFusion** + `LanceTableProvider` — no Python, no DuckDB CLI, and no running server required:
+
+```bash
+# Pretty ASCII table summary across studies and 3D slice geometry
+tomo query --data-dir ./data \
+  "SELECT s.modality, COUNT(f.sop_instance_uid) AS frames, MIN(f.ipp_z) AS z_min, MAX(f.ipp_z) AS z_max
+   FROM dicom_series s
+   JOIN dicom_frames f USING (study_instance_uid, series_instance_uid)
+   GROUP BY s.modality
+   ORDER BY s.modality"
+
+# Machine-readable JSON / NDJSON / CSV + Lance time-travel snapshots
+tomo query --data-dir ./data --format json --series-version 1 \
+  "SELECT patient_name, modality, frame_count, cohort_tags FROM dicom_series" | jq
+
+# Query S3/GCS/Azure directly (when built with `--features cloud`)
+tomo query --dataset-uri s3://your-bucket/tomo --format csv "SELECT * EXCLUDE (thumbnail_png, series_embedding) FROM dicom_series"
+```
+
+---
+
 ## 2. DuckDB (`lance` Extension — Zero `pylance` Required)
 
 Runnable example & automated pytest suite: [`examples/lakehouse-sql/`](../examples/lakehouse-sql/README.md).

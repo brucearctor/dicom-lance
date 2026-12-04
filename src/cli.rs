@@ -16,6 +16,7 @@ use crate::embedding::HttpEmbedder;
 use crate::metrics::AppMetrics;
 #[cfg(feature = "onnx")]
 use crate::onnx_embed::{parse_image_norm_preset, OnnxEmbedder, OnnxEmbedderConfig};
+use crate::sql::{execute_lance_sql, format_batches, QueryFormat, QueryOptions};
 use crate::store::DicomLanceStore;
 use tracing_subscriber::EnvFilter;
 
@@ -40,8 +41,115 @@ fn parse_token_list_env(name: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn default_dataset_uri() -> String {
+    std::env::var("DATASET_URI")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| {
+            std::env::var("DATA_DIR")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
+        .unwrap_or_else(|| "./data".to_string())
+}
+
+fn print_query_usage() {
+    println!(
+        "Tomo (dicom-lance) v{} — Embedded Apache DataFusion SQL CLI\n\n\
+         USAGE:\n  tomo query [OPTIONS] <SQL>\n\n\
+         TABLES:\n  \
+           dicom_series               Study/series metadata, SR text, cohort_tags, 768-d series_embedding\n  \
+           dicom_frames               Slice geometry, dicom_json_header, Blob V2 pixel_frame_blob\n\n\
+         OPTIONS:\n  \
+           --dataset-uri <URI>        Local path or s3:// / gs:// / az:// Lance URI (default: ./data)\n  \
+           --data-dir <PATH>          Alias for --dataset-uri\n  \
+           --format <FMT>             Output format: table | json | ndjson | csv (default: table)\n  \
+           --file <PATH>              Read SQL query from file instead of positional <SQL>\n  \
+           --series-version <VER>     Optional Lance time-travel snapshot version for dicom_series\n  \
+           --frames-version <VER>     Optional Lance time-travel snapshot version for dicom_frames\n  \
+           -h, --help                 Print help and exit",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+async fn run_query_subcommand(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let mut opts = QueryOptions {
+        dataset_uri: default_dataset_uri(),
+        ..QueryOptions::default()
+    };
+    let mut sql_arg: Option<String> = None;
+    let mut sql_file: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_query_usage();
+                return Ok(());
+            }
+            "--data-dir" | "--dataset-uri" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("missing value after --data-dir / --dataset-uri")?;
+                opts.dataset_uri = v.clone();
+            }
+            "--format" => {
+                i += 1;
+                let v = args.get(i).ok_or("missing value after --format")?;
+                opts.format = QueryFormat::parse(v)?;
+            }
+            "--file" | "-f" => {
+                i += 1;
+                let v = args.get(i).ok_or("missing value after --file")?;
+                sql_file = Some(PathBuf::from(v));
+            }
+            "--series-version" => {
+                i += 1;
+                let v = args.get(i).ok_or("missing value after --series-version")?;
+                opts.series_version = Some(v.parse()?);
+            }
+            "--frames-version" => {
+                i += 1;
+                let v = args.get(i).ok_or("missing value after --frames-version")?;
+                opts.frames_version = Some(v.parse()?);
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown query option: {other}").into());
+            }
+            positional => {
+                if sql_arg.is_some() {
+                    return Err(format!("unexpected extra positional argument: {positional}").into());
+                }
+                sql_arg = Some(positional.to_string());
+            }
+        }
+        i += 1;
+    }
+
+    let sql = if let Some(path) = sql_file {
+        std::fs::read_to_string(&path)
+            .map_err(|e| format!("failed to read SQL file {}: {e}", path.display()))?
+    } else if let Some(inline) = sql_arg {
+        inline
+    } else {
+        print_query_usage();
+        return Err("missing SQL query (pass <SQL> or --file <PATH>)".into());
+    };
+
+    let batches = execute_lance_sql(&sql, &opts).await?;
+    let rendered = format_batches(&batches, opts.format)?;
+    print!("{rendered}");
+    Ok(())
+}
+
 pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
-    for flag in std::env::args().skip(1) {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if raw_args.first().map(String::as_str) == Some("query") {
+        return run_query_subcommand(&raw_args[1..]).await;
+    }
+
+    for flag in &raw_args {
         match flag.as_str() {
             "-V" | "--version" => {
                 println!("tomo (dicom-lance) {}", env!("CARGO_PKG_VERSION"));
@@ -50,7 +158,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             "-h" | "--help" => {
                 println!(
                     "Tomo (dicom-lance) v{} — Open Medical Imaging Lakehouse\n\n\
-                     USAGE:\n  tomo [OPTIONS]          (or dicom-lance [OPTIONS])\n\n\
+                     USAGE:\n  tomo [OPTIONS]          (or dicom-lance [OPTIONS])\n  tomo query [OPTIONS] <SQL>\n\n\
                      OPTIONS:\n  \
                        --host <ADDR>              HTTP bind address (default: 127.0.0.1)\n  \
                        --port <PORT>              HTTP/DICOMweb port (default: 8090)\n  \

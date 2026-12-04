@@ -26,7 +26,7 @@ jobs:
           cache: npm
           cache-dependency-path: web/package-lock.json
 
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@v10
         with:
           enable-cache: true
           cache-dependency-glob: |
@@ -112,7 +112,7 @@ jobs:
         with:
           key: onnx
 
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@v10
 
       - name: Extract CPU ONNX Runtime shared library from official PyPI wheel
         run: |
@@ -133,9 +133,9 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@v4
 
-      - uses: docker/build-push-action@v6
+      - uses: docker/build-push-action@v7
         with:
           context: .
           load: true
@@ -179,6 +179,7 @@ jobs:
           curl -sf "http://127.0.0.1:18095/api/studies/1.2.826.0.1.3680043.10.5432.2001/archive.zip?deidentify=true" -o /tmp/study-deid.zip
           test "$(od -An -N4 -tx1 /tmp/study-deid.zip | tr -d ' \n')" = "504b0304"
           docker exec dicom-lance-smoke /usr/local/bin/tomo --version | grep -q '0.12.0'
+          docker exec dicom-lance-smoke /usr/local/bin/tomo query --data-dir /data --format json "SELECT modality, SUM(frame_count) AS frames FROM dicom_series GROUP BY modality ORDER BY modality" | jq -e 'length == 4 and (.[0].modality == "CT") and (.[0].frames == 64)'
           curl -sf "http://127.0.0.1:18095/dicomweb/studies/1.2.826.0.1.3680043.10.5432.1001/metadata" | jq -e 'length == 65'
           curl -sf -H 'Accept: image/png' "http://127.0.0.1:18095/dicomweb/studies/1.2.826.0.1.3680043.10.5432.1001/thumbnail" -o /tmp/thumb.png
           test "$(od -An -N4 -tx1 /tmp/thumb.png | tr -d ' \n')" = "89504e47"

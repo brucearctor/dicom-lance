@@ -870,6 +870,42 @@ impl DicomLanceStore {
             .await
     }
 
+    /// Opens `dicom_series.lance` at an optional Lance time-travel snapshot version.
+    pub async fn open_series_dataset_at(
+        &self,
+        version: Option<u64>,
+    ) -> Result<Option<Arc<Dataset>>, StoreError> {
+        let Some(base_ds) = self.get_series_dataset().await? else {
+            if let Some(v) = version {
+                return Err(StoreError::NotFound(format!(
+                    "series dataset version {v} not found"
+                )));
+            }
+            return Ok(None);
+        };
+        Self::checkout_dataset_version(&base_ds, version, "series")
+            .await
+            .map(Some)
+    }
+
+    /// Opens `dicom_frames.lance` at an optional Lance time-travel snapshot version.
+    pub async fn open_frames_dataset_at(
+        &self,
+        version: Option<u64>,
+    ) -> Result<Option<Arc<Dataset>>, StoreError> {
+        let Some(base_ds) = self.get_frames_dataset().await? else {
+            if let Some(v) = version {
+                return Err(StoreError::NotFound(format!(
+                    "frames dataset version {v} not found"
+                )));
+            }
+            return Ok(None);
+        };
+        Self::checkout_dataset_version(&base_ds, version, "frames")
+            .await
+            .map(Some)
+    }
+
     fn v2_2_write_params(mode: WriteMode) -> WriteParams {
         WriteParams {
             mode,
