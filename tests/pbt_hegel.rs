@@ -13,6 +13,9 @@ use dicom_lance::api::{
 };
 use dicom_lance::auth::{extract_oidc_role, oidc_actor_fingerprint, Role as AuthRole};
 use dicom_lance::sql::{validate_readonly_sql, QueryFormat};
+use dicom_lance::wado_uri::{
+    parse_wado_uri_request, WadoUriError, WadoUriQuery, WadoUriTarget,
+};
 use dicom_lance::codecs::{
     encode_rle_lossless_frame, negotiate_wado_accept, NegotiatedTransferSyntax, TS_DEFLATED_IMAGE_FRAME,
     TS_EXPLICIT_VR_LE, TS_IMPLICIT_VR_LE, TS_RLE_LOSSLESS,
@@ -2844,4 +2847,88 @@ fn prop_sql_readonly_guard_and_format_parse(tc: TestCase) {
         format!("SELECT modality, frame_count FROM dicom_series LIMIT {limit}")
     );
     assert!(validate_readonly_sql(&format!("{ok_sql} SELECT 1")).is_err());
+}
+
+#[hegel::test]
+fn prop_wado_uri_query_validation_and_content_negotiation(tc: TestCase) {
+    let valid_ct = tc.draw(gs::sampled_from(&[
+        None,
+        Some("application/dicom"),
+        Some("image/jpeg"),
+        Some("image/png"),
+        Some("image/jpg, application/dicom"),
+        Some("application/dicom, image/png"),
+    ]));
+    let req_type = tc.draw(gs::sampled_from(&["WADO", "wado", "QIDO", ""]));
+    let frame = tc.draw(gs::integers::<i32>().min_value(-2).max_value(16));
+    let quality = tc.draw(gs::integers::<i32>().min_value(0).max_value(110));
+    let rows = tc.draw(gs::integers::<u32>().min_value(0).max_value(5000));
+    let cols = tc.draw(gs::integers::<u32>().min_value(0).max_value(5000));
+    let anon = tc.draw(gs::sampled_from(&[None, Some("yes"), Some("no"), Some("invalid")]));
+    let accept = tc.draw(gs::sampled_from(&[
+        None,
+        Some("image/png"),
+        Some("image/jpeg"),
+        Some("application/dicom"),
+        Some("application/pdf"),
+    ]));
+
+    let q = WadoUriQuery {
+        requestType: Some(req_type.to_string()),
+        studyUID: Some(CT_STUDY_UID.to_string()),
+        seriesUID: Some(CT_SERIES_UID.to_string()),
+        objectUID: Some(format!("{CT_SERIES_UID}.1")),
+        contentType: valid_ct.map(str::to_string),
+        anonymize: anon.map(str::to_string),
+        frameNumber: Some(frame.to_string()),
+        windowCenter: Some("-600".to_string()),
+        windowWidth: Some("1500".to_string()),
+        rows: Some(rows.to_string()),
+        columns: Some(cols.to_string()),
+        imageQuality: Some(quality.to_string()),
+        ..WadoUriQuery::default()
+    };
+
+    let res = parse_wado_uri_request(&q, accept);
+    if !req_type.eq_ignore_ascii_case("WADO") || anon == Some("invalid") {
+        assert!(matches!(res, Err(WadoUriError::BadRequest(_))));
+        return;
+    }
+
+    if valid_ct.is_none() && accept == Some("application/pdf") {
+        assert!(matches!(res, Err(WadoUriError::NotAcceptable(_))));
+        return;
+    }
+
+    let expect_dicom = match valid_ct {
+        Some(s) if s.starts_with("application/dicom") => true,
+        None if accept == Some("application/dicom") => true,
+        _ => false,
+    };
+
+    if expect_dicom {
+        let parsed = res.expect("DICOM WADO-URI request ignores rendered-only bounds");
+        assert!(matches!(
+            parsed.target,
+            WadoUriTarget::Dicom {
+                transfer_syntax: Part10TransferSyntax::ExplicitVrLittleEndian,
+                ..
+            }
+        ));
+    } else if frame < 1 || !(1..=100).contains(&quality) || !(1..=4096).contains(&rows) || !(1..=4096).contains(&cols) {
+        assert!(matches!(res, Err(WadoUriError::BadRequest(_))));
+    } else {
+        let parsed = res.expect("valid rendered WADO-URI request should succeed");
+        match parsed.target {
+            WadoUriTarget::Rendered {
+                frame_number,
+                options,
+                ..
+            } => {
+                assert_eq!(frame_number, frame);
+                assert_eq!(options.quality, quality as u8);
+            }
+            WadoUriTarget::Dicom { .. } => panic!("expected Rendered target"),
+        }
+    }
 }

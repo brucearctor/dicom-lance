@@ -68,6 +68,17 @@ spec:
             - name: DIMSE_MOVE_DESTINATIONS
               value: {{ .Values.dimse.moveDestinations | quote }}
             {{- end }}
+            {{- if .Values.dimse.tls.enabled }}
+            {{- $tlsSecret := required "dimse.tls.existingSecret is required when dimse.tls.enabled=true" .Values.dimse.tls.existingSecret }}
+            - name: DIMSE_TLS_CERT
+              value: {{ printf "%s/%s" (.Values.dimse.tls.mountPath | trimSuffix "/") .Values.dimse.tls.certFile | quote }}
+            - name: DIMSE_TLS_KEY
+              value: {{ printf "%s/%s" (.Values.dimse.tls.mountPath | trimSuffix "/") .Values.dimse.tls.keyFile | quote }}
+            {{- if .Values.dimse.tls.clientCaFile }}
+            - name: DIMSE_TLS_CLIENT_CA
+              value: {{ printf "%s/%s" (.Values.dimse.tls.mountPath | trimSuffix "/") .Values.dimse.tls.clientCaFile | quote }}
+            {{- end }}
+            {{- end }}
             {{- end }}
             {{- if .Values.rbac.apiToken }}
             - name: API_TOKEN
@@ -146,6 +157,11 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /data
+            {{- if and .Values.dimse.enabled .Values.dimse.tls.enabled }}
+            - name: dimse-tls
+              mountPath: {{ .Values.dimse.tls.mountPath | quote }}
+              readOnly: true
+            {{- end }}
       volumes:
         - name: data
           {{- if .Values.persistence.enabled }}
@@ -154,3 +170,9 @@ spec:
           {{- else }}
           emptyDir: {}
           {{- end }}
+        {{- if and .Values.dimse.enabled .Values.dimse.tls.enabled }}
+        - name: dimse-tls
+          secret:
+            secretName: {{ .Values.dimse.tls.existingSecret | quote }}
+            defaultMode: 0400
+        {{- end }}

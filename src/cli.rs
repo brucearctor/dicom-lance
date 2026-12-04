@@ -7,8 +7,8 @@ use crate::audit::AuditSink;
 use crate::auth::{OidcConfig, Role};
 use crate::deid::DeidConfig;
 use crate::dimse::{
-    parse_move_destinations, serve_dimse_scp_with_audit_and_shutdown, validate_ae_title,
-    DimseConfig,
+    build_dimse_tls_acceptor, parse_move_destinations, serve_dimse_scp_with_audit_and_shutdown,
+    validate_ae_title, DimseConfig, DimseTlsConfig,
 };
 #[cfg(feature = "onnx")]
 use crate::embedding::Embedder;
@@ -168,6 +168,9 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                        --dimse-port <PORT>        Enable DIMSE SCP TCP listener (e.g. 11112)\n  \
                        --dimse-ae-title <AE>      Local DIMSE AE Title (default: DICOMLANCE)\n  \
                        --dimse-move-dest <AE=H:P> Register C-MOVE / HTTP PACS destination\n  \
+                       --dimse-tls-cert <PATH>    PEM certificate chain for DIMSE TLS SCP\n  \
+                       --dimse-tls-key <PATH>     PEM private key for DIMSE TLS SCP\n  \
+                       --dimse-tls-client-ca <P>  Optional PEM client CA for DIMSE mTLS\n  \
                        --api-token <TOKEN>        Legacy Admin Bearer token (or use --api-token-read/-annotate/-admin)\n  \
                        --oidc-issuer <URL>        OIDC issuer URL for JWKS JWT Bearer verification\n  \
                        --oidc-audience <AUD>      Expected JWT `aud` claim (optional)\n  \
@@ -294,6 +297,21 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         Ok(raw) => parse_move_destinations(&raw)?,
         Err(_) => std::collections::BTreeMap::new(),
     };
+    let mut dimse_tls_cert = std::env::var("DIMSE_TLS_CERT")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let mut dimse_tls_key = std::env::var("DIMSE_TLS_KEY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let mut dimse_tls_client_ca = std::env::var("DIMSE_TLS_CLIENT_CA")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
 
     let mut onnx_vision_model = std::env::var("ONNX_VISION_MODEL")
         .ok()
@@ -498,6 +516,30 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             }
+            "--dimse-tls-cert" => {
+                if let Some(v) = args.next() {
+                    let trimmed = v.trim();
+                    if !trimmed.is_empty() {
+                        dimse_tls_cert = Some(PathBuf::from(trimmed));
+                    }
+                }
+            }
+            "--dimse-tls-key" => {
+                if let Some(v) = args.next() {
+                    let trimmed = v.trim();
+                    if !trimmed.is_empty() {
+                        dimse_tls_key = Some(PathBuf::from(trimmed));
+                    }
+                }
+            }
+            "--dimse-tls-client-ca" => {
+                if let Some(v) = args.next() {
+                    let trimmed = v.trim();
+                    if !trimmed.is_empty() {
+                        dimse_tls_client_ca = Some(PathBuf::from(trimmed));
+                    }
+                }
+            }
             "--onnx-vision-model" => {
                 if let Some(v) = args.next() {
                     if !v.trim().is_empty() {
@@ -636,6 +678,25 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
+    let dimse_tls = match (dimse_tls_cert, dimse_tls_key, dimse_tls_client_ca) {
+        (Some(cert_path), Some(key_path), client_ca_path) => {
+            let cfg = DimseTlsConfig {
+                cert_path,
+                key_path,
+                client_ca_path,
+            };
+            let _ = build_dimse_tls_acceptor(&cfg)?;
+            Some(cfg)
+        }
+        (None, None, None) => None,
+        (None, None, Some(_)) => {
+            return Err("--dimse-tls-client-ca requires --dimse-tls-cert and --dimse-tls-key".into());
+        }
+        _ => {
+            return Err("--dimse-tls-cert and --dimse-tls-key must be specified together".into());
+        }
+    };
+
     let oidc = oidc_issuer.map(|issuer| OidcConfig {
         issuer,
         audience: oidc_audience,
@@ -656,6 +717,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         deid: deid.clone(),
         dimse_ae_title: validated_ae.clone(),
         dimse_port,
+        dimse_tls_enabled: dimse_tls.is_some(),
         dimse_move_destinations: dimse_move_dests.clone(),
         audit_log_path,
     };
@@ -669,6 +731,8 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         deidentify_enabled = server_config.deid.enabled,
         dimse_port = ?server_config.dimse_port,
         dimse_ae_title = ?server_config.dimse_ae_title,
+        dimse_tls_enabled = server_config.dimse_tls_enabled,
+        dimse_mtls_enabled = dimse_tls.as_ref().is_some_and(|t| t.client_ca_path.is_some()),
         "security and interop configuration initialized"
     );
 
@@ -718,6 +782,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             strict_ae_title: dimse_strict_ae,
             deid,
             move_destinations: dimse_move_dests.clone(),
+            tls: dimse_tls.clone(),
             ..DimseConfig::default()
         };
         let d_audit = Arc::clone(&audit);
@@ -725,6 +790,8 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             addr = %d_addr,
             ae_title = %ae,
             strict_ae = dimse_strict_ae,
+            tls_enabled = d_cfg.tls.is_some(),
+            mtls_enabled = d_cfg.tls.as_ref().is_some_and(|t| t.client_ca_path.is_some()),
             move_destinations = d_cfg.move_destinations.len(),
             "DIMSE C-ECHO/C-STORE/C-FIND/C-GET/C-MOVE SCP listening"
         );

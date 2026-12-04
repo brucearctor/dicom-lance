@@ -37,6 +37,10 @@ services:
       # DEIDENTIFY: "true"
       # DEIDENTIFY_SALT: "replace-with-site-secret-salt"
       # DIMSE_MOVE_DESTINATIONS: "PACS_ARCHIVE=pacs.internal:104"
+      # Optional native TLS / mTLS for the DIMSE SCP listener:
+      # DIMSE_TLS_CERT: "/etc/tomo/dimse-tls/tls.crt"
+      # DIMSE_TLS_KEY: "/etc/tomo/dimse-tls/tls.key"
+      # DIMSE_TLS_CLIENT_CA: "/etc/tomo/dimse-tls/ca.crt"
       #
       # Optional remote Lance URI (requires `--features cloud` image build):
       # DATASET_URI: "s3://your-bucket/dicom-lance"

@@ -84,6 +84,9 @@ jobs:
           helm lint deploy/helm/dicom-lance
           helm template dicom-lance deploy/helm/dicom-lance >/dev/null
           helm template dicom-lance deploy/helm/dicom-lance --set ingress.enabled=true --set networkPolicy.enabled=true --set serviceMonitor.enabled=true --set rbac.readTokens=r1 --set rbac.annotateTokens=a1 --set rbac.adminTokens=ad1 --set dimse.moveDestinations="PACS=10.0.0.5:104" --set oidc.enabled=true --set oidc.issuer=https://idp.example.org --set oidc.audience=tomo-api --set oidc.roleClaim=realm_access.roles >/dev/null
+          helm template dicom-lance deploy/helm/dicom-lance --set dimse.tls.enabled=true --set dimse.tls.existingSecret=dimse-tls-secret --set dimse.tls.clientCaFile=ca.crt | grep -q 'DIMSE_TLS_CERT'
+          helm template dicom-lance deploy/helm/dicom-lance --set dimse.tls.enabled=true --set dimse.tls.existingSecret=dimse-tls-secret --set dimse.tls.clientCaFile=ca.crt | grep -q 'DIMSE_TLS_KEY'
+          helm template dicom-lance deploy/helm/dicom-lance --set dimse.tls.enabled=true --set dimse.tls.existingSecret=dimse-tls-secret --set dimse.tls.clientCaFile=ca.crt | grep -q 'DIMSE_TLS_CLIENT_CA'
 
   licenses:
     runs-on: ubuntu-latest
@@ -157,7 +160,7 @@ jobs:
           docker exec dicom-lance-smoke bash -c 'exec 3<>/dev/tcp/127.0.0.1/8090 && printf "GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n" >&3 && head -n1 <&3 | grep -q "200"'
           stats=$(curl -sf http://127.0.0.1:18095/api/stats)
           echo "$stats"
-          echo "$stats" | jq -e '.frames_dataset.storage_version == "2.2" and .blob_v2_kind_sample == "Packed" and .series_dataset.row_count == 4 and .frames_dataset.row_count == 128 and .dimse_port == 11112 and .dimse_ae_title == "DICOMLANCE" and .auth_enabled == false and .current_role == "admin" and .audit_sink_enabled == true'
+          echo "$stats" | jq -e '.frames_dataset.storage_version == "2.2" and .blob_v2_kind_sample == "Packed" and .series_dataset.row_count == 4 and .frames_dataset.row_count == 128 and .dimse_port == 11112 and .dimse_ae_title == "DICOMLANCE" and .dimse_tls_enabled == false and .auth_enabled == false and .current_role == "admin" and .audit_sink_enabled == true'
           curl -sf http://127.0.0.1:18095/metrics | grep -q 'dicom_lance_dataset_rows{dataset="frames"} 128'
           curl -sf http://127.0.0.1:18095/api/datasets/versions | jq -e '.series_latest_version >= 1 and .frames_latest_version >= 1'
           reembed=$(curl -sf -X POST -H 'Content-Type: application/json' -d '{"study_uid":"1.2.826.0.1.3680043.10.5432.1001"}' http://127.0.0.1:18095/api/maintenance/reembed)
@@ -184,10 +187,14 @@ jobs:
           curl -sf -H 'Accept: image/png' "http://127.0.0.1:18095/dicomweb/studies/1.2.826.0.1.3680043.10.5432.1001/thumbnail" -o /tmp/thumb.png
           test "$(od -An -N4 -tx1 /tmp/thumb.png | tr -d ' \n')" = "89504e47"
           curl -sf "http://127.0.0.1:18095/api/audit?limit=20" | jq -e '.enabled == true and .chain_valid == true and .total_entries >= 2'
-          curl -sf http://127.0.0.1:18095/api/openapi.json | jq -e '.openapi == "3.1.0" and .info.version == "0.12.0" and (.paths["/api/studies/{study}/route"] != null) and (.paths["/api/maintenance/retention"] != null)'
+          curl -sf http://127.0.0.1:18095/api/openapi.json | jq -e '.openapi == "3.1.0" and .info.version == "0.12.0" and (.paths["/api/studies/{study}/route"] != null) and (.paths["/api/maintenance/retention"] != null) and (.paths["/wado"] != null)'
           curl -sf -X POST -H 'Content-Type: application/json' -d '{"older_than_date":"2027-01-01","exclude_tags":["baseline"],"dry_run":true}' "http://127.0.0.1:18095/api/maintenance/retention" | jq -e '.dry_run == true and .matched_studies == 1 and .protected_by_tags == 1 and .deleted_studies == 0'
           curl -sf -H 'Accept: application/dicom' "http://127.0.0.1:18095/dicomweb/studies/1.2.826.0.1.3680043.10.5432.1001/series/1.2.826.0.1.3680043.10.5432.1001.1/instances/1.2.826.0.1.3680043.10.5432.1001.1.1" -o /tmp/instance.dcm
           test "$(od -An -j128 -N4 -tx1 /tmp/instance.dcm | tr -d ' \n')" = "4449434d"
+          curl -sf "http://127.0.0.1:18095/wado?requestType=WADO&studyUID=1.2.826.0.1.3680043.10.5432.1001&seriesUID=1.2.826.0.1.3680043.10.5432.1001.1&objectUID=1.2.826.0.1.3680043.10.5432.1001.1.1&contentType=application/dicom" -o /tmp/wado-uri.dcm
+          test "$(od -An -j128 -N4 -tx1 /tmp/wado-uri.dcm | tr -d ' \n')" = "4449434d"
+          curl -sf "http://127.0.0.1:18095/wado?requestType=WADO&studyUID=1.2.826.0.1.3680043.10.5432.1001&seriesUID=1.2.826.0.1.3680043.10.5432.1001.1&objectUID=1.2.826.0.1.3680043.10.5432.1001.1.1&contentType=image/png&windowCenter=-600&windowWidth=1500" -o /tmp/wado-uri.png
+          test "$(od -An -N4 -tx1 /tmp/wado-uri.png | tr -d ' \n')" = "89504e47"
           curl -sf "http://127.0.0.1:18095/dicomweb/studies/1.2.826.0.1.3680043.10.5432.1001/series/1.2.826.0.1.3680043.10.5432.1001.1/rendered?window=-600,1500" -o /tmp/rendered.png
           test "$(od -An -N4 -tx1 /tmp/rendered.png | tr -d ' \n')" = "89504e47"
-          rm -f /tmp/rendered.png /tmp/export.hdr /tmp/cohort.csv /tmp/instance.dcm /tmp/job.hdr /tmp/study.zip
+          rm -f /tmp/rendered.png /tmp/wado-uri.png /tmp/wado-uri.dcm /tmp/export.hdr /tmp/cohort.csv /tmp/instance.dcm /tmp/job.hdr /tmp/study.zip

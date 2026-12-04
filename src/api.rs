@@ -64,7 +64,7 @@ use crate::qido::{
 };
 use crate::render::{
     negotiate_rendered_accept, parse_iccprofile_param, parse_quality_param, parse_viewport_param,
-    parse_window_param, render_frame_image, RenderFrameInput, RenderOptions,
+    parse_window_param, render_frame_image, RenderFrameInput, RenderOptions, RenderedImageFormat,
 };
 use crate::sr::{build_tid1500_measurement_sr, MeasurementSrRequest};
 use crate::store::{
@@ -73,6 +73,7 @@ use crate::store::{
     ResolvedInstanceHandle, RetentionPolicy, SearchFilters, SearchMode, SeriesKey, StoreError,
     StoreStats, StudySummary,
 };
+use crate::wado_uri::{parse_wado_uri_request, WadoUriError, WadoUriQuery, WadoUriTarget};
 
 const WADO_BOUNDARY: &str = "dicom-lance-boundary";
 const WADO_STREAM_CHUNK_FRAMES: usize = 8;
@@ -89,6 +90,7 @@ pub struct ServerConfig {
     pub deid: DeidConfig,
     pub dimse_ae_title: Option<String>,
     pub dimse_port: Option<u16>,
+    pub dimse_tls_enabled: bool,
     pub dimse_move_destinations: BTreeMap<String, String>,
     pub audit_log_path: Option<PathBuf>,
 }
@@ -125,6 +127,7 @@ impl Default for ServerConfig {
             deid: DeidConfig::default(),
             dimse_ae_title: None,
             dimse_port: None,
+            dimse_tls_enabled: false,
             dimse_move_destinations: BTreeMap::new(),
             audit_log_path: None,
         }
@@ -498,6 +501,7 @@ pub struct ApiStatsResponse {
     pub dimse_enabled: bool,
     pub dimse_ae_title: Option<String>,
     pub dimse_port: Option<u16>,
+    pub dimse_tls_enabled: bool,
     pub dimse_move_destinations: Vec<String>,
 }
 
@@ -693,6 +697,7 @@ pub fn build_router_with_metrics_jobs_and_audit(
             "/dicomweb/studies/{study}/series/{series}/instances/{sop}/frames/{frames}/rendered",
             get(wado_frames_rendered),
         )
+        .route("/wado", get(wado_uri_retrieve))
         .layer(DefaultBodyLimit::max(512 * 1024 * 1024))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -785,6 +790,7 @@ fn build_api_stats_response(
         dimse_enabled: cfg.dimse_port.is_some(),
         dimse_ae_title: cfg.dimse_ae_title.clone(),
         dimse_port: cfg.dimse_port,
+        dimse_tls_enabled: cfg.dimse_tls_enabled,
         dimse_move_destinations: cfg.dimse_move_destinations.keys().cloned().collect(),
     }
 }
@@ -3038,6 +3044,27 @@ fn parse_rendered_options(query: &RenderedQuery) -> Result<RenderOptions, ApiErr
     })
 }
 
+fn render_frame_blob(
+    blob: RenderedFrameBlob,
+    format: RenderedImageFormat,
+    opts: &RenderOptions,
+) -> Result<Vec<u8>, String> {
+    let input = RenderFrameInput {
+        rows: blob.rows,
+        columns: blob.columns,
+        samples_per_pixel: blob.samples_per_pixel,
+        bits_allocated: blob.bits_allocated,
+        pixel_representation: blob.pixel_representation,
+        photometric_interpretation: blob.photometric_interpretation,
+        rescale_slope: blob.rescale_slope,
+        rescale_intercept: blob.rescale_intercept,
+        window_center: blob.window_center,
+        window_width: blob.window_width,
+        bytes: blob.bytes,
+    };
+    render_frame_image(&input, format, opts)
+}
+
 async fn render_blobs_to_response(
     blobs: Vec<RenderedFrameBlob>,
     headers: &HeaderMap,
@@ -3054,20 +3081,7 @@ async fn render_blobs_to_response(
     let rendered_parts = tokio::task::spawn_blocking(move || -> Result<Vec<Vec<u8>>, String> {
         let mut out = Vec::with_capacity(blobs.len());
         for blob in blobs {
-            let input = RenderFrameInput {
-                rows: blob.rows,
-                columns: blob.columns,
-                samples_per_pixel: blob.samples_per_pixel,
-                bits_allocated: blob.bits_allocated,
-                pixel_representation: blob.pixel_representation,
-                photometric_interpretation: blob.photometric_interpretation,
-                rescale_slope: blob.rescale_slope,
-                rescale_intercept: blob.rescale_intercept,
-                window_center: blob.window_center,
-                window_width: blob.window_width,
-                bytes: blob.bytes,
-            };
-            out.push(render_frame_image(&input, negotiated.format, &opts)?);
+            out.push(render_frame_blob(blob, negotiated.format, &opts)?);
         }
         Ok(out)
     })
@@ -3143,6 +3157,97 @@ async fn wado_frames_rendered(
         .read_frames_for_render(&study, &series, &sop, &frame_numbers)
         .await?;
     render_blobs_to_response(blobs, &headers, &query, force_multipart).await
+}
+
+async fn wado_uri_retrieve(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<WadoUriQuery>,
+) -> Result<Response, ApiError> {
+    let accept = headers.get(ACCEPT).and_then(|v| v.to_str().ok());
+    let parsed = parse_wado_uri_request(&query, accept).map_err(|e| match e {
+        WadoUriError::BadRequest(msg) => ApiError::BadRequest(msg),
+        WadoUriError::NotAcceptable(msg) => ApiError::NotAcceptable(msg),
+    })?;
+
+    match parsed.target {
+        WadoUriTarget::Dicom {
+            transfer_syntax,
+            anonymize,
+        } => {
+            let (dataset, handles) = state
+                .store
+                .resolve_instance_handles(
+                    &parsed.study_uid,
+                    Some(&parsed.series_uid),
+                    Some(&parsed.object_uid),
+                )
+                .await?;
+            let handle = handles
+                .into_iter()
+                .next()
+                .ok_or_else(|| ApiError::NotFound("DICOM instance not found".to_string()))?;
+            let input = DicomLanceStore::read_resolved_instance(&dataset, &handle).await?;
+            let apply_deid = anonymize || state.config.deid.enabled;
+            let deid_cfg = DeidConfig {
+                enabled: apply_deid,
+                ..state.config.deid.clone()
+            };
+            let part10 = tokio::task::spawn_blocking(move || {
+                if deid_cfg.enabled {
+                    encode_reconstructed_part10_with_deid(&input, transfer_syntax, Some(&deid_cfg))
+                        .map(|(bytes, _, _, _)| bytes)
+                } else {
+                    encode_reconstructed_part10(&input, transfer_syntax)
+                }
+            })
+            .await
+            .map_err(|e| ApiError::BadRequest(e.to_string()))?
+            .map_err(ApiError::BadRequest)?;
+            state.metrics.record_wado_part10_bytes(part10.len() as u64);
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "application/dicom")
+                .header(
+                    CONTENT_DISPOSITION,
+                    format!("inline; filename=\"{}.dcm\"", parsed.object_uid),
+                )
+                .header(VARY, "Accept")
+                .body(Body::from(part10))
+                .map_err(|e| ApiError::BadRequest(e.to_string()))
+        }
+        WadoUriTarget::Rendered {
+            format,
+            frame_number,
+            options,
+        } => {
+            let blobs = state
+                .store
+                .read_frames_for_render(
+                    &parsed.study_uid,
+                    &parsed.series_uid,
+                    &parsed.object_uid,
+                    &[frame_number],
+                )
+                .await?;
+            let blob = blobs
+                .into_iter()
+                .next()
+                .ok_or_else(|| ApiError::NotFound("DICOM frame not found".to_string()))?;
+            let payload =
+                tokio::task::spawn_blocking(move || render_frame_blob(blob, format, &options))
+                    .await
+                    .map_err(|e| ApiError::BadRequest(e.to_string()))?
+                    .map_err(ApiError::BadRequest)?;
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, format.content_type())
+                .header(CACHE_CONTROL, "public, max-age=300")
+                .header(VARY, "Accept")
+                .body(Body::from(payload))
+                .map_err(|e| ApiError::BadRequest(e.to_string()))
+        }
+    }
 }
 
 fn with_default_thumbnail_viewport(mut query: RenderedQuery) -> RenderedQuery {

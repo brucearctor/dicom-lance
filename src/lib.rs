@@ -21,3 +21,4 @@ pub mod seg;
 pub mod sql;
 pub mod sr;
 pub mod store;
+pub mod wado_uri;

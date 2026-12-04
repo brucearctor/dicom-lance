@@ -386,6 +386,34 @@ pub fn build_openapi_spec() -> Value {
         "/dicomweb/studies/{study}/series/{series}/instances/{sop}/frames/{frames}/rendered",
         json!({ "get": op("PS3.18 WADO-RS server-side rendered frame preview (PNG/JPEG)", "read", &["DICOMweb"], None) }),
     );
+    add_path(
+        &mut paths,
+        "/wado",
+        json!({
+            "get": op(
+                "PS3.18 legacy WADO-URI instance retrieve (application/dicom with optional anonymize=yes, or image/jpeg & image/png rendered frames)",
+                "read",
+                &["DICOMweb"],
+                Some(json!({
+                    "parameters": [
+                        { "name": "requestType", "in": "query", "required": true, "schema": { "type": "string", "enum": ["WADO"] } },
+                        { "name": "studyUID", "in": "query", "required": true, "schema": { "type": "string" } },
+                        { "name": "seriesUID", "in": "query", "required": true, "schema": { "type": "string" } },
+                        { "name": "objectUID", "in": "query", "required": true, "schema": { "type": "string" } },
+                        { "name": "contentType", "in": "query", "required": false, "schema": { "type": "string", "enum": ["application/dicom", "image/jpeg", "image/png"] } },
+                        { "name": "transferSyntax", "in": "query", "required": false, "schema": { "type": "string" } },
+                        { "name": "anonymize", "in": "query", "required": false, "schema": { "type": "string", "enum": ["yes", "no"] } },
+                        { "name": "frameNumber", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1 } },
+                        { "name": "windowCenter", "in": "query", "required": false, "schema": { "type": "number" } },
+                        { "name": "windowWidth", "in": "query", "required": false, "schema": { "type": "number" } },
+                        { "name": "rows", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 4096 } },
+                        { "name": "columns", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 4096 } },
+                        { "name": "imageQuality", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 100 } }
+                    ]
+                })),
+            )
+        }),
+    );
 
     json!({
         "openapi": "3.1.0",

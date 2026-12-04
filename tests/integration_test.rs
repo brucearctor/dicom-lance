@@ -21,10 +21,11 @@ use dicom_lance::codecs::{
 use dicom_lance::deid::DeidConfig;
 use dicom_lance::dicom_ingest::IngestedSeries;
 use dicom_lance::dimse::{
-    send_c_echo, send_c_find, send_c_get, send_c_store_part10_batch, serve_dimse_scp,
+    send_c_echo, send_c_echo_tls, send_c_find, send_c_get, send_c_store_part10_batch,
+    send_c_store_part10_batch_tls, serve_dimse_scp, serve_dimse_scp_with_audit_and_shutdown,
     serve_dimse_scp_with_metrics, serve_dimse_scp_with_shutdown, DimseConfig, DimseError,
-    DIMSE_STATUS_WARNING_SUBOPS_FAILURES, PATIENT_ROOT_QR_FIND_UID, STUDY_ROOT_QR_FIND_UID,
-    STUDY_ROOT_QR_GET_UID,
+    DimseTlsClientConfig, DimseTlsConfig, DIMSE_STATUS_WARNING_SUBOPS_FAILURES,
+    PATIENT_ROOT_QR_FIND_UID, STUDY_ROOT_QR_FIND_UID, STUDY_ROOT_QR_GET_UID,
 };
 use dicom_lance::embedding::{BoxFuture, EmbedError, Embedder, HttpEmbedder, LocalMultimodalEmbedder};
 use dicom_lance::export::parse_csv_records_rfc4180;
@@ -6667,4 +6668,433 @@ async fn test_v013_embedded_datafusion_sql_query_and_formats() {
     ] {
         assert!(execute_lance_sql(bad, &opts).await.is_err());
     }
+}
+
+#[tokio::test]
+async fn test_v013_wado_uri_dicom_anonymize_and_rendered_frames() {
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(DicomLanceStore::new(dir.path()));
+    seed_phantoms_into_store(&store).await.unwrap();
+
+    let app = build_router_with_config(store.clone(), None, ServerConfig::default());
+    let sop_uid = format!("{CT_SERIES_UID}.1");
+
+    // 1. Part-10 DICOM retrieve
+    let dcm_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/wado?requestType=WADO&studyUID={CT_STUDY_UID}&seriesUID={CT_SERIES_UID}&objectUID={sop_uid}&contentType=application/dicom"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dcm_resp.status(), StatusCode::OK);
+    assert_eq!(
+        dcm_resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "application/dicom"
+    );
+    let dcm_bytes = dcm_resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&dcm_bytes[128..132], b"DICM");
+    let parsed_obj = from_reader(&dcm_bytes[..]).unwrap();
+    assert_eq!(
+        parsed_obj
+            .element(tags::SOP_INSTANCE_UID)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .trim(),
+        sop_uid
+    );
+    let orig_patient_name = parsed_obj
+        .element(tags::PATIENT_NAME)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .trim()
+        .to_string();
+    let orig_patient_id = parsed_obj
+        .element(tags::PATIENT_ID)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .trim()
+        .to_string();
+
+    // 2. Part-10 DICOM with anonymize=yes (PS3.15 de-identification)
+    let anon_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/wado?requestType=WADO&studyUID={CT_STUDY_UID}&seriesUID={CT_SERIES_UID}&objectUID={sop_uid}&contentType=application/dicom&anonymize=yes"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(anon_resp.status(), StatusCode::OK);
+    let anon_bytes = anon_resp.into_body().collect().await.unwrap().to_bytes();
+    let anon_obj = from_reader(&anon_bytes[..]).unwrap();
+    assert_ne!(
+        anon_obj
+            .element(tags::PATIENT_NAME)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .trim(),
+        orig_patient_name
+    );
+    assert_ne!(
+        anon_obj
+            .element(tags::PATIENT_ID)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .trim(),
+        orig_patient_id
+    );
+
+    // 3. Rendered PNG with windowing and viewport bounds
+    let png_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/wado?requestType=WADO&studyUID={CT_STUDY_UID}&seriesUID={CT_SERIES_UID}&objectUID={sop_uid}&contentType=image/png&windowCenter=-600&windowWidth=1500&rows=128&columns=128"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(png_resp.status(), StatusCode::OK);
+    assert_eq!(
+        png_resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "image/png"
+    );
+    let png_bytes = png_resp.into_body().collect().await.unwrap().to_bytes();
+    assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    let decoder = png::Decoder::new(&png_bytes[..]);
+    let reader = decoder.read_info().unwrap();
+    assert!(reader.info().width <= 128 && reader.info().height <= 128);
+
+    // 4. Default representation (no contentType, no Accept) -> image/jpeg
+    let jpg_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/wado?requestType=WADO&studyUID={CT_STUDY_UID}&seriesUID={CT_SERIES_UID}&objectUID={sop_uid}"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(jpg_resp.status(), StatusCode::OK);
+    assert_eq!(
+        jpg_resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "image/jpeg"
+    );
+    let jpg_bytes = jpg_resp.into_body().collect().await.unwrap().to_bytes();
+    assert!(jpg_bytes.starts_with(&[0xFF, 0xD8, 0xFF]));
+
+    // 5. Error handling: 400 missing/invalid requestType, 406 unsupported contentType, 404 missing object
+    let missing_rt = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/wado?studyUID={CT_STUDY_UID}&seriesUID={CT_SERIES_UID}&objectUID={sop_uid}"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_rt.status(), StatusCode::BAD_REQUEST);
+
+    let wrong_rt = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/wado?requestType=QIDO&studyUID={CT_STUDY_UID}&seriesUID={CT_SERIES_UID}&objectUID={sop_uid}"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wrong_rt.status(), StatusCode::BAD_REQUEST);
+
+    let bad_ct = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/wado?requestType=WADO&studyUID={CT_STUDY_UID}&seriesUID={CT_SERIES_UID}&objectUID={sop_uid}&contentType=application/pdf"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_ct.status(), StatusCode::NOT_ACCEPTABLE);
+
+    let not_found = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/wado?requestType=WADO&studyUID={CT_STUDY_UID}&seriesUID={CT_SERIES_UID}&objectUID={CT_SERIES_UID}.9999"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(not_found.status(), StatusCode::NOT_FOUND);
+
+    // 6. RBAC enforcement (read token)
+    let rbac_app = build_router_with_config(
+        store,
+        None,
+        ServerConfig {
+            read_tokens: vec!["wado-read-tok".to_string()],
+            ..ServerConfig::default()
+        },
+    );
+    let uri = format!(
+        "/wado?requestType=WADO&studyUID={CT_STUDY_UID}&seriesUID={CT_SERIES_UID}&objectUID={sop_uid}&contentType=image/png"
+    );
+    let unauth = rbac_app
+        .clone()
+        .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    let authed = rbac_app
+        .oneshot(
+            Request::builder()
+                .uri(&uri)
+                .header(header::AUTHORIZATION, "Bearer wado-read-tok")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(authed.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn test_v013_dimse_tls_c_echo_c_store_and_plaintext_rejection() {
+    use dicom_lance::audit::AuditSink;
+
+    fn run_openssl(dir: &std::path::Path, args: &[&str]) {
+        let out = std::process::Command::new("openssl")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .expect("invoke openssl CLI");
+        assert!(
+            out.status.success(),
+            "openssl {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let cert_dir = TempDir::new().unwrap();
+    let p = cert_dir.path();
+    std::fs::write(
+        p.join("ca.ext"),
+        "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\nsubjectKeyIdentifier=hash\n",
+    )
+    .unwrap();
+    std::fs::write(
+        p.join("srv.ext"),
+        "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n",
+    )
+    .unwrap();
+    std::fs::write(
+        p.join("cli.ext"),
+        "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=clientAuth\n",
+    )
+    .unwrap();
+
+    run_openssl(
+        p,
+        &[
+            "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "365", "-subj",
+            "/CN=TomoTestCA", "-extensions", "v3_ca", "-keyout", "ca.key", "-out", "ca.crt",
+        ],
+    );
+    // Re-sign CA cert cleanly with explicit v3 basicConstraints=CA:TRUE if needed on any OpenSSL profile
+    run_openssl(
+        p,
+        &[
+            "x509", "-in", "ca.crt", "-signkey", "ca.key", "-extfile", "ca.ext", "-days", "365",
+            "-out", "ca.crt",
+        ],
+    );
+    run_openssl(
+        p,
+        &[
+            "req", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=localhost", "-keyout", "srv.key",
+            "-out", "srv.csr",
+        ],
+    );
+    run_openssl(
+        p,
+        &[
+            "x509", "-req", "-in", "srv.csr", "-CA", "ca.crt", "-CAkey", "ca.key",
+            "-CAcreateserial", "-days", "365", "-extfile", "srv.ext", "-out", "srv.crt",
+        ],
+    );
+    run_openssl(
+        p,
+        &[
+            "req", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=tomo-scu", "-keyout", "cli.key",
+            "-out", "cli.csr",
+        ],
+    );
+    run_openssl(
+        p,
+        &[
+            "x509", "-req", "-in", "cli.csr", "-CA", "ca.crt", "-CAkey", "ca.key",
+            "-CAcreateserial", "-days", "365", "-extfile", "cli.ext", "-out", "cli.crt",
+        ],
+    );
+
+    let data_dir = TempDir::new().unwrap();
+    let store = Arc::new(DicomLanceStore::new(data_dir.path()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+    let scp_cfg = DimseConfig {
+        ae_title: "TLS_SCP".to_string(),
+        strict_ae_title: true,
+        tls: Some(DimseTlsConfig {
+            cert_path: p.join("srv.crt"),
+            key_path: p.join("srv.key"),
+            client_ca_path: None,
+        }),
+        ..DimseConfig::default()
+    };
+    let scp_task = tokio::spawn(serve_dimse_scp_with_audit_and_shutdown(
+        listener,
+        Arc::clone(&store),
+        scp_cfg,
+        Arc::new(AppMetrics::new()),
+        Arc::new(AuditSink::noop()),
+        shutdown_rx,
+    ));
+
+    let client_tls = DimseTlsClientConfig {
+        server_name: "localhost".to_string(),
+        ca_cert_path: p.join("ca.crt"),
+        client_cert_path: None,
+        client_key_path: None,
+    };
+
+    // 1. TLS C-ECHO succeeds
+    let echo_status = send_c_echo_tls(addr, "TLS_SCU", "TLS_SCP", &client_tls)
+        .await
+        .unwrap();
+    assert_eq!(echo_status, 0);
+
+    // 2. TLS C-STORE persists a phantom CT slice
+    let phantom_dir = TempDir::new().unwrap();
+    let phantom_paths = generate_phantom_dicom_files(phantom_dir.path()).unwrap();
+    let slice_bytes = std::fs::read(&phantom_paths[0]).unwrap();
+    let store_statuses = send_c_store_part10_batch_tls(
+        addr,
+        "TLS_SCU",
+        "TLS_SCP",
+        &[slice_bytes.as_slice()],
+        &client_tls,
+    )
+    .await
+    .unwrap();
+    assert_eq!(store_statuses, vec![0]);
+    let stats = store.get_stats().await.unwrap();
+    assert_eq!(stats.series_dataset.row_count, 1);
+    assert_eq!(stats.frames_dataset.row_count, 1);
+
+    // 3. Plaintext C-ECHO is rejected and SCP stays healthy for subsequent TLS associations
+    let plain_res = send_c_echo(addr, "PLAIN_SCU", "TLS_SCP").await;
+    assert!(plain_res.is_err(), "plaintext C-ECHO must fail against TLS SCP");
+    let echo_after = send_c_echo_tls(addr, "TLS_SCU", "TLS_SCP", &client_tls)
+        .await
+        .unwrap();
+    assert_eq!(echo_after, 0);
+
+    let _ = shutdown_tx.send(true);
+    let _ = scp_task.await;
+
+    // 4. mTLS SCP rejects unauthenticated TLS client and accepts valid client certificate
+    let mtls_dir = TempDir::new().unwrap();
+    let mtls_store = Arc::new(DicomLanceStore::new(mtls_dir.path()));
+    let mtls_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mtls_addr = mtls_listener.local_addr().unwrap();
+    let (mtls_tx, mtls_rx) = tokio::sync::watch::channel(false);
+
+    let mtls_cfg = DimseConfig {
+        ae_title: "MTLS_SCP".to_string(),
+        strict_ae_title: true,
+        tls: Some(DimseTlsConfig {
+            cert_path: p.join("srv.crt"),
+            key_path: p.join("srv.key"),
+            client_ca_path: Some(p.join("ca.crt")),
+        }),
+        ..DimseConfig::default()
+    };
+    let mtls_task = tokio::spawn(serve_dimse_scp_with_audit_and_shutdown(
+        mtls_listener,
+        mtls_store,
+        mtls_cfg,
+        Arc::new(AppMetrics::new()),
+        Arc::new(AuditSink::noop()),
+        mtls_rx,
+    ));
+
+    let no_cert_res = send_c_echo_tls(mtls_addr, "SCU", "MTLS_SCP", &client_tls).await;
+    assert!(no_cert_res.is_err(), "mTLS SCP must reject client without certificate");
+
+    let mtls_client = DimseTlsClientConfig {
+        server_name: "localhost".to_string(),
+        ca_cert_path: p.join("ca.crt"),
+        client_cert_path: Some(p.join("cli.crt")),
+        client_key_path: Some(p.join("cli.key")),
+    };
+    let mtls_ok = send_c_echo_tls(mtls_addr, "SCU", "MTLS_SCP", &mtls_client)
+        .await
+        .unwrap();
+    assert_eq!(mtls_ok, 0);
+
+    let _ = mtls_tx.send(true);
+    let _ = mtls_task.await;
 }

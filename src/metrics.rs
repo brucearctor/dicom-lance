@@ -50,6 +50,7 @@ pub fn classify_http_route(path: &str) -> &'static str {
         "/dicomweb/studies" => "/dicomweb/studies",
         "/dicomweb/series" => "/dicomweb/series",
         "/dicomweb/instances" => "/dicomweb/instances",
+        "/wado" => "/wado",
         p if p.starts_with("/api/jobs/") => {
             if p.ends_with("/cancel") {
                 "/api/jobs/{id}/cancel"

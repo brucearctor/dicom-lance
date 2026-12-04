@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::Cursor;
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -8,9 +9,15 @@ use bytes::Bytes;
 use dicom_core::{DataElement, PrimitiveValue, Tag, VR};
 use dicom_dictionary_std::tags;
 use dicom_object::{from_reader, FileMetaTableBuilder, InMemDicomObject};
+use rustls_pki_types::pem::PemObject;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
+use tokio_rustls::rustls::crypto::ring::default_provider;
+use tokio_rustls::rustls::server::WebPkiClientVerifier;
+use tokio_rustls::rustls::{ClientConfig, RootCertStore, ServerConfig};
+use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use crate::audit::AuditSink;
 use crate::deid::DeidConfig;
@@ -85,6 +92,21 @@ pub const SUPPORTED_DIMSE_TRANSFER_SYNTAXES: &[&str] = &[
     "1.2.840.10008.1.2.4.112", // JPEG XL
 ];
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DimseTlsConfig {
+    pub cert_path: PathBuf,
+    pub key_path: PathBuf,
+    pub client_ca_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DimseTlsClientConfig {
+    pub server_name: String,
+    pub ca_cert_path: PathBuf,
+    pub client_cert_path: Option<PathBuf>,
+    pub client_key_path: Option<PathBuf>,
+}
+
 #[derive(Debug, Clone)]
 pub struct DimseConfig {
     pub ae_title: String,
@@ -95,6 +117,7 @@ pub struct DimseConfig {
     pub io_timeout: Duration,
     pub deid: DeidConfig,
     pub move_destinations: BTreeMap<String, String>,
+    pub tls: Option<DimseTlsConfig>,
 }
 
 impl Default for DimseConfig {
@@ -108,6 +131,7 @@ impl Default for DimseConfig {
             io_timeout: Duration::from_secs(60),
             deid: DeidConfig::default(),
             move_destinations: BTreeMap::new(),
+            tls: None,
         }
     }
 }
@@ -155,6 +179,8 @@ pub enum DimseError {
     DatasetTooLarge(usize),
     #[error("association operation timed out")]
     Timeout,
+    #[error("tls error: {0}")]
+    Tls(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1076,8 +1102,8 @@ struct PendingMessage {
     dataset_done: bool,
 }
 
-async fn read_dimse_message(
-    stream: &mut TcpStream,
+async fn read_dimse_message<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
     config: &DimseConfig,
 ) -> Result<Option<(u8, DimseCommand, Option<Vec<u8>>)>, DimseError> {
     let mut pending_by_pc: HashMap<u8, PendingMessage> = HashMap::new();
@@ -1276,8 +1302,8 @@ fn select_storage_pc_for_instance(
         .map(|(_, pc_id, syntax)| (pc_id, syntax))
 }
 
-async fn send_c_find_rsp(
-    stream: &mut TcpStream,
+async fn send_c_find_rsp<W: AsyncWrite + Unpin>(
+    stream: &mut W,
     pc_id: u8,
     sop_class: &str,
     msg_id: Option<u16>,
@@ -1312,8 +1338,8 @@ async fn send_c_find_rsp(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn send_c_get_rsp(
-    stream: &mut TcpStream,
+async fn send_c_get_rsp<W: AsyncWrite + Unpin>(
+    stream: &mut W,
     pc_id: u8,
     sop_class: &str,
     msg_id: Option<u16>,
@@ -1343,8 +1369,8 @@ async fn send_c_get_rsp(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn send_c_move_rsp(
-    stream: &mut TcpStream,
+async fn send_c_move_rsp<W: AsyncWrite + Unpin>(
+    stream: &mut W,
     pc_id: u8,
     sop_class: &str,
     msg_id: Option<u16>,
@@ -1374,8 +1400,8 @@ async fn send_c_move_rsp(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn handle_c_find(
-    stream: &mut TcpStream,
+async fn handle_c_find<W: AsyncWrite + Unpin>(
+    stream: &mut W,
     pc_id: u8,
     cmd: &DimseCommand,
     ts_uid: &str,
@@ -1768,8 +1794,8 @@ async fn resolve_qr_instances(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn handle_c_get(
-    stream: &mut TcpStream,
+async fn handle_c_get<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
     pc_id: u8,
     cmd: &DimseCommand,
     ts_uid: &str,
@@ -2003,8 +2029,8 @@ async fn handle_c_get(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn handle_c_move(
-    stream: &mut TcpStream,
+async fn handle_c_move<W: AsyncWrite + Unpin>(
+    stream: &mut W,
     pc_id: u8,
     cmd: &DimseCommand,
     ts_uid: &str,
@@ -2294,8 +2320,8 @@ async fn handle_c_move(
     .await
 }
 
-async fn handle_association(
-    mut stream: TcpStream,
+async fn handle_association<S: AsyncRead + AsyncWrite + Unpin + Send>(
+    mut stream: S,
     peer: SocketAddr,
     store: Arc<DicomLanceStore>,
     config: DimseConfig,
@@ -2701,6 +2727,87 @@ async fn wait_for_shutdown(rx: &mut tokio::sync::watch::Receiver<bool>) {
     }
 }
 
+fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, DimseError> {
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(path)
+        .map_err(|e| DimseError::Tls(format!("failed reading certificate {}: {e}", path.display())))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| DimseError::Tls(format!("failed parsing certificate {}: {e}", path.display())))?;
+    if certs.is_empty() {
+        return Err(DimseError::Tls(format!(
+            "no certificates found in PEM file {}",
+            path.display()
+        )));
+    }
+    Ok(certs)
+}
+
+fn load_private_key(path: &Path) -> Result<PrivateKeyDer<'static>, DimseError> {
+    PrivateKeyDer::from_pem_file(path)
+        .map_err(|e| DimseError::Tls(format!("failed loading private key {}: {e}", path.display())))
+}
+
+/// Builds a rustls `TlsAcceptor` from a `DimseTlsConfig`, optionally enforcing client-certificate mTLS.
+pub fn build_dimse_tls_acceptor(tls: &DimseTlsConfig) -> Result<TlsAcceptor, DimseError> {
+    let certs = load_certs(&tls.cert_path)?;
+    let key = load_private_key(&tls.key_path)?;
+    let provider = Arc::new(default_provider());
+    let builder = ServerConfig::builder_with_provider(Arc::clone(&provider))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| DimseError::Tls(format!("failed configuring TLS protocol versions: {e}")))?;
+
+    let builder = if let Some(ca_path) = &tls.client_ca_path {
+        let mut roots = RootCertStore::empty();
+        for ca in load_certs(ca_path)? {
+            roots
+                .add(ca)
+                .map_err(|e| DimseError::Tls(format!("invalid client CA cert: {e}")))?;
+        }
+        let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+            .build()
+            .map_err(|e| DimseError::Tls(format!("failed building mTLS client verifier: {e}")))?;
+        builder.with_client_cert_verifier(verifier)
+    } else {
+        builder.with_no_client_auth()
+    };
+
+    let server_config = builder
+        .with_single_cert(certs, key)
+        .map_err(|e| DimseError::Tls(format!("invalid DIMSE server TLS cert/key pair: {e}")))?;
+    Ok(TlsAcceptor::from(Arc::new(server_config)))
+}
+
+/// Builds a rustls `TlsConnector` for outbound DIMSE-TLS SCU connections (including integration tests).
+pub fn build_dimse_tls_connector(tls: &DimseTlsClientConfig) -> Result<TlsConnector, DimseError> {
+    let mut roots = RootCertStore::empty();
+    for ca in load_certs(&tls.ca_cert_path)? {
+        roots
+            .add(ca)
+            .map_err(|e| DimseError::Tls(format!("invalid server CA cert: {e}")))?;
+    }
+    let provider = Arc::new(default_provider());
+    let builder = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| DimseError::Tls(format!("failed configuring client TLS versions: {e}")))?
+        .with_root_certificates(roots);
+
+    let client_config = match (&tls.client_cert_path, &tls.client_key_path) {
+        (Some(cert_path), Some(key_path)) => {
+            let certs = load_certs(cert_path)?;
+            let key = load_private_key(key_path)?;
+            builder
+                .with_client_auth_cert(certs, key)
+                .map_err(|e| DimseError::Tls(format!("invalid mTLS client cert/key: {e}")))?
+        }
+        (None, None) => builder.with_no_client_auth(),
+        _ => {
+            return Err(DimseError::Tls(
+                "client_cert_path and client_key_path must be specified together".to_string(),
+            ));
+        }
+    };
+    Ok(TlsConnector::from(Arc::new(client_config)))
+}
+
 /// Starts an asynchronous DICOM DIMSE-C (`C-ECHO` / `C-STORE` / `C-FIND` / `C-GET`) SCP listener writing to/reading from `DicomLanceStore`.
 pub async fn serve_dimse_scp(
     listener: TcpListener,
@@ -2750,6 +2857,7 @@ pub async fn serve_dimse_scp_with_audit_and_shutdown(
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), DimseError> {
     let _ = validate_ae_title(&config.ae_title)?;
+    let tls_acceptor = config.tls.as_ref().map(build_dimse_tls_acceptor).transpose()?;
     let max_permits = config.max_concurrent_associations.max(1);
     let semaphore = Arc::new(Semaphore::new(max_permits));
     let config_arc = Arc::new(config);
@@ -2770,11 +2878,67 @@ pub async fn serve_dimse_scp_with_audit_and_shutdown(
                 let cfg_cloned = (*config_arc).clone();
                 let metrics_cloned = Arc::clone(&metrics);
                 let audit_cloned = Arc::clone(&audit);
+                let tls_cloned = tls_acceptor.clone();
 
                 tokio::spawn(async move {
                     let _permit = permit;
-                    if let Err(err) =
-                        handle_association(stream, peer, store_cloned, cfg_cloned, metrics_cloned, audit_cloned).await
+                    if let Some(acceptor) = tls_cloned {
+                        let tls_stream = match tokio::time::timeout(
+                            cfg_cloned.io_timeout,
+                            acceptor.accept(stream),
+                        )
+                        .await
+                        {
+                            Ok(Ok(s)) => s,
+                            Ok(Err(err)) => {
+                                metrics_cloned.record_dimse_rejected();
+                                tracing::debug!(%peer, %err, "DIMSE TLS handshake failed");
+                                audit_cloned.record(
+                                    "dimse_tls_handshake",
+                                    "failed",
+                                    None,
+                                    serde_json::json!({
+                                        "peer": peer.to_string(),
+                                        "error": err.to_string(),
+                                    }),
+                                );
+                                return;
+                            }
+                            Err(_) => {
+                                metrics_cloned.record_dimse_rejected();
+                                tracing::debug!(%peer, "DIMSE TLS handshake timed out");
+                                audit_cloned.record(
+                                    "dimse_tls_handshake",
+                                    "timeout",
+                                    None,
+                                    serde_json::json!({
+                                        "peer": peer.to_string(),
+                                    }),
+                                );
+                                return;
+                            }
+                        };
+                        if let Err(err) = handle_association(
+                            tls_stream,
+                            peer,
+                            store_cloned,
+                            cfg_cloned,
+                            metrics_cloned,
+                            audit_cloned,
+                        )
+                        .await
+                        {
+                            tracing::debug!(%peer, %err, "DIMSE TLS association ended");
+                        }
+                    } else if let Err(err) = handle_association(
+                        stream,
+                        peer,
+                        store_cloned,
+                        cfg_cloned,
+                        metrics_cloned,
+                        audit_cloned,
+                    )
+                    .await
                     {
                         tracing::debug!(%peer, %err, "DIMSE association ended");
                     }
@@ -2796,11 +2960,10 @@ pub async fn serve_dimse_scp_with_audit_and_shutdown(
     Ok(())
 }
 
-async fn scu_open_association(
-    addr: SocketAddr,
+async fn scu_open_association_on_stream<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
     rq: &AssociateRq,
-) -> Result<(TcpStream, AssociateAc), DimseError> {
-    let mut stream = TcpStream::connect(addr).await?;
+) -> Result<(S, AssociateAc), DimseError> {
     write_pdu(&mut stream, PDU_ASSOCIATE_RQ, &encode_associate_rq(rq)?).await?;
 
     let ac_pdu = read_pdu(&mut stream, 65_536).await?;
@@ -2823,15 +2986,34 @@ async fn scu_open_association(
     Ok((stream, ac))
 }
 
-/// Opens a DIMSE association, issues a `C-ECHO-RQ`, releases cleanly, and returns the DIMSE status code.
-pub async fn send_c_echo(
+async fn scu_open_association(
     addr: SocketAddr,
-    calling_ae: &str,
-    called_ae: &str,
-) -> Result<u16, DimseError> {
+    rq: &AssociateRq,
+) -> Result<(TcpStream, AssociateAc), DimseError> {
+    let stream = TcpStream::connect(addr).await?;
+    scu_open_association_on_stream(stream, rq).await
+}
+
+async fn scu_open_association_tls(
+    addr: SocketAddr,
+    tls: &DimseTlsClientConfig,
+    rq: &AssociateRq,
+) -> Result<(tokio_rustls::client::TlsStream<TcpStream>, AssociateAc), DimseError> {
+    let connector = build_dimse_tls_connector(tls)?;
+    let server_name = ServerName::try_from(tls.server_name.clone())
+        .map_err(|e| DimseError::Tls(format!("invalid TLS server name {:?}: {e}", tls.server_name)))?;
+    let tcp = TcpStream::connect(addr).await?;
+    let tls_stream = connector
+        .connect(server_name, tcp)
+        .await
+        .map_err(|e| DimseError::Tls(format!("TLS handshake failed: {e}")))?;
+    scu_open_association_on_stream(tls_stream, rq).await
+}
+
+fn build_c_echo_rq(calling_ae: &str, called_ae: &str) -> Result<AssociateRq, DimseError> {
     let calling = validate_ae_title(calling_ae)?;
     let called = validate_ae_title(called_ae)?;
-    let rq = AssociateRq {
+    Ok(AssociateRq {
         protocol_version: 1,
         called_ae: called,
         calling_ae: calling,
@@ -2848,8 +3030,13 @@ pub async fn send_c_echo(
         impl_class_uid: Some(IMPL_CLASS_UID.to_string()),
         impl_version_name: Some(IMPL_VERSION_NAME.to_string()),
         role_selections: Vec::new(),
-    };
-    let (mut stream, ac) = scu_open_association(addr, &rq).await?;
+    })
+}
+
+async fn send_c_echo_on_stream<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    ac: &AssociateAc,
+) -> Result<u16, DimseError> {
     let accepted = ac
         .presentation_contexts
         .iter()
@@ -2896,16 +3083,36 @@ pub async fn send_c_echo(
     Ok(status)
 }
 
-/// Pushes a batch of DICOM Part-10 objects over DIMSE `C-STORE` and returns each instance's DIMSE status code.
-pub async fn send_c_store_part10_batch(
+/// Opens a DIMSE association, issues a `C-ECHO-RQ`, releases cleanly, and returns the DIMSE status code.
+pub async fn send_c_echo(
     addr: SocketAddr,
     calling_ae: &str,
     called_ae: &str,
+) -> Result<u16, DimseError> {
+    let rq = build_c_echo_rq(calling_ae, called_ae)?;
+    let (stream, ac) = scu_open_association(addr, &rq).await?;
+    send_c_echo_on_stream(stream, &ac).await
+}
+
+/// Opens a TLS-wrapped DIMSE association, issues a `C-ECHO-RQ`, releases cleanly, and returns the DIMSE status code.
+pub async fn send_c_echo_tls(
+    addr: SocketAddr,
+    calling_ae: &str,
+    called_ae: &str,
+    tls: &DimseTlsClientConfig,
+) -> Result<u16, DimseError> {
+    let rq = build_c_echo_rq(calling_ae, called_ae)?;
+    let (stream, ac) = scu_open_association_tls(addr, tls, &rq).await?;
+    send_c_echo_on_stream(stream, &ac).await
+}
+
+type PreparedStoreBatch = (AssociateRq, Vec<(u8, String, String, Vec<u8>)>);
+
+fn prepare_c_store_part10_batch(
+    calling_ae: &str,
+    called_ae: &str,
     part10_files: &[&[u8]],
-) -> Result<Vec<u16>, DimseError> {
-    if part10_files.is_empty() {
-        return Ok(Vec::new());
-    }
+) -> Result<PreparedStoreBatch, DimseError> {
     let calling = validate_ae_title(calling_ae)?;
     let called = validate_ae_title(called_ae)?;
 
@@ -2946,7 +3153,14 @@ pub async fn send_c_store_part10_batch(
         impl_version_name: Some(IMPL_VERSION_NAME.to_string()),
         role_selections: Vec::new(),
     };
-    let (mut stream, ac) = scu_open_association(addr, &rq).await?;
+    Ok((rq, extracted))
+}
+
+async fn send_c_store_part10_batch_on_stream<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    ac: &AssociateAc,
+    extracted: Vec<(u8, String, String, Vec<u8>)>,
+) -> Result<Vec<u16>, DimseError> {
     let accepted_ids: HashMap<u8, u8> = ac
         .presentation_contexts
         .iter()
@@ -3014,6 +3228,37 @@ pub async fn send_c_store_part10_batch(
     write_pdu(&mut stream, PDU_RELEASE_RQ, &[0u8; 4]).await?;
     let _ = read_pdu(&mut stream, 1024).await?;
     Ok(statuses)
+}
+
+/// Pushes a batch of DICOM Part-10 objects over DIMSE `C-STORE` and returns each instance's DIMSE status code.
+pub async fn send_c_store_part10_batch(
+    addr: SocketAddr,
+    calling_ae: &str,
+    called_ae: &str,
+    part10_files: &[&[u8]],
+) -> Result<Vec<u16>, DimseError> {
+    if part10_files.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (rq, extracted) = prepare_c_store_part10_batch(calling_ae, called_ae, part10_files)?;
+    let (stream, ac) = scu_open_association(addr, &rq).await?;
+    send_c_store_part10_batch_on_stream(stream, &ac, extracted).await
+}
+
+/// Pushes a batch of DICOM Part-10 objects over TLS-wrapped DIMSE `C-STORE` and returns each instance's DIMSE status code.
+pub async fn send_c_store_part10_batch_tls(
+    addr: SocketAddr,
+    calling_ae: &str,
+    called_ae: &str,
+    part10_files: &[&[u8]],
+    tls: &DimseTlsClientConfig,
+) -> Result<Vec<u16>, DimseError> {
+    if part10_files.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (rq, extracted) = prepare_c_store_part10_batch(calling_ae, called_ae, part10_files)?;
+    let (stream, ac) = scu_open_association_tls(addr, tls, &rq).await?;
+    send_c_store_part10_batch_on_stream(stream, &ac, extracted).await
 }
 
 /// Queries a DIMSE `C-FIND` SCP and returns the list of matched DICOM response datasets.
@@ -3418,4 +3663,39 @@ pub async fn send_c_move(
     write_pdu(&mut stream, PDU_RELEASE_RQ, &[0u8; 4]).await?;
     let _ = read_pdu(&mut stream, 1024).await?;
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_dimse_tls_acceptor_rejects_missing_and_empty_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing_cfg = DimseTlsConfig {
+            cert_path: dir.path().join("missing.crt"),
+            key_path: dir.path().join("missing.key"),
+            client_ca_path: None,
+        };
+        let err = match build_dimse_tls_acceptor(&missing_cfg) {
+            Ok(_) => panic!("missing cert should fail"),
+            Err(e) => e,
+        };
+        assert!(matches!(err, DimseError::Tls(_)), "unexpected error: {err}");
+
+        let empty_crt = dir.path().join("empty.crt");
+        let empty_key = dir.path().join("empty.key");
+        std::fs::write(&empty_crt, b"not a pem cert").expect("write empty cert");
+        std::fs::write(&empty_key, b"not a pem key").expect("write empty key");
+        let empty_cfg = DimseTlsConfig {
+            cert_path: empty_crt,
+            key_path: empty_key,
+            client_ca_path: None,
+        };
+        let err = match build_dimse_tls_acceptor(&empty_cfg) {
+            Ok(_) => panic!("empty PEM cert chain should fail"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("no certificates found"), "got: {err}");
+    }
 }

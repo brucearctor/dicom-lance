@@ -42,6 +42,13 @@ dimse:
   aeTitle: "DICOMLANCE"
   strictAe: true
   moveDestinations: ""
+  tls:
+    enabled: false
+    existingSecret: ""
+    mountPath: "/etc/tomo/dimse-tls"
+    certFile: "tls.crt"
+    keyFile: "tls.key"
+    clientCaFile: ""
 
 storage:
   datasetUri: ""

@@ -7,7 +7,7 @@ use crate::codecs::{split_quoted_aware, unquote};
 
 pub const SUPPORTED_RENDERED_MEDIA_TYPES: &[&str] = &["image/png", "image/jpeg"];
 const MAX_DIMENSION: u32 = 16384;
-const MAX_VIEWPORT_DIMENSION: u32 = 4096;
+pub const MAX_VIEWPORT_DIMENSION: u32 = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RenderedImageFormat {
@@ -324,7 +324,7 @@ pub struct RenderFrameInput {
     pub bytes: Vec<u8>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RenderOptions {
     pub window: Option<WindowSpec>,
     pub viewport: Option<ViewportSpec>,
