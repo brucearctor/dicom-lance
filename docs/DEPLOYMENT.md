@@ -8,7 +8,7 @@
 
 ## 1. Docker Compose (Single-Host)
 
-Start the server with the published image (`ghcr.io/opentomo/tomo:0.12.0`) and a persistent named Docker volume mounted at `/data`:
+Start the server with the published image (`ghcr.io/opentomo/tomo:0.13.0`) and a persistent named Docker volume mounted at `/data`:
 
 ```bash
 docker compose up -d
@@ -56,7 +56,7 @@ helm upgrade --install tomo ./deploy/helm/dicom-lance \
   --set ingress.enabled=true
 
 # Or directly from GHCR OCI registry on tagged releases:
-# helm upgrade --install tomo oci://ghcr.io/opentomo/charts/tomo --version 0.12.0
+# helm upgrade --install tomo oci://ghcr.io/opentomo/charts/tomo --version 0.13.0
 ```
 
 ### Key Manifest Design Decisions
@@ -134,7 +134,7 @@ curl -sf -X POST -H "Authorization: Bearer $API_TOKEN" \
 - **Native ARM64 Containers**: Published GHCR images target `linux/amd64`. On Apple Silicon or AWS Graviton hosts, build natively with zero emulation overhead:
 
 ```bash
-docker build -t dicom-lance:0.12.0 .
+docker build -t dicom-lance:0.13.0 .
 ```
 
 The container image provides both `/usr/local/bin/dicom-lance` and `/usr/local/bin/tomo` (symlinked aliases), so either CLI name works seamlessly.

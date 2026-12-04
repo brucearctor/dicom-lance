@@ -4,6 +4,24 @@ All notable changes to **Tomo (`dicom-lance`)** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.13.0] - 2026-12-03
+
+### Added
+- **Embedded Apache DataFusion SQL CLI (`src/sql.rs`, `src/cli.rs`, `docs/LAKEHOUSE.md`, `tests/integration_test.rs`, `tests/pbt_hegel.rs`)**:
+  - Added the `tomo query [OPTIONS] <SQL>` subcommand (`table` / `json` / `ndjson` / `csv` output formats, `--file`, `--dataset-uri` / `--data-dir`, and Lance time-travel snapshots via `--series-version` and `--frames-version`) powered by embedded **Apache DataFusion** + `LanceTableProvider` directly inside the `tomo` binary with read-only SQL enforcement (`validate_readonly_sql`) and zero Python or external SQL engine required.
+- **Native DIMSE TLS & Mutual TLS (`src/dimse.rs`, `src/cli.rs`, `src/api.rs`, `deploy/helm/dicom-lance/`, `compose.yaml`, `docs/DEPLOYMENT.md`)**:
+  - Added `DimseTlsConfig`, `DimseTlsClientConfig`, `build_dimse_tls_acceptor`, `build_dimse_tls_connector`, generalized DIMSE SCP association/command streams over `AsyncRead + AsyncWrite + Unpin`, and exposed `send_c_echo_tls` / `send_c_store_part10_batch_tls` using pure-Rust `tokio-rustls` + `ring` (zero new crates in `Cargo.lock`).
+  - Added `--dimse-tls-cert` (`DIMSE_TLS_CERT`), `--dimse-tls-key` (`DIMSE_TLS_KEY`), optional `--dimse-tls-client-ca` (`DIMSE_TLS_CLIENT_CA`) for mTLS, `dimse_tls_enabled` on `/api/stats`, `dimse_tls_handshake` audit entries, and Helm `dimse.tls.*` secret mounts.
+- **Legacy DICOM PS3.18 WADO-URI (`src/wado_uri.rs`, `src/api.rs`, `src/metrics.rs`, `src/openapi.rs`)**:
+  - Added `GET /wado` (`Role::Read`) supporting `requestType=WADO`, `studyUID`/`seriesUID`/`objectUID`, `contentType` precedence + `Accept` negotiation, `application/dicom` (`transferSyntax`, `anonymize=yes` PS3.15 de-identification), and rendered `image/jpeg` (default) / `image/png` frames (`frameNumber`, `windowCenter`/`windowWidth`, `rows`/`columns`, `imageQuality`), plus `/wado` Prometheus route labels and OpenAPI 3.1.0 schema coverage.
+- **Cloud S3 / MinIO Compose Profile & End-to-End CI (`Dockerfile`, `compose.yaml`, `tests/s3_integration.rs`, `examples/lakehouse-sql/`, `.github/workflows/ci.yml`)**:
+  - Added `ARG CARGO_FEATURES=""` to `Dockerfile` and an opt-in `profiles: ["s3"]` MinIO stack (`minio`, `minio-init`, `tomo-s3` with `CARGO_FEATURES=cloud-s3`) to `compose.yaml`.
+  - Added `--features cloud-s3` S3/MinIO integration test suite (`tests/s3_integration.rs`), upgraded `tomo-lakehouse-sql` (`connect_tomo`, `tomo-sql --lance-dir`) for `s3://` URIs via DuckDB `TYPE lance` `STORAGE_OPTIONS MAP` secrets (`test_s3_minio_duckdb_lakehouse_interop`), and added the `s3-minio` CI job running against live Chainguard MinIO.
+
+### Changed
+- **Node 24 GitHub Actions & Refreshed `docs/preview.png` (`.github/workflows/`, `docs/preview.png`)**:
+  - Upgraded CI and release actions (`setup-uv@v7`, `setup-buildx-action@v4`, `build-push-action@v7`, `login-action@v4`, `metadata-action@v6`, `setup-helm@v5`), eliminated deprecation annotations, configured `opentomo/tomo` repository metadata & topics, and refreshed `docs/preview.png` (`1600×900`).
+
 ## [0.12.0] - 2026-12-03
 
 ### Added
