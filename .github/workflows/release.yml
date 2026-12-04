@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Semver version to publish (e.g. 0.11.0)"
+        description: "Semver version to publish (e.g. 0.12.0)"
         required: true
         type: string
       publish_latest:

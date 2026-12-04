@@ -4,6 +4,25 @@ All notable changes to **Tomo (`dicom-lance`)** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.0] - 2026-12-03
+
+### Added
+- **Zero-`pylance` DuckDB Lakehouse SQL Interop & Multi-Engine Guide (`examples/lakehouse-sql/`, `docs/LAKEHOUSE.md`, `README.md`, `.github/workflows/ci.yml`)**:
+  - Added runnable `tomo-lakehouse-sql` (`uv` + `duckdb`, zero `pylance`/`pyarrow` dependencies) and `queries.sql` demonstrating direct SQL `ATTACH ... (TYPE LANCE)`, zero-blob `dicom_series`/`dicom_frames` spatial QC joins, `json_extract_string` inspection on `dicom_json_header`, `lance_fts` BM25 queries, 768-d `lance_vector_search`, and `COPY ... (FORMAT PARQUET)` cohort snapshots, enforced in CI (`uv run ruff check && uv run pytest -v`).
+  - Added [`docs/LAKEHOUSE.md`](docs/LAKEHOUSE.md) documenting canonical Lance v2.2 schemas and direct integration patterns for **DuckDB**, **Apache Doris** (`type = 'lance'` catalog, `s3()`/`local()` TVFs, `vector_search`), **Apache DataFusion**, **Polars**, **Apache Spark**, **Ray Data**, and optional `pylance` (`take_blobs`).
+- **OIDC / JWKS JWT Bearer RBAC (`src/auth.rs`, `src/api.rs`, `src/cli.rs`, `src/openapi.rs`, `deploy/helm/dicom-lance/`, `compose.yaml`, `docs/DEPLOYMENT.md`)**:
+  - Added pure-RustCrypto `OidcVerifier` (`jsonwebtoken` v10) supporting asymmetric signatures (`RS256`/`RS384`/`RS512`/`ES256`/`ES384`/`EdDSA`; rejecting `HS*` and `none`), `.well-known/openid-configuration` discovery + cached JWKS refresh, `--oidc-issuer` (`OIDC_ISSUER`), `--oidc-audience` (`OIDC_AUDIENCE`), `--oidc-jwks-url`, `--oidc-role-claim` (flat URL keys and nested paths like `realm_access.roles`), `--oidc-default-role`, and `--oidc-jwks-ttl-secs` alongside existing static Bearer tokens.
+  - Mapped roles monotonically (`Admin > Annotate > Read`), recorded non-reversible `oidc:<12-hex>` actor fingerprints in the audit sink, exposed `oidc_enabled` in `GET /api/stats`, and added Helm `oidc.*` configuration values & Deployment env injection.
+- **OCI Helm Chart Publishing (`.github/workflows/release.yml`, `docs/DEPLOYMENT.md`)**:
+  - Added `publish-helm` to `.github/workflows/release.yml` packaging and pushing `tomo-<version>.tgz` to `oci://ghcr.io/opentomo/charts/tomo`.
+- **Viewer Per-Series ZIP Actions & Keyboard Shortcuts Modal (`web/src/`)**:
+  - Exposed single-series **ZIP** and PS3.15 **De-ID** download actions (`downloadSeriesZip`) directly under each sidebar series row plus an `OIDC` header status badge.
+  - Added `J`/`K` slice scrubbing, `H` DICOM Header Inspector toggle, `?` hotkey / **Shortcuts (?)** header button, and `<dialog closedby="any">` **Keyboard Shortcuts** modal (`WORKSTATION_SHORTCUTS`), verified with Vitest, Hegel PBT, and Playwright + `axe-core` WCAG 2.2 AA checks.
+
+### Changed
+- **OpenTomo Organization & GHCR Migration (`Cargo.toml`, `README.md`, `compose.yaml`, `deploy/`, `docs/DEPLOYMENT.md`, `.github/workflows/`, `docs/preview.png`)**:
+  - Moved the repository and container registry to `github.com/opentomo/tomo` / `ghcr.io/opentomo/tomo` and refreshed `docs/preview.png` (`1600×900`) to showcase the `Tomo · Lance v2.2` workstation UI.
+
 ## [0.11.0] - 2026-12-02
 
 ### Added
