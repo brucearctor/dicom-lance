@@ -20,11 +20,23 @@ RUN cargo chef prepare --recipe-path recipe.json
 
 # Stage 3: Cache-cook dependencies and build release Rust binary
 FROM chef AS rust-builder
+ARG CARGO_FEATURES=""
+RUN if [ -n "$CARGO_FEATURES" ]; then \
+      apt-get update && apt-get install -y --no-install-recommends cmake && rm -rf /var/lib/apt/lists/*; \
+    fi
 COPY --from=planner /build/recipe.json recipe.json
-RUN cargo chef cook --release --locked --recipe-path recipe.json --bin dicom-lance
+RUN if [ -n "$CARGO_FEATURES" ]; then \
+      cargo chef cook --release --locked --features "$CARGO_FEATURES" --recipe-path recipe.json --bin dicom-lance; \
+    else \
+      cargo chef cook --release --locked --recipe-path recipe.json --bin dicom-lance; \
+    fi
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
-RUN cargo build --release --locked --bin dicom-lance
+RUN if [ -n "$CARGO_FEATURES" ]; then \
+      cargo build --release --locked --features "$CARGO_FEATURES" --bin dicom-lance; \
+    else \
+      cargo build --release --locked --bin dicom-lance; \
+    fi
 
 # Stage 4: Minimal non-root runtime image
 FROM debian:bookworm-slim AS runtime

@@ -16,6 +16,11 @@ cargo run --release --bin tomo -- --seed-on-start --data-dir ./data
 cd examples/lakehouse-sql
 uv sync --locked
 uv run tomo-sql --lance-dir ../../data/lance --fts "spiculated nodule" --export-parquet /tmp/tomo_cohort.parquet
+
+# Or query an S3 / MinIO lakehouse prefix directly:
+AWS_ENDPOINT=http://127.0.0.1:9000 AWS_ACCESS_KEY_ID=minioadmin AWS_SECRET_ACCESS_KEY=minioadmin \
+  AWS_ALLOW_HTTP=true AWS_VIRTUAL_HOSTED_STYLE_REQUEST=false \
+  uv run tomo-sql --lance-dir s3://tomo-lakehouse/tomo/lance
 ```
 
 ## Standalone DuckDB CLI

@@ -24,9 +24,9 @@ def main() -> None:
     )
     parser.add_argument(
         "--lance-dir",
-        type=Path,
-        default=Path("./data/lance"),
-        help="Path to Tomo's lance directory containing dicom_series.lance and dicom_frames.lance.",
+        type=str,
+        default="./data/lance",
+        help="Path or s3:// URI to Tomo's lance prefix containing dicom_series.lance and dicom_frames.lance.",
     )
     parser.add_argument(
         "--fts",

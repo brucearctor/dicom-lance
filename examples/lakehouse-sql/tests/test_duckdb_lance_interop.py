@@ -209,3 +209,49 @@ def test_export_cohort_parquet(seeded_lance_dir: Path, tmp_path: Path) -> None:
         assert rows == [("CT", 64, 64), ("MR", 48, 48), ("SEG", 16, 16), ("SR", 0, 0)]
     finally:
         verify_con.close()
+
+
+def test_s3_minio_duckdb_lakehouse_interop(tmp_path: Path) -> None:
+    s3_uri = os.environ.get("TOMO_S3_LANCE_URI", "").strip()
+    if not s3_uri:
+        pytest.skip("TOMO_S3_LANCE_URI not set")
+
+    assert importlib.util.find_spec("lance") is None
+    assert "lance" not in sys.modules
+
+    con = connect_tomo(s3_uri)
+    try:
+        summary = cohort_summary(con)
+        by_modality = {row["modality"]: row["total_frames"] for row in summary}
+        assert by_modality == {"CT": 64, "MR": 48, "SEG": 16, "SR": 0}
+
+        qc_rows = series_geometry_qc(con)
+        assert len(qc_rows) == 3
+        assert sum(int(row["frames"]) for row in qc_rows) == 128
+
+        headers = inspect_dicom_json_headers(con, limit=8)
+        assert len(headers) == 8
+        assert all(row["transfer_syntax_uid"] == "1.2.840.10008.1.2.1" for row in headers)
+
+        fts_hits = search_fts(con, s3_uri, "spiculated nodule", k=5)
+        assert len(fts_hits) >= 1
+        assert fts_hits[0]["patient_name"] == "Rivera^Elena"
+
+        series_hits = search_similar_series(con, s3_uri, seed_modality="CT", k=4)
+        assert len(series_hits) == 4
+        assert series_hits[0]["modality"] == "CT"
+
+        parquet_path = tmp_path / "s3_cohort.parquet"
+        export_cohort_parquet(con, parquet_path)
+    finally:
+        con.close()
+
+    verify_con = duckdb.connect()
+    try:
+        rows = verify_con.execute(
+            "SELECT modality, frame_count, indexed_frames FROM read_parquet(?) ORDER BY modality",
+            [str(parquet_path)],
+        ).fetchall()
+        assert rows == [("CT", 64, 64), ("MR", 48, 48), ("SEG", 16, 16), ("SR", 0, 0)]
+    finally:
+        verify_con.close()

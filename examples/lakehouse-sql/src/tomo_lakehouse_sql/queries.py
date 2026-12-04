@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any
 
@@ -9,12 +10,84 @@ import duckdb
 
 
 def _escape_sql_literal(value: str | Path) -> str:
-    """Escape single quotes so filesystem paths can be embedded safely in DuckDB SQL."""
+    """Escape single quotes so filesystem paths and URIs can be embedded safely in DuckDB SQL."""
     return str(value).replace("'", "''")
 
 
+def _is_remote_uri(uri: str | Path) -> bool:
+    return "://" in str(uri)
+
+
 def _dataset_uri(lance_dir: str | Path, table_name: str) -> str:
+    if _is_remote_uri(lance_dir):
+        base = str(lance_dir).rstrip("/")
+        return _escape_sql_literal(f"{base}/{table_name}")
     return _escape_sql_literal(Path(lance_dir) / table_name)
+
+
+def _configure_s3_secret(
+    con: duckdb.DuckDBPyConnection,
+    lance_uri: str,
+    s3_options: dict[str, Any] | None = None,
+) -> None:
+    opts = dict(s3_options or {})
+    key_id = str(opts.get("key_id") or os.environ.get("AWS_ACCESS_KEY_ID", "")).strip()
+    secret = str(opts.get("secret") or os.environ.get("AWS_SECRET_ACCESS_KEY", "")).strip()
+    endpoint = str(opts.get("endpoint") or os.environ.get("AWS_ENDPOINT", "")).strip().rstrip("/")
+    region = str(opts.get("region") or os.environ.get("AWS_REGION", "us-east-1")).strip()
+
+    use_ssl: bool | None = opts.get("use_ssl")
+    if use_ssl is None:
+        if endpoint.startswith("http://"):
+            use_ssl = False
+        elif endpoint.startswith("https://"):
+            use_ssl = True
+        else:
+            allow_http_env = os.environ.get("AWS_ALLOW_HTTP", "").strip().lower() in {
+                "1",
+                "true",
+                "yes",
+                "on",
+            }
+            use_ssl = not allow_http_env
+
+    url_style = str(opts.get("url_style") or "").strip().lower()
+    if not url_style:
+        vhost = os.environ.get("AWS_VIRTUAL_HOSTED_STYLE_REQUEST", "").strip().lower()
+        url_style = "vhost" if vhost in {"1", "true", "yes", "on"} else "path"
+
+    scope = str(opts.get("scope") or "").strip()
+    if not scope and lance_uri.startswith(("s3://", "s3a://")):
+        bucket = lance_uri.split("://", 1)[1].split("/", 1)[0]
+        scope = f"s3://{bucket}/"
+
+    if key_id and secret:
+        storage_opts: dict[str, str] = {
+            "aws_access_key_id": key_id,
+            "aws_secret_access_key": secret,
+            "aws_region": region or "us-east-1",
+            "aws_allow_http": "false" if use_ssl else "true",
+            "aws_virtual_hosted_style_request": "true" if url_style == "vhost" else "false",
+        }
+        if endpoint:
+            if not endpoint.startswith(("http://", "https://")):
+                endpoint = f"{'https' if use_ssl else 'http'}://{endpoint}"
+            storage_opts["aws_endpoint"] = endpoint
+
+        map_entries = ", ".join(
+            f"'{_escape_sql_literal(k)}': '{_escape_sql_literal(v)}'"
+            for k, v in storage_opts.items()
+        )
+        scope_clause = f", SCOPE '{_escape_sql_literal(scope)}'" if scope else ""
+        con.execute(
+            f"CREATE OR REPLACE SECRET tomo_lance "
+            f"(TYPE lance, PROVIDER config, STORAGE_OPTIONS MAP {{{map_entries}}}{scope_clause})"
+        )
+    else:
+        params: list[str] = ["TYPE lance", "PROVIDER credential_chain"]
+        if scope:
+            params.append(f"SCOPE '{_escape_sql_literal(scope)}'")
+        con.execute(f"CREATE OR REPLACE SECRET tomo_lance ({', '.join(params)})")
 
 
 def _fetch_dicts(cursor: duckdb.DuckDBPyConnection) -> list[dict[str, Any]]:
@@ -22,19 +95,32 @@ def _fetch_dicts(cursor: duckdb.DuckDBPyConnection) -> list[dict[str, Any]]:
     return [dict(zip(columns, row, strict=True)) for row in cursor.fetchall()]
 
 
-def connect_tomo(lance_dir: str | Path, *, catalog: str = "tomo") -> duckdb.DuckDBPyConnection:
+def connect_tomo(
+    lance_dir: str | Path,
+    *,
+    catalog: str = "tomo",
+    s3_options: dict[str, Any] | None = None,
+) -> duckdb.DuckDBPyConnection:
     """Open an in-memory DuckDB session, load the `lance` extension, and attach a Tomo lakehouse.
 
+    Accepts either a local filesystem path (`./data/lance`) or an `s3://bucket/prefix/lance` URI.
     Requires only DuckDB and its official `lance` extension (no `pylance` / Python Lance SDK).
     """
-    root = Path(lance_dir)
-    for required in ("dicom_series.lance", "dicom_frames.lance"):
-        if not (root / required).exists():
-            raise FileNotFoundError(f"Expected Lance dataset not found: {root / required}")
+    is_remote = _is_remote_uri(lance_dir)
+    if is_remote:
+        attach_target = str(lance_dir).rstrip("/")
+    else:
+        root = Path(lance_dir)
+        for required in ("dicom_series.lance", "dicom_frames.lance"):
+            if not (root / required).exists():
+                raise FileNotFoundError(f"Expected Lance dataset not found: {root / required}")
+        attach_target = str(root)
 
     con = duckdb.connect()
     con.execute("INSTALL lance; LOAD lance;")
-    con.execute(f"ATTACH '{_escape_sql_literal(root)}' AS {catalog} (TYPE LANCE)")
+    if is_remote or s3_options is not None:
+        _configure_s3_secret(con, attach_target, s3_options=s3_options)
+    con.execute(f"ATTACH '{_escape_sql_literal(attach_target)}' AS {catalog} (TYPE LANCE)")
     return con
 
 

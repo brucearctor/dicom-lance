@@ -118,16 +118,27 @@ COPY (SELECT * EXCLUDE (thumbnail_png, series_embedding) FROM tomo.main.dicom_se
 TO '/tmp/tomo_cohort.parquet' (FORMAT PARQUET);
 ```
 
-For cloud object storage in DuckDB:
+For cloud / MinIO S3 object storage in DuckDB (tested against live MinIO in CI using `TYPE lance, PROVIDER config, STORAGE_OPTIONS MAP {...}`):
 
 ```sql
-CREATE SECRET (
+CREATE OR REPLACE SECRET tomo_lance (
     TYPE lance,
-    PROVIDER credential_chain,
-    SCOPE 's3://your-bucket/'
+    PROVIDER config,
+    STORAGE_OPTIONS MAP {
+        'aws_access_key_id': 'minioadmin',
+        'aws_secret_access_key': 'minioadmin',
+        'aws_endpoint': 'http://127.0.0.1:9000',
+        'aws_region': 'us-east-1',
+        'aws_allow_http': 'true',
+        'aws_virtual_hosted_style_request': 'false'
+    },
+    SCOPE 's3://tomo-lakehouse/'
 );
-SELECT patient_name, modality, frame_count FROM 's3://your-bucket/tomo/dicom_series.lance';
+ATTACH 's3://tomo-lakehouse/tomo/lance' AS tomo (TYPE LANCE);
+SELECT modality, frame_count FROM tomo.main.dicom_series ORDER BY modality;
 ```
+
+(On AWS EC2/EKS with IAM roles, omit explicit keys and use `CREATE SECRET (TYPE lance, PROVIDER credential_chain, SCOPE 's3://your-bucket/')`.)
 
 ---
 

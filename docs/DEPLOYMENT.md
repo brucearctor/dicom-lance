@@ -70,12 +70,20 @@ helm upgrade --install tomo ./deploy/helm/dicom-lance \
 
 ---
 
-## 3. Cloud Object Storage (`S3` / `GCS` / `Azure`)
+## 3. Cloud Object Storage (`S3` / `MinIO` / `GCS` / `Azure`)
 
-Default GHCR images use local/POSIX/`file://` storage with zero `cmake` dependencies. To target `s3://`, `gs://`, or `az://` URIs via `DATASET_URI`:
+Default GHCR images use local/POSIX/`file://` storage with zero `cmake` dependencies. To build with native S3/GCS/Azure object stores or test locally against **MinIO**:
 
-1. Build the binary/image with `--features cloud` (or `cloud-s3`, `cloud-gcs`, `cloud-azure`; requires `cmake` in the build stage for `aws-lc-rs`).
-2. Configure `DATASET_URI=s3://your-bucket/dicom-lance` (or `gs://...`) and provide cloud workload identity / IAM credentials (`AWS_*`, `GOOGLE_APPLICATION_CREDENTIALS`, etc.).
+- **Compose S3 / MinIO Profile**: Boot an isolated MinIO + `tomo-s3` (`CARGO_FEATURES=cloud-s3`) lakehouse writing directly to `s3://tomo-lakehouse/tomo`:
+
+```bash
+docker compose --profile s3 up --build -d
+curl -sf http://127.0.0.1:8091/api/stats | jq
+```
+
+- **Custom Cloud Deployments**:
+  1. Build the binary/image with `--features cloud` (or `cloud-s3`, `cloud-gcs`, `cloud-azure`; `Dockerfile` accepts `--build-arg CARGO_FEATURES=cloud-s3` and installs `cmake` automatically when `CARGO_FEATURES` is non-empty).
+  2. Configure `DATASET_URI=s3://your-bucket/dicom-lance` (or `gs://...`) and provide cloud workload identity / IAM credentials (`AWS_*`, `AWS_ENDPOINT`, `AWS_ALLOW_HTTP=true` for MinIO HTTP, `AWS_VIRTUAL_HOSTED_STYLE_REQUEST=false` for path-style buckets, `GOOGLE_APPLICATION_CREDENTIALS`, etc.).
 
 ---
 
