@@ -18,6 +18,7 @@ import {
   type SegSegmentVolume,
 } from '../cornerstone/segOverlay';
 import { wrapDicomInMultipartRelated } from '../cornerstone/measurements';
+import { buildSqlCsvContent, formatSqlCellValue } from '../api/sqlPresets';
 
 const uidGen = gs.fromRegex('1\\.2\\.[0-9]{1,6}(\\.[0-9]{1,6}){1,5}');
 
@@ -318,6 +319,27 @@ describe('Hegel PBT — frontend helpers & Cornerstone frame mapping', () => {
           },
         ),
       ).toBeNull();
+    });
+  });
+
+  test('buildSqlCsvContent preserves headers, escapes quotes/commas, and formats scalars safely', () => {
+    hegel.test((tc) => {
+      const colNames = ['modality', 'desc,note', 'frames'];
+      const mod = tc.draw(gs.sampledFrom(['CT', 'MR', 'SEG', 'SR']));
+      const note = tc.draw(
+        gs.sampledFrom([null, 'plain', 'comma,val', 'quote"val', 'line1\nline2'] as const),
+      );
+      const count = tc.draw(gs.integers({ minValue: 0, maxValue: 5000 }));
+      const csv = buildSqlCsvContent(
+        colNames.map((name) => ({ name })),
+        [[mod, note, count]],
+      );
+      expect(csv.endsWith('\n')).toBe(true);
+      expect(csv.startsWith('modality,"desc,note",frames\n')).toBe(true);
+      if (note === 'quote"val') {
+        expect(csv).toContain('"quote""val"');
+      }
+      expect(formatSqlCellValue(note)).toBe(note === null ? 'NULL' : note);
     });
   });
 });

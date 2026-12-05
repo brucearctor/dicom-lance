@@ -28,6 +28,7 @@ import {
   reembedDatasets,
   type RetentionReport,
   routeStudyToPacs,
+  runLakehouseSql,
   runRetentionPolicy,
   searchByImage,
   type SearchFacetFilters,
@@ -36,6 +37,7 @@ import {
   seedPhantoms,
   setAuthToken,
   type SimilarFrameHit,
+  type SqlQueryResponse,
   startCompactJob,
   startReembedJob,
   uploadDicomFiles,
@@ -43,6 +45,11 @@ import {
   type StoreStats,
   type StudySummary,
 } from './api/client';
+import {
+  buildSqlCsvContent,
+  formatSqlCellValue,
+  SQL_LAKEHOUSE_PRESETS,
+} from './api/sqlPresets';
 import { DicomWorkspace } from './cornerstone/DicomWorkspace';
 import { purgeCornerstoneMemory } from './cornerstone/init';
 import { isEditableEventTarget, WORKSTATION_SHORTCUTS } from './cornerstone/workstationShortcuts';
@@ -197,6 +204,13 @@ export function App() {
   const [routeError, setRouteError] = useState<string | null>(null);
   const shortcutsDialogRef = useRef<HTMLDialogElement | null>(null);
 
+  const sqlDialogRef = useRef<HTMLDialogElement | null>(null);
+  const [sqlText, setSqlText] = useState(SQL_LAKEHOUSE_PRESETS[0].sql);
+  const [sqlMaxRows, setSqlMaxRows] = useState('500');
+  const [sqlBusy, setSqlBusy] = useState(false);
+  const [sqlError, setSqlError] = useState<string | null>(null);
+  const [sqlResult, setSqlResult] = useState<SqlQueryResponse | null>(null);
+
   const bulkTargetSeries = useMemo<BulkTagSeriesTarget[]>(() => {
     const targets: BulkTagSeriesTarget[] = [];
     for (const st of studies) {
@@ -294,6 +308,7 @@ export function App() {
       bulkTagDialogRef.current,
       auditDialogRef.current,
       routeDialogRef.current,
+      sqlDialogRef.current,
       shortcutsDialogRef.current,
     ].filter((d): d is HTMLDialogElement => d !== null);
     if (dialogs.length === 0) return;
@@ -326,24 +341,57 @@ export function App() {
     };
   }, []);
 
-  // Toggle Keyboard Shortcuts modal with `?` from anywhere outside editable controls
+  const executeSqlQuery = useCallback(async (querySql: string, maxRowsRaw: string) => {
+    setSqlBusy(true);
+    setSqlError(null);
+    try {
+      const parsedMax = Number.parseInt(maxRowsRaw, 10);
+      const maxRows = Number.isFinite(parsedMax) && parsedMax >= 1 ? parsedMax : 500;
+      const res = await runLakehouseSql({ sql: querySql, max_rows: maxRows });
+      setSqlResult(res);
+    } catch (err) {
+      if (err instanceof ApiUnauthorizedError || err instanceof ApiForbiddenError) {
+        handleApiError(err, 'SQL query denied');
+      }
+      setSqlError(err instanceof Error ? err.message : 'SQL query failed');
+    } finally {
+      setSqlBusy(false);
+    }
+  }, [handleApiError]);
+
+  const openSqlDialog = useCallback(() => {
+    setSqlError(null);
+    sqlDialogRef.current?.showModal();
+  }, []);
+
+  // Toggle Keyboard Shortcuts (`?`) and SQL Explorer (`Q`) outside editable controls
   useEffect(() => {
     const onKeyDown = (evt: KeyboardEvent) => {
-      if (evt.ctrlKey || evt.metaKey || evt.altKey || evt.key !== '?') return;
-      const dialog = shortcutsDialogRef.current;
-      if (!dialog) return;
-      if (dialog.open) {
+      if (evt.ctrlKey || evt.metaKey || evt.altKey) return;
+      if (evt.key === '?') {
+        const dialog = shortcutsDialogRef.current;
+        if (!dialog) return;
+        if (dialog.open) {
+          evt.preventDefault();
+          dialog.close();
+          return;
+        }
+        if (isEditableEventTarget(evt.target)) return;
         evt.preventDefault();
-        dialog.close();
+        dialog.showModal();
         return;
       }
-      if (isEditableEventTarget(evt.target)) return;
-      evt.preventDefault();
-      dialog.showModal();
+      if ((evt.key === 'q' || evt.key === 'Q') && !authRequired) {
+        if (isEditableEventTarget(evt.target)) return;
+        const dialog = sqlDialogRef.current;
+        if (!dialog || dialog.open) return;
+        evt.preventDefault();
+        openSqlDialog();
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, []);
+  }, [authRequired, openSqlDialog]);
 
   const currentFacetFilters = (): SearchFacetFilters => ({
     bodyPart,
@@ -1179,6 +1227,15 @@ export function App() {
             onClick={() => void openExportDialog()}
           >
             Export Cohort
+          </button>
+          <button
+            type="button"
+            className="btn"
+            disabled={authRequired}
+            title="Run read-only Apache DataFusion SQL queries (Q)"
+            onClick={openSqlDialog}
+          >
+            SQL Explorer
           </button>
           <button
             type="button"
@@ -2652,6 +2709,204 @@ export function App() {
               disabled={routeBusy || !routeDestAe}
             >
               {routeBusy ? 'Sending...' : 'Send via C-STORE'}
+            </button>
+          </div>
+        </form>
+      </dialog>
+
+      <dialog
+        ref={sqlDialogRef}
+        className="upload-dialog sql-dialog"
+        aria-labelledby="sql-dialog-title"
+        {...({ closedby: 'any' } as Record<string, string>)}
+      >
+        <form
+          className="dialog-form"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void executeSqlQuery(sqlText, sqlMaxRows);
+          }}
+        >
+          <h2 id="sql-dialog-title">Lakehouse SQL Explorer</h2>
+          <p className="study-meta">
+            Read-only Apache DataFusion SQL across <code>dicom_series</code> and{' '}
+            <code>dicom_frames</code> (zero <code>pixel_frame_blob</code> reads unless projected).
+          </p>
+
+          <div className="sql-presets-row" role="group" aria-label="SQL query presets">
+            {SQL_LAKEHOUSE_PRESETS.map((preset) => (
+              <button
+                key={preset.id}
+                type="button"
+                className="btn sql-preset-btn"
+                title={preset.description}
+                onClick={() => {
+                  setSqlText(preset.sql);
+                  setSqlError(null);
+                }}
+              >
+                {preset.label}
+              </button>
+            ))}
+          </div>
+
+          <div className="field-group">
+            <label htmlFor="sql-query-input">SQL Statement (Ctrl/Cmd + Enter to run)</label>
+            <textarea
+              id="sql-query-input"
+              className="text-input sql-textarea"
+              rows={5}
+              spellCheck={false}
+              value={sqlText}
+              onChange={(e) => setSqlText(e.target.value)}
+              onKeyDown={(e) => {
+                if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                  e.preventDefault();
+                  void executeSqlQuery(sqlText, sqlMaxRows);
+                }
+              }}
+            />
+          </div>
+
+          <div className="sql-controls-row">
+            <div className="sql-limit-group">
+              <label htmlFor="sql-max-rows-select">Max rows</label>
+              <select
+                id="sql-max-rows-select"
+                className="text-input sql-max-rows-select"
+                value={sqlMaxRows}
+                onChange={(e) => setSqlMaxRows(e.target.value)}
+              >
+                <option value="100">100</option>
+                <option value="500">500</option>
+                <option value="1000">1000</option>
+              </select>
+            </div>
+            <div className="sql-action-buttons">
+              <button
+                type="submit"
+                className="btn btn-primary"
+                disabled={sqlBusy || !sqlText.trim()}
+              >
+                {sqlBusy ? 'Running...' : 'Run Query'}
+              </button>
+              <button
+                type="button"
+                className="btn"
+                disabled={!sqlResult || sqlResult.columns.length === 0}
+                onClick={() => {
+                  if (!sqlResult) return;
+                  const csv = buildSqlCsvContent(sqlResult.columns, sqlResult.rows);
+                  triggerBlobDownload(
+                    new Blob([csv], { type: 'text/csv;charset=utf-8' }),
+                    'tomo-sql-result.csv',
+                  );
+                }}
+              >
+                Download CSV
+              </button>
+              <button
+                type="button"
+                className="btn"
+                disabled={!sqlResult}
+                onClick={() => {
+                  if (!sqlResult) return;
+                  triggerBlobDownload(
+                    new Blob([JSON.stringify(sqlResult, null, 2)], {
+                      type: 'application/json;charset=utf-8',
+                    }),
+                    'tomo-sql-result.json',
+                  );
+                }}
+              >
+                Download JSON
+              </button>
+            </div>
+          </div>
+
+          {sqlError && (
+            <div role="alert" className="bulk-tag-error">
+              {sqlError}
+            </div>
+          )}
+
+          {sqlResult && (
+            <>
+              <div className="audit-summary-row" aria-live="polite">
+                <span className="pill">
+                  {sqlResult.row_count} {sqlResult.row_count === 1 ? 'row' : 'rows'} in{' '}
+                  {sqlResult.elapsed_ms} ms
+                  {sqlResult.truncated ? ' (truncated)' : ''}
+                </span>
+              </div>
+
+              <div
+                tabIndex={0}
+                role="region"
+                aria-labelledby="sql-results-caption"
+                className="sql-table-wrap scroller"
+              >
+                <table className="sql-table">
+                  <caption id="sql-results-caption" className="sr-only">
+                    Lakehouse DataFusion SQL query results
+                  </caption>
+                  <thead>
+                    <tr>
+                      {sqlResult.columns.map((col) => (
+                        <th key={col.name} scope="col" title={col.data_type}>
+                          {col.name}
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {sqlResult.rows.length === 0 ? (
+                      <tr>
+                        <td
+                          colSpan={Math.max(1, sqlResult.columns.length)}
+                          className="sql-empty-cell"
+                        >
+                          Query returned 0 rows.
+                        </td>
+                      </tr>
+                    ) : (
+                      sqlResult.rows.map((row, rowIdx) => (
+                        <tr key={`sql-row-${rowIdx}`}>
+                          {row.map((cell, colIdx) => {
+                            const colName = sqlResult.columns[colIdx]?.name ?? `col_${colIdx}`;
+                            const formatted = formatSqlCellValue(cell);
+                            if (colIdx === 0) {
+                              return (
+                                <th key={`sql-cell-${rowIdx}-${colIdx}`} scope="row">
+                                  {formatted}
+                                </th>
+                              );
+                            }
+                            return (
+                              <td
+                                key={`sql-cell-${rowIdx}-${colIdx}`}
+                                data-col-label={colName}
+                              >
+                                {formatted}
+                              </td>
+                            );
+                          })}
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )}
+
+          <div className="dialog-actions">
+            <button
+              type="button"
+              className="btn"
+              onClick={() => sqlDialogRef.current?.close()}
+            >
+              Close
             </button>
           </div>
         </form>

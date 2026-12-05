@@ -75,6 +75,17 @@ tomo query --data-dir ./data --format json --series-version 1 \
 tomo query --dataset-uri s3://your-bucket/tomo --format csv "SELECT * EXCLUDE (thumbnail_png, series_embedding) FROM dicom_series"
 ```
 
+### In-Server HTTP SQL API (`POST /api/sql`) & Workstation SQL Explorer
+
+The running Tomo HTTP server exposes read-only Apache DataFusion execution over `POST /api/sql` (`read` role, row-capped and timeout-bounded with compact `<binary N bytes>` and `<vector[N]>` placeholders for blobs/embeddings) as well as the interactive **SQL Explorer** (`Q`) modal in the viewer:
+
+```bash
+curl -sf -X POST -H "Authorization: Bearer $API_TOKEN_READ" \
+  -H "Content-Type: application/json" \
+  -d '{"sql":"SELECT modality, COUNT(*) AS series FROM dicom_series GROUP BY modality","max_rows":500}' \
+  http://127.0.0.1:8090/api/sql | jq
+```
+
 ---
 
 ## 2. DuckDB (`lance` Extension — Zero `pylance` Required)

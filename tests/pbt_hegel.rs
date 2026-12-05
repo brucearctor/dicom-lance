@@ -12,7 +12,9 @@ use dicom_lance::api::{
     parse_frame_numbers, parse_range_header, seed_phantoms_into_store, split_multipart_related,
 };
 use dicom_lance::auth::{extract_oidc_role, oidc_actor_fingerprint, Role as AuthRole};
-use dicom_lance::sql::{validate_readonly_sql, QueryFormat};
+use dicom_lance::sql::{
+    format_sql_result_csv, validate_readonly_sql, QueryFormat, SqlQueryColumn, SqlQueryResult,
+};
 use dicom_lance::wado_uri::{
     parse_wado_uri_request, WadoUriError, WadoUriQuery, WadoUriTarget,
 };
@@ -35,7 +37,7 @@ use dicom_lance::dimse::{
 use dicom_lance::embedding::{rrf_fuse, Embedder, LocalMultimodalEmbedder};
 use dicom_lance::export::{
     escape_csv_field, format_cohort_ndjson, format_series_cohort_csv, negotiate_cohort_format,
-    parse_csv_row_rfc4180, CohortFormat,
+    parse_csv_records_rfc4180, parse_csv_row_rfc4180, CohortFormat,
 };
 use dicom_lance::jobs::{JobCancelError, JobKind, JobManager, JobStatus};
 use dicom_lance::metrics::{
@@ -2930,5 +2932,62 @@ fn prop_wado_uri_query_validation_and_content_negotiation(tc: TestCase) {
             }
             WadoUriTarget::Dicom { .. } => panic!("expected Rendered target"),
         }
+    }
+}
+
+#[hegel::test]
+fn prop_sql_csv_formatting_preserves_dimensions_and_escapes(tc: TestCase) {
+    let col_count = tc.draw(gs::integers::<usize>().min_value(1).max_value(5));
+    let row_count = tc.draw(gs::integers::<usize>().min_value(0).max_value(8));
+
+    let mut columns = Vec::with_capacity(col_count);
+    for c in 0..col_count {
+        let name = format!("col_{c}");
+        columns.push(SqlQueryColumn {
+            name,
+            data_type: "Utf8".to_string(),
+        });
+    }
+
+    let mut rows = Vec::with_capacity(row_count);
+    for _ in 0..row_count {
+        let mut r = Vec::with_capacity(col_count);
+        for _ in 0..col_count {
+            let kind = tc.draw(gs::integers::<u8>().min_value(0).max_value(3));
+            let val = match kind {
+                0 => serde_json::Value::Null,
+                1 => serde_json::Value::Bool(tc.draw(gs::booleans())),
+                2 => serde_json::json!(tc.draw(gs::integers::<i64>().min_value(-10_000).max_value(10_000))),
+                _ => {
+                    let s = tc.draw(gs::sampled_from(&[
+                        "CT",
+                        "Chest, 2.5mm",
+                        "Note \"RUL\"",
+                        "line1\nline2",
+                        "1.2.826.0.1",
+                    ]));
+                    serde_json::Value::String(s.to_string())
+                }
+            };
+            r.push(val);
+        }
+        rows.push(r);
+    }
+
+    let res = SqlQueryResult {
+        columns,
+        rows,
+        row_count,
+        truncated: false,
+        elapsed_ms: 1,
+        series_version: None,
+        frames_version: None,
+    };
+
+    let csv = format_sql_result_csv(&res);
+    let parsed_rows = parse_csv_records_rfc4180(&csv);
+    assert_eq!(parsed_rows.len(), row_count + 1);
+    for row in &parsed_rows {
+        assert_eq!(row.len(), col_count);
     }
 }

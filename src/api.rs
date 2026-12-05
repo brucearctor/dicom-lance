@@ -66,6 +66,10 @@ use crate::render::{
     negotiate_rendered_accept, parse_iccprofile_param, parse_quality_param, parse_viewport_param,
     parse_window_param, render_frame_image, RenderFrameInput, RenderOptions, RenderedImageFormat,
 };
+use crate::sql::{
+    execute_store_sql, format_sql_result_csv, SqlQueryError, StoreSqlOptions,
+    DEFAULT_SQL_MAX_ROWS, DEFAULT_SQL_TIMEOUT_MS,
+};
 use crate::sr::{build_tid1500_measurement_sr, MeasurementSrRequest};
 use crate::store::{
     validate_cohort_tag, validate_sql_literal, DicomLanceStore, IngestReport, MaintenanceOptions,
@@ -159,6 +163,8 @@ pub enum ApiError {
     #[error("{0}")]
     Conflict(String),
     #[error("{0}")]
+    RequestTimeout(String),
+    #[error("{0}")]
     BadGateway(String),
     #[error("store error: {0}")]
     Store(#[from] StoreError),
@@ -206,6 +212,7 @@ impl IntoResponse for ApiError {
             ApiError::NotFound(m) => (StatusCode::NOT_FOUND, m),
             ApiError::NotAcceptable(m) => (StatusCode::NOT_ACCEPTABLE, m),
             ApiError::Conflict(m) => (StatusCode::CONFLICT, m),
+            ApiError::RequestTimeout(m) => (StatusCode::REQUEST_TIMEOUT, m),
             ApiError::BadGateway(m) => (StatusCode::BAD_GATEWAY, m),
             ApiError::Store(StoreError::NotFound(m)) => (StatusCode::NOT_FOUND, m),
             ApiError::Store(StoreError::InvalidInput(m)) => (StatusCode::BAD_REQUEST, m),
@@ -591,6 +598,7 @@ pub fn build_router_with_metrics_jobs_and_audit(
         .route("/api/cache/invalidate", post(invalidate_cache))
         .route("/api/search", get(search_get).post(search_post))
         .route("/api/search/by-image", post(search_by_image))
+        .route("/api/sql", post(run_sql_query))
         .route("/api/studies/{study}", delete(delete_study))
         .route(
             "/api/studies/{study}/series/{series}",
@@ -3157,6 +3165,89 @@ async fn wado_frames_rendered(
         .read_frames_for_render(&study, &series, &sop, &frame_numbers)
         .await?;
     render_blobs_to_response(blobs, &headers, &query, force_multipart).await
+}
+
+#[derive(Debug, Deserialize)]
+struct SqlApiRequest {
+    sql: String,
+    #[serde(default)]
+    max_rows: Option<usize>,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+    #[serde(default)]
+    series_version: Option<u64>,
+    #[serde(default)]
+    frames_version: Option<u64>,
+    #[serde(default)]
+    format: Option<String>,
+}
+
+async fn run_sql_query(
+    State(state): State<AppState>,
+    auth_ext: Option<Extension<AuthContext>>,
+    Json(req): Json<SqlApiRequest>,
+) -> Result<Response, ApiError> {
+    let want_csv = match req
+        .format
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None | Some("json") | Some("JSON") => false,
+        Some("csv") | Some("CSV") => true,
+        Some(other) => {
+            return Err(ApiError::BadRequest(format!(
+                "unsupported SQL response format {other:?}; expected json or csv"
+            )));
+        }
+    };
+
+    let opts = StoreSqlOptions {
+        max_rows: req.max_rows.unwrap_or(DEFAULT_SQL_MAX_ROWS),
+        timeout_ms: req.timeout_ms.unwrap_or(DEFAULT_SQL_TIMEOUT_MS),
+        series_version: req.series_version,
+        frames_version: req.frames_version,
+    };
+
+    let result = execute_store_sql(&state.store, &req.sql, &opts)
+        .await
+        .map_err(|err| match err {
+            SqlQueryError::InvalidSql(m) => ApiError::BadRequest(m),
+            SqlQueryError::DataFusion(e) => ApiError::BadRequest(e.to_string()),
+            SqlQueryError::NoDatasets(m) => ApiError::NotFound(m),
+            SqlQueryError::TimedOut(ms) => {
+                ApiError::RequestTimeout(format!("SQL query timed out after {ms} ms"))
+            }
+            SqlQueryError::Store(e) => ApiError::Store(e),
+            SqlQueryError::Arrow(e) => ApiError::BadRequest(e.to_string()),
+        })?;
+
+    let actor_ctx = auth_ext.as_ref().map(|Extension(ctx)| ctx);
+    state.audit.record(
+        "sql_query",
+        "ok",
+        actor_ctx,
+        serde_json::json!({
+            "row_count": result.row_count,
+            "truncated": result.truncated,
+            "elapsed_ms": result.elapsed_ms,
+        }),
+    );
+
+    if want_csv {
+        let csv_body = format_sql_result_csv(&result);
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "text/csv; charset=utf-8")
+            .header(
+                CONTENT_DISPOSITION,
+                "attachment; filename=\"tomo-query.csv\"",
+            )
+            .body(Body::from(csv_body))
+            .map_err(|e| ApiError::BadRequest(e.to_string()))
+    } else {
+        Ok(Json(result).into_response())
+    }
 }
 
 async fn wado_uri_retrieve(

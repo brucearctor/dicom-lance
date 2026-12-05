@@ -138,6 +138,7 @@ pub fn required_role_for_request(method: &Method, path: &str) -> Role {
 
     if path == "/api/search"
         || path == "/api/search/by-image"
+        || path == "/api/sql"
         || *method == Method::GET
         || *method == Method::HEAD
     {

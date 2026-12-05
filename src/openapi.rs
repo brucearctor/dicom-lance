@@ -113,6 +113,38 @@ pub fn build_openapi_spec() -> Value {
     );
     add_path(
         &mut paths,
+        "/api/sql",
+        json!({
+            "post": op(
+                "Execute bounded read-only Apache DataFusion SQL over dicom_series and dicom_frames (JSON or CSV)",
+                "read",
+                &["Lakehouse"],
+                Some(json!({
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "required": ["sql"],
+                                    "properties": {
+                                        "sql": { "type": "string" },
+                                        "max_rows": { "type": "integer", "minimum": 1, "maximum": 5000 },
+                                        "timeout_ms": { "type": "integer", "minimum": 100, "maximum": 60000 },
+                                        "series_version": { "type": "integer", "minimum": 1 },
+                                        "frames_version": { "type": "integer", "minimum": 1 },
+                                        "format": { "type": "string", "enum": ["json", "csv"] }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                })),
+            )
+        }),
+    );
+    add_path(
+        &mut paths,
         "/api/tags/bulk",
         json!({ "post": op("Bulk add/remove persistent cohort tags across matching series", "annotate", &["Cohorts"], None) }),
     );

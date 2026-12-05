@@ -40,6 +40,7 @@ pub fn classify_http_route(path: &str) -> &'static str {
         "/api/search" => "/api/search",
         "/api/tags/bulk" => "/api/tags/bulk",
         "/api/search/by-image" => "/api/search/by-image",
+        "/api/sql" => "/api/sql",
         "/api/maintenance/compact" => "/api/maintenance/compact",
         "/api/maintenance/reembed" => "/api/maintenance/reembed",
         "/api/maintenance/retention" => "/api/maintenance/retention",

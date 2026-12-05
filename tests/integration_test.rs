@@ -7098,3 +7098,172 @@ async fn test_v013_dimse_tls_c_echo_c_store_and_plaintext_rejection() {
     let _ = mtls_tx.send(true);
     let _ = mtls_task.await;
 }
+
+#[tokio::test]
+async fn test_v014_api_sql_query_truncation_csv_rbac_and_guards() {
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(DicomLanceStore::new(dir.path()));
+    seed_phantoms_into_store(&store).await.unwrap();
+
+    let cfg = ServerConfig {
+        read_tokens: vec!["sql-read-tok".to_string()],
+        ..ServerConfig::default()
+    };
+    let app = build_router_with_config(store, None, cfg);
+
+    // 1. Unauthenticated POST /api/sql -> 401
+    let unauth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/sql")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"sql":"SELECT COUNT(*) AS cnt FROM dicom_series"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Read-token JOIN across dicom_series + dicom_frames -> 200
+    let join_sql = "SELECT s.modality, COUNT(f.sop_instance_uid) AS frames FROM dicom_series s JOIN dicom_frames f USING (study_instance_uid, series_instance_uid) GROUP BY s.modality ORDER BY s.modality";
+    let ok_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/sql")
+                .header(header::AUTHORIZATION, "Bearer sql-read-tok")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::json!({ "sql": join_sql }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    let ok_bytes = ok_resp.into_body().collect().await.unwrap().to_bytes();
+    let ok_json: serde_json::Value = serde_json::from_slice(&ok_bytes).unwrap();
+    assert_eq!(ok_json["row_count"], 3);
+    assert_eq!(ok_json["truncated"], false);
+    assert_eq!(ok_json["rows"][0], serde_json::json!(["CT", 64]));
+    assert_eq!(ok_json["rows"][1], serde_json::json!(["MR", 48]));
+    assert_eq!(ok_json["rows"][2], serde_json::json!(["SEG", 16]));
+
+    // 3. max_rows caps result and flags truncated=true
+    let capped_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/sql")
+                .header(header::AUTHORIZATION, "Bearer sql-read-tok")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "sql": "SELECT sop_instance_uid FROM dicom_frames",
+                        "max_rows": 2
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(capped_resp.status(), StatusCode::OK);
+    let capped_bytes = capped_resp.into_body().collect().await.unwrap().to_bytes();
+    let capped_json: serde_json::Value = serde_json::from_slice(&capped_bytes).unwrap();
+    assert_eq!(capped_json["row_count"], 2);
+    assert_eq!(capped_json["truncated"], true);
+
+    // 4. Binary and embedding vectors project compact placeholders
+    let blob_vec_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/sql")
+                .header(header::AUTHORIZATION, "Bearer sql-read-tok")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"sql":"SELECT thumbnail_png, series_embedding FROM dicom_series WHERE modality = 'CT' LIMIT 1"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(blob_vec_resp.status(), StatusCode::OK);
+    let bv_bytes = blob_vec_resp.into_body().collect().await.unwrap().to_bytes();
+    let bv_json: serde_json::Value = serde_json::from_slice(&bv_bytes).unwrap();
+    assert!(bv_json["rows"][0][0]
+        .as_str()
+        .unwrap()
+        .starts_with("<binary "));
+    assert_eq!(bv_json["rows"][0][1], "<vector[768]>");
+
+    // 5. CSV output format
+    let csv_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/sql")
+                .header(header::AUTHORIZATION, "Bearer sql-read-tok")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"sql":"SELECT modality, frame_count FROM dicom_series ORDER BY modality","format":"csv"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(csv_resp.status(), StatusCode::OK);
+    assert!(csv_resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .starts_with("text/csv"));
+    let csv_text = String::from_utf8(csv_resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    assert!(csv_text.starts_with("modality,frame_count\n"));
+    assert!(csv_text.contains("CT,64\n"));
+
+    // 6. Read-only guard rejects DML/DDL/multi-statement and invalid format -> 400
+    for bad_body in [
+        r#"{"sql":"DROP TABLE dicom_series"}"#,
+        r#"{"sql":"SELECT 1; SELECT 2"}"#,
+        r#"{"sql":"SELECT 1","format":"parquet"}"#,
+    ] {
+        let bad_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/sql")
+                    .header(header::AUTHORIZATION, "Bearer sql-read-tok")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(bad_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    // 7. OpenAPI advertises POST /api/sql
+    let openapi_resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/openapi.json")
+                .header(header::AUTHORIZATION, "Bearer sql-read-tok")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(openapi_resp.status(), StatusCode::OK);
+    let openapi_bytes = openapi_resp.into_body().collect().await.unwrap().to_bytes();
+    let openapi_json: serde_json::Value = serde_json::from_slice(&openapi_bytes).unwrap();
+    assert!(openapi_json["paths"]["/api/sql"]["post"].is_object());
+}

@@ -28,6 +28,7 @@ export const WORKSTATION_SHORTCUTS: ReadonlyArray<{
   { keys: ['M'], label: 'Toggle 2D Stack / 3D MPR', scope: 'Volumetric series' },
   { keys: ['S'], label: 'Toggle DICOM SEG overlay', scope: 'Series with SEG' },
   { keys: ['H'], label: 'Toggle DICOM Header Inspector', scope: 'Active slice' },
+  { keys: ['Q'], label: 'Open SQL Explorer', scope: 'Global' },
   { keys: ['?'], label: 'Show or hide Keyboard Shortcuts', scope: 'Global' },
   { keys: ['Esc'], label: 'Close open drawer or dialog', scope: 'Global' },
 ];

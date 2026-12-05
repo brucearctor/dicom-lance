@@ -1137,3 +1137,46 @@ export async function stowDicomParts(parts: Uint8Array[]): Promise<IngestReport>
   }
   return (await res.json()) as IngestReport;
 }
+
+export interface SqlQueryColumn {
+  name: string;
+  data_type: string;
+}
+
+export interface SqlQueryRequest {
+  sql: string;
+  max_rows?: number;
+  timeout_ms?: number;
+  series_version?: number;
+  frames_version?: number;
+}
+
+export interface SqlQueryResponse {
+  columns: SqlQueryColumn[];
+  rows: unknown[][];
+  row_count: number;
+  truncated: boolean;
+  elapsed_ms: number;
+  series_version: number | null;
+  frames_version: number | null;
+}
+
+export async function runLakehouseSql(req: SqlQueryRequest): Promise<SqlQueryResponse> {
+  const res = await apiFetch('/api/sql', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(req),
+  });
+  if (!res.ok) {
+    const raw = await res.text();
+    let msg = raw;
+    try {
+      const parsed = JSON.parse(raw) as { error?: string };
+      if (parsed.error) msg = parsed.error;
+    } catch {
+      // Keep raw error text when response is non-JSON.
+    }
+    throw new Error(msg || `SQL query failed (${res.status})`);
+  }
+  return (await res.json()) as SqlQueryResponse;
+}

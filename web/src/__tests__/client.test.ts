@@ -29,6 +29,7 @@ import {
   parseTagListInput,
   reembedDatasets,
   routeStudyToPacs,
+  runLakehouseSql,
   runRetentionPolicy,
   searchByImage,
   type SegmentationMetadata,
@@ -39,6 +40,11 @@ import {
   updateSeriesTags,
   uploadDicomFiles,
 } from '../api/client';
+import {
+  buildSqlCsvContent,
+  formatSqlCellValue,
+  SQL_LAKEHOUSE_PRESETS,
+} from '../api/sqlPresets';
 import {
   extractDicomTagRows,
   filterDicomTagRows,
@@ -1172,6 +1178,59 @@ describe('DICOM Lance API helpers', () => {
     expect(fetchMock.mock.calls[1][0]).toBe(
       '/api/studies/1.2.3/series/1.2.3.1/archive.zip?deidentify=true',
     );
+  });
+
+  it('executes read-only DataFusion SQL via POST /api/sql and formats CSV exports', async () => {
+    setAuthToken('read-tok');
+    const mockSql = {
+      columns: [
+        { name: 'modality', data_type: 'Utf8' },
+        { name: 'frames', data_type: 'Int64' },
+      ],
+      rows: [
+        ['CT', 64],
+        ['MR', 48],
+      ],
+      row_count: 2,
+      truncated: false,
+      elapsed_ms: 4,
+      series_version: null,
+      frames_version: null,
+    };
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(mockSql), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: 'statement DROP is not permitted' }), {
+          status: 400,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const res = await runLakehouseSql({
+      sql: SQL_LAKEHOUSE_PRESETS[0].sql,
+      max_rows: 500,
+    });
+    expect(res.row_count).toBe(2);
+    expect(res.rows[0]).toEqual(['CT', 64]);
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/sql');
+    expect(fetchMock.mock.calls[0][1]?.method).toBe('POST');
+
+    await expect(runLakehouseSql({ sql: 'DROP TABLE dicom_series' })).rejects.toThrow(
+      'statement DROP is not permitted',
+    );
+
+    expect(SQL_LAKEHOUSE_PRESETS.length).toBeGreaterThanOrEqual(4);
+    expect(formatSqlCellValue(null)).toBe('NULL');
+    expect(formatSqlCellValue(42)).toBe('42');
+    const csv = buildSqlCsvContent(res.columns, [['CT, Chest', null]]);
+    expect(csv).toBe('modality,frames\n"CT, Chest",\n');
   });
 
   afterEach(() => {

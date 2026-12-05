@@ -1341,4 +1341,86 @@ test.describe('Tomo Workstation (Hermetic Tier-2 E2E)', () => {
     expect(storageCounts).toEqual({ local: 0, session: 0 });
     expect(errors).toEqual([]);
   });
+
+  test('Lakehouse SQL Explorer runs read-only presets, displays results, and handles errors with WCAG 2.2 AA compliance', async ({
+    page,
+  }) => {
+    let sqlCallCount = 0;
+    await page.route('**/api/sql', async (route) => {
+      sqlCallCount += 1;
+      const body = route.request().postDataJSON() as { sql?: string; max_rows?: number };
+      if ((body.sql ?? '').toUpperCase().includes('DROP')) {
+        await route.fulfill({
+          status: 400,
+          contentType: 'application/json',
+          body: JSON.stringify({ error: 'statement DROP is not permitted: query is read-only' }),
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          columns: [
+            { name: 'modality', data_type: 'Utf8' },
+            { name: 'frames', data_type: 'Int64' },
+            { name: 'z_min_mm', data_type: 'Float64' },
+          ],
+          rows: [
+            ['CT', 64, -80.0],
+            ['MR', 48, -72.0],
+          ],
+          row_count: 2,
+          truncated: false,
+          elapsed_ms: 6,
+          series_version: null,
+          frames_version: null,
+        }),
+      });
+    });
+
+    const errors = collectErrors(page);
+    await page.goto('/');
+
+    const openBtn = page.getByRole('button', { name: 'SQL Explorer' });
+    await expect(openBtn).toBeEnabled({ timeout: 15_000 });
+    await openBtn.click();
+
+    const dialog = page.getByRole('dialog', { name: 'Lakehouse SQL Explorer' });
+    await expect(dialog).toBeVisible();
+
+    await dialog.getByRole('button', { name: '3D Geometry QC' }).click();
+    await expect(dialog.getByLabel(/SQL Statement/i)).toHaveValue(/JOIN dicom_frames/i);
+
+    await dialog.getByRole('button', { name: 'Run Query' }).click();
+    await expect(dialog.getByText('2 rows in 6 ms')).toBeVisible();
+    await expect(dialog.getByRole('columnheader', { name: 'modality' })).toBeVisible();
+    await expect(dialog.getByRole('rowheader', { name: 'CT' })).toBeVisible();
+    await expect(dialog.getByRole('cell', { name: '64' })).toBeVisible();
+    await expect(dialog.getByRole('button', { name: 'Download CSV' })).toBeEnabled();
+    await expect(dialog.getByRole('button', { name: 'Download JSON' })).toBeEnabled();
+
+    const sqlA11y = await new AxeBuilder({ page })
+      .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'])
+      .options({ rules: { 'target-size': { enabled: true } } })
+      .analyze();
+    expect(sqlA11y.violations).toEqual([]);
+
+    await dialog.getByLabel(/SQL Statement/i).fill('DROP TABLE dicom_series');
+    await dialog.getByRole('button', { name: 'Run Query' }).click();
+    await expect(dialog.getByRole('alert')).toContainText('statement DROP is not permitted');
+    expect(sqlCallCount).toBe(2);
+
+    await dialog.getByRole('button', { name: 'Close' }).click();
+    await expect(dialog).toBeHidden();
+
+    const storageCounts = await page.evaluate(() => ({
+      local: window.localStorage.length,
+      session: window.sessionStorage.length,
+    }));
+    expect(storageCounts).toEqual({ local: 0, session: 0 });
+    expect(
+      errors.filter((msg) => !msg.includes('status of 400 (Bad Request)')),
+    ).toEqual([]);
+  });
 });
